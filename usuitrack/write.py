@@ -59,8 +59,8 @@ def _write_pass(pointers, rows, cols, alpha, sigma, seed, partials, M, N, R,
 
 
 def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Tensor, frames: Tensor | None, decay: float,
-                lr: float, fixed_scale: float | None, bounds: tuple, reference: Tensor | None) -> Tensor:
-    """Writes `W <- decay W - scale lift(O)` into each of `params`, clamped into `bounds` times `reference` and
+                lr: float, fixed_scale: float | None, bounds: tuple) -> Tensor:
+    """Writes `W <- decay W - scale lift(O)` into each of `params`, its norm clamped into `bounds`, and
     rounded once; returns each member's scale, `[b]`. `frames` `None` is the full space, `O` itself oriented back."""
 
     if not all(param.is_contiguous() for param in params):
@@ -77,8 +77,7 @@ def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Te
     shape = dict(M=M, N=N, R=direction.shape[-1], row_b=rows.stride(0), row_m=rows.stride(1), row_r=rows.stride(2),
                  col_b=cols.stride(0), col_n=cols.stride(1), col_r=cols.stride(2))
     kind = dict(DTYPE=_TL_DTYPES[params[0].dtype], TILE=TILE, RANK_CHUNK=RANK_CHUNK, FULL=frames is None, STOCHASTIC=params[0].dtype is torch.bfloat16)
-    low, high = bounds
-    bounded = (low, high) != (None, None)
+    bounded = bounds != (None, None)
     if fixed_scale is None or bounded:
         partials = torch.empty(count, grid[0] * grid[1], 3, device=direction.device, dtype=torch.float32)
         _write_pass[grid](pointers, rows, cols, partials, partials, partials, partials, **shape, **kind, WRITE=False, LIFT=bounded)
@@ -88,9 +87,9 @@ def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Te
     sigma = scale
     if bounded:
         # ||a W - s L||^2 from the partials: the clamp's factor without a pass over the result.
+        # A zero write has no direction to lift along and stays zero.
         norm = (decay * decay * weight_sq - 2.0 * decay * scale * cross + scale * scale * lift_sq).clamp_min(0.0).sqrt()
-        clamped = norm.clamp(None if low is None else low * reference, None if high is None else high * reference)
-        factor = clamped / norm.clamp_min(1e-12)
+        factor = norm.clamp(*bounds) / norm.clamp_min(1e-12)
         alpha, sigma = alpha * factor, sigma * factor
     seed = torch.randint(0, 2**31 - 1, (1,), device=direction.device, dtype=torch.int32)
     _write_pass[grid](pointers, rows, cols, alpha, sigma, seed, seed, **shape, **kind, WRITE=True, LIFT=True)

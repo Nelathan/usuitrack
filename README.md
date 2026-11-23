@@ -168,18 +168,20 @@ above, not a mode of operation.
 ### Norm bounds
 
 A param group's `norm_bounds = (low, high)` clamps each matrix's Frobenius norm
-after every write into `[low R, high R]`, `R` its norm at its first step; either
-side may be `None`, and the default `(None, None)` bounds nothing. `(None, 1.5)`
-caps growth at 1.5 times the init norm; `(1, 1)` pins it, so that with the trust
-rule `lr` stays the relative step for the whole run rather than shrinking as the
-weights grow. `R` is optimizer state and travels with the checkpoint. A matrix
-initialized to zero has no `R` and raises under bounds.
+after every write into `[low, high]`, absolute norms the caller states; either
+side may be `None`, and the default `(None, None)` bounds nothing. A group per
+role sets that role's scale: `(None, c)` caps growth at `c` (pass a matrix's
+init norm to keep it from growing past it), and `(c, c)` pins it, so that with
+the trust rule `lr` stays the relative step for the whole run rather than
+shrinking as the weights grow. A floor lifts a zero-initialized matrix onto it
+from its first nonzero write. The bounds are configuration: a checkpoint load
+keeps the configured ones.
 
 ### Step rule and zero-initialized matrices
 
 A param group's `step_rule` chooses how a step is sized. `"trust"`, the default, is
 the relative step above: `lr` is `||dW|| / ||W||`, so **a matrix initialized to
-zero never moves** under it. `"fixed"` sizes the step by the matrix's shape instead:
+zero would never move** under it, and a trust group refuses one. `"fixed"` sizes the step by the matrix's shape instead:
 `lr * sqrt(max(1, m/n) * r)` in norm for a moment that fills its rank (Muon's
 aspect factor on the stored `[out, in]` shape times the polar factor's `sqrt(r)`),
 whatever the weight's norm. `lr` is then an absolute step, so its sensible value

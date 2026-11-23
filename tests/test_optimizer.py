@@ -146,7 +146,7 @@ def test_a_narrow_matrix_holds_no_frame_under_any_group_setting(options):
             assert "frame" not in optimizer.state[weight]
     assert torch.equal(weights[0], weights[1])
     if "norm_bounds" in options:
-        torch.testing.assert_close(torch.linalg.vector_norm(weights[0]), optimizers[0].state[weights[0]]["init_norm"])
+        torch.testing.assert_close(torch.linalg.vector_norm(weights[0]), torch.tensor(1.0))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="moves the model to CUDA")
@@ -507,7 +507,7 @@ def test_a_block_steps_its_matrices_as_each_would_step_alone(monkeypatch, block_
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton write runs on CUDA")
 @pytest.mark.parametrize("full", [False, True])
-@pytest.mark.parametrize("side,bounds,fixed", [("right", (None, None), False), ("left", (None, 0.99), False), ("right", (1.0, 1.0), True)])
+@pytest.mark.parametrize("side,bounds,fixed", [("right", (None, None), False), ("left", (None, 3.2), False), ("right", (3.3, 3.3), True)])
 def test_the_cuda_write_lands_where_the_eager_write_lands(side, bounds, fixed, full):
     """Against the eager maths in fp32: fp32 weights take the same step up to the lift's
     TF32 error, and bf16 weights take it in expectation, within an ulp of it. In the full space
@@ -525,7 +525,6 @@ def test_the_cuda_write_lands_where_the_eager_write_lands(side, bounds, fixed, f
     start = torch.randn(count, rows, cols, device="cuda") * 0.02
     frames = None if full else torch.linalg.qr(torch.randn(count, length, rank, device="cuda"))[0].bfloat16()
     direction = unit_polar(torch.randn(count, other, rank, device="cuda"))
-    reference = torch.linalg.vector_norm(start, dim=(-2, -1))
     lr, decay = 2e-2, 1.0 - 2e-2 * 0.1
     fixed_scale = lr * math.sqrt(rows / cols * rank) if fixed else None
     for dtype in (torch.float32, torch.bfloat16):
@@ -533,10 +532,10 @@ def test_the_cuda_write_lands_where_the_eager_write_lands(side, bounds, fixed, f
         before = torch.stack(params).float()
         expected = list(before.clone().unbind(0))
         block = Block(expected, side, rank, full)
-        _write_eager(block, expected, direction, frames, decay, lr, fixed_scale, bounds, reference)
+        _write_eager(block, expected, direction, frames, decay, lr, fixed_scale, bounds)
         expected = torch.stack(expected)
         step = expected - before
-        write_block(params, block.pointer_table(params), side, direction, frames, decay, lr, fixed_scale, bounds, reference)
+        write_block(params, block.pointer_table(params), side, direction, frames, decay, lr, fixed_scale, bounds)
         written = torch.stack(params).float()
         if dtype is torch.float32:
             assert torch.linalg.vector_norm(written - expected) < 1e-3 * torch.linalg.vector_norm(step)
@@ -544,8 +543,9 @@ def test_the_cuda_write_lands_where_the_eager_write_lands(side, bounds, fixed, f
             assert abs(((written - before) * step).sum() / step.square().sum() - 1.0) < 2e-2
             ulp = expected.abs().bfloat16().float() * 2.0**-7
             assert ((written - expected).abs() <= ulp * 1.01 + 1e-3 * step.abs().max()).all()
-        if bounds == (1.0, 1.0):
-            torch.testing.assert_close(torch.linalg.vector_norm(written, dim=(-2, -1)), reference, rtol=1e-2 if dtype is torch.bfloat16 else 1e-5, atol=0)
+        if bounds[1] is not None:
+            # Each member starts near 3.3, so the ceiling binds them all.
+            torch.testing.assert_close(torch.linalg.vector_norm(written, dim=(-2, -1)), torch.full((count,), bounds[1], device="cuda"), rtol=1e-2 if dtype is torch.bfloat16 else 1e-5, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton write runs on CUDA")
@@ -562,10 +562,10 @@ def test_the_cuda_write_lands_a_sub_ulp_step_in_expectation():
     direction = unit_polar(torch.randn(count, rows, rank, device="cuda"))
     before = start.float()
     expected = list(before.clone().unbind(0))
-    _write_eager(Block(expected, "right", rank, False), expected, direction, frames, 1.0, 1e-5, None, (None, None), None)
+    _write_eager(Block(expected, "right", rank, False), expected, direction, frames, 1.0, 1e-5, None, (None, None))
     step = torch.stack(expected) - before
     params = [weight.clone() for weight in start]
-    write_block(params, Block(params, "right", rank, False).pointer_table(params), "right", direction, frames, 1.0, 1e-5, None, (None, None), None)
+    write_block(params, Block(params, "right", rank, False).pointer_table(params), "right", direction, frames, 1.0, 1e-5, None, (None, None))
     moved = torch.stack(params).float() - before
     # bf16's spacing at each entry, from its fp32 bits (bf16 is their top half).
     magnitude = before.abs()
@@ -705,15 +705,11 @@ def test_agreement_reads_the_moment_before_this_step_not_after():
     assert abs(optimizer.pop_diagnostics()["grad_moment_cosine"]) < 1e-6
 
 
-def test_a_zero_matrix_never_moves():
-    """SPEC step 8: the step is sized against `||W||`, which is zero."""
+def test_the_trust_rule_refuses_a_zero_matrix():
+    """SPEC step 8: the step is sized against `||W||`, so a zero matrix would never move."""
 
-    weight = torch.nn.Parameter(torch.zeros(ROWS, COLS))
-    optimizer = UsuiTrack([weight], lr=0.1, rank_fraction=RANK_FRACTION)
-    for _ in range(3):
-        weight.grad = torch.randn(ROWS, COLS)
-        optimizer.step()
-    assert torch.equal(weight, torch.zeros(ROWS, COLS))
+    with pytest.raises(ValueError, match="zero matrix"):
+        UsuiTrack([torch.nn.Parameter(torch.randn(ROWS, COLS)), torch.nn.Parameter(torch.zeros(ROWS, COLS))], rank_fraction=RANK_FRACTION)
 
 
 @pytest.mark.parametrize("release", [False, True])
@@ -744,7 +740,7 @@ def test_random_frames_are_drawn_at_build_orthonormal_and_reproducible():
 
     def build():
         weights = [torch.nn.Parameter(torch.zeros(ROWS, COLS)), torch.nn.Parameter(torch.zeros(COLS, ROWS))]
-        return weights, UsuiTrack([{"params": weights, "frame_init": "random"}], rank_fraction=RANK_FRACTION)
+        return weights, UsuiTrack([{"params": weights, "step_rule": "fixed", "frame_init": "random"}], rank_fraction=RANK_FRACTION)
 
     torch.manual_seed(0)
     untouched = torch.rand(4)
@@ -767,7 +763,7 @@ def test_a_load_without_state_keeps_a_random_frame():
     frame after the load, not from a fit to its first gradient."""
 
     weight = torch.nn.Parameter(torch.zeros(ROWS, COLS))
-    optimizer = UsuiTrack([{"params": [weight], "frame_init": "random"}], rank_fraction=RANK_FRACTION)
+    optimizer = UsuiTrack([{"params": [weight], "step_rule": "fixed", "frame_init": "random"}], rank_fraction=RANK_FRACTION)
     optimizer.load_state_dict({"state": {}, "param_groups": optimizer.state_dict()["param_groups"]})
     basis = optimizer.state[weight]["frame"]
     torch.testing.assert_close(basis.mT @ basis, torch.eye(basis.shape[-1]), atol=1e-5, rtol=0)
@@ -874,36 +870,37 @@ def test_relative_step_stays_the_change_over_the_weight_under_the_fixed_rule():
     assert optimizer.pop_diagnostics()["relative_step"] == pytest.approx(float(expected), rel=1e-4)
 
 
-def test_bounds_of_one_pin_the_norm_and_the_step_stays_relative():
+def test_equal_bounds_pin_the_norm_and_the_step_stays_relative():
     torch.manual_seed(0)
     lr = 1e-2
+    pin = 7.0
     weight = torch.nn.Parameter(3.0 * torch.randn(ROWS, COLS))
-    start = weight.detach().norm().item()
-    optimizer = UsuiTrack([{"params": [weight], "norm_bounds": (1.0, 1.0)}], lr=lr, rank_fraction=RANK_FRACTION)
+    optimizer = UsuiTrack([{"params": [weight], "norm_bounds": (pin, pin)}], lr=lr, rank_fraction=RANK_FRACTION)
     for _ in range(20):
         before = weight.detach().clone()
         weight.grad = torch.randn(ROWS, COLS)
         optimizer.step()
-        assert weight.detach().norm().item() == pytest.approx(start, rel=1e-5)
-        assert (weight.detach() - before).norm().item() / start == pytest.approx(lr, rel=0.15)
+        assert weight.detach().norm().item() == pytest.approx(pin, rel=1e-5)
+    # After the first write the norm is the pin's, so the trust step is `lr` against it.
+    assert (weight.detach() - before).norm().item() / pin == pytest.approx(lr, rel=0.15)
 
 
 def test_a_ceiling_caps_growth_and_a_floor_holds_against_decay():
     torch.manual_seed(0)
     gradients = [torch.randn(ROWS, COLS) for _ in range(30)]
-    for bounds, decay in (((None, 1.1), 0.0), ((0.9, None), 5.0)):
+    for multiples, decay in (((None, 1.1), 0.0), ((0.9, None), 5.0)):
         weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
         start = weight.detach().norm().item()
+        bounds = tuple(None if multiple is None else multiple * start for multiple in multiples)
         optimizer = UsuiTrack([{"params": [weight], "norm_bounds": bounds}], lr=0.05, weight_decay=decay, rank_fraction=RANK_FRACTION)
         for gradient in gradients:
             weight.grad = gradient.clone()
             optimizer.step()
         low, high = bounds
-        ratio = weight.detach().norm().item() / start
         if high is not None:
-            assert ratio == pytest.approx(high, rel=1e-5)  # unbounded, these steps grow it past 1.1
+            assert weight.detach().norm().item() == pytest.approx(high, rel=1e-5)  # unbounded, these steps grow it past 1.1x
         if low is not None:
-            assert ratio == pytest.approx(low, rel=1e-5)  # unbounded, this decay shrinks it below 0.9
+            assert weight.detach().norm().item() == pytest.approx(low, rel=1e-5)  # unbounded, this decay shrinks it below 0.9x
 
 
 def test_bounds_that_do_not_bind_leave_the_write_unchanged():
@@ -911,7 +908,7 @@ def test_bounds_that_do_not_bind_leave_the_write_unchanged():
     base = torch.randn(ROWS, COLS)
     gradients = [torch.randn(ROWS, COLS) for _ in range(3)]
     ran = []
-    for group in ({}, {"norm_bounds": (None, None)}, {"norm_bounds": (0.01, 100.0)}):
+    for group in ({}, {"norm_bounds": (None, None)}, {"norm_bounds": (1.0, 1e4)}):
         weight = torch.nn.Parameter(base.clone())
         optimizer = UsuiTrack([{"params": [weight], **group}], lr=0.01, rank_fraction=RANK_FRACTION)
         for gradient in gradients:
@@ -921,29 +918,64 @@ def test_bounds_that_do_not_bind_leave_the_write_unchanged():
     assert all(torch.equal(ran[0], other) for other in ran[1:])
 
 
-def test_the_first_norm_of_a_bf16_matrix_survives_a_checkpoint_unrounded():
+def test_a_zero_matrix_is_bounded_under_the_fixed_rule():
+    """A floor lifts a zero matrix's first nonzero write onto it; a zero write, zero
+    weight and zero gradient, has no direction to lift along and stays zero."""
+
     torch.manual_seed(0)
-    weight = torch.nn.Parameter((2.0 * torch.randn(ROWS, COLS)).bfloat16())
-    optimizer = UsuiTrack([{"params": [weight], "norm_bounds": (1.0, 1.0)}], rank_fraction=RANK_FRACTION)
-    weight.grad = torch.randn(ROWS, COLS).bfloat16()
-    optimizer.step()
-    restored_weight = torch.nn.Parameter(weight.detach().clone() * 5.0)  # a drifted copy; the pin must pull it back to the saved norm
-    restored = UsuiTrack([{"params": [restored_weight], "norm_bounds": (1.0, 1.0)}], rank_fraction=RANK_FRACTION)
-    restored.load_state_dict(optimizer.state_dict())
-    assert restored.state[restored_weight]["init_norm"] == optimizer.state[weight]["init_norm"]
-    restored_weight.grad = torch.randn(ROWS, COLS).bfloat16()
-    restored.step()
-    assert restored_weight.detach().float().norm().item() == pytest.approx(optimizer.state[weight]["init_norm"].item(), rel=1e-2)
-
-
-def test_bounds_refuse_a_zero_matrix_and_malformed_settings():
-    weight = torch.nn.Parameter(torch.zeros(ROWS, COLS))
-    optimizer = UsuiTrack([{"params": [weight], "step_rule": "fixed", "norm_bounds": (None, 1.0)}], rank_fraction=RANK_FRACTION)
-    weight.grad = torch.randn(ROWS, COLS)
-    for _ in range(2):  # a caught refusal leaves nothing behind that would zero it on the next step
-        with pytest.raises(ValueError, match="starts at zero"):
-            optimizer.step()
+    for bounds, expected in (((None, 0.01), 0.01), ((0.5, 2.0), 0.5)):
+        weight = torch.nn.Parameter(torch.zeros(ROWS, COLS))
+        optimizer = UsuiTrack([{"params": [weight], "step_rule": "fixed", "frame_init": "random", "norm_bounds": bounds}],
+                              lr=1e-2, rank_fraction=RANK_FRACTION)
+        weight.grad = torch.zeros(ROWS, COLS)
+        optimizer.step()
+        assert torch.equal(weight, torch.zeros(ROWS, COLS))
         weight.grad = torch.randn(ROWS, COLS)
+        optimizer.step()
+        assert weight.detach().norm().item() == pytest.approx(expected, rel=1e-5)  # unbounded, the step is about 0.4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton write runs on CUDA")
+def test_the_cuda_write_leaves_a_zero_write_at_zero_under_a_floor():
+    from usuitrack.optimizer import Block
+    from usuitrack.write import write_block
+
+    rows, cols, rank = 200, 136, 40
+    frames = torch.linalg.qr(torch.randn(1, cols, rank, device="cuda"))[0].bfloat16()
+    direction = torch.zeros(1, rows, rank, device="cuda")
+    for dtype in (torch.float32, torch.bfloat16):
+        params = [torch.zeros(rows, cols, device="cuda", dtype=dtype)]
+        write_block(params, Block(params, "right", rank, False).pointer_table(params), "right", direction, frames, 1.0, 1e-2, 1e-2, (0.5, 2.0))
+        assert torch.equal(params[0], torch.zeros_like(params[0]))
+
+
+def test_trust_groups_build_on_the_meta_device():
+    UsuiTrack([torch.nn.Parameter(torch.empty(ROWS, COLS, device="meta"))], rank_fraction=RANK_FRACTION)
+
+
+def test_a_load_takes_the_configured_bounds_and_drops_a_first_norm():
+    """A checkpoint from before the bounds were absolute holds multiples of `init_norm`;
+    the configured bounds replace them, and `init_norm` leaves the state."""
+
+    torch.manual_seed(0)
+    weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
+    optimizer = UsuiTrack([{"params": [weight]}], rank_fraction=RANK_FRACTION)
+    weight.grad = torch.randn(ROWS, COLS)
+    optimizer.step()
+    checkpoint = optimizer.state_dict()
+    checkpoint["param_groups"][0]["norm_bounds"] = (1.0, 1.0)
+    checkpoint["state"][0]["init_norm"] = torch.tensor(weight.detach().norm().item())
+    restored_weight = torch.nn.Parameter(weight.detach().clone())
+    restored = UsuiTrack([{"params": [restored_weight], "norm_bounds": (None, 3.0)}], rank_fraction=RANK_FRACTION)
+    restored.load_state_dict(checkpoint)
+    assert restored.param_groups[0]["norm_bounds"] == (None, 3.0)
+    assert "init_norm" not in restored.state[restored_weight]
+    restored_weight.grad = torch.randn(ROWS, COLS)
+    restored.step()
+    assert restored_weight.detach().norm().item() == pytest.approx(3.0, rel=1e-5)
+
+
+def test_bounds_refuse_malformed_settings():
     for bounds in ((2.0, 1.0), (0.0, 1.0), (1.0,), "pin", (None, -1.0), (True, None)):
         with pytest.raises(ValueError, match="norm_bounds"):
             UsuiTrack([{"params": [torch.nn.Parameter(torch.randn(ROWS, COLS))], "norm_bounds": bounds}])

@@ -100,8 +100,7 @@ Each chapter is one or more reviewed commits, then a compaction.
 5. **CUDA graph.** The graph covers the step only. Forward and backward are compiled blocks already, and graphing
    them is a separate matter. The deferred tracker comes first: it is pure optimizer state at static addresses once
    chapter 3 is done. Prerequisites:
-   - no host sync: the twin removes the `eigh` status readback, and `init_norm`'s `.item()` happens once, before
-     capture;
+   - no host sync: the twin removes the `eigh` status readback;
    - lr as a device tensor, since a Python float is baked into the graph;
    - Molegrad's leaves copied into static buffers.
 

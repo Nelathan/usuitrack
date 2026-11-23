@@ -71,8 +71,6 @@ class Block:
     full: bool
     """The full space: no frame, the moment the whole oriented matrix's (SPEC "Coordinates")."""
     buffers: dict[str, Tensor] = field(default_factory=dict)
-    init_norm: Tensor | None = None
-    """`[b]`, fp32: each matrix's norm before its first write, under `norm_bounds`."""
     indices: dict[tuple[int, ...], Tensor] = field(default_factory=dict)
     """Device index tensors for steps that reach only some members, made once per subset."""
     pointers: dict[tuple[int, ...], Tensor] = field(default_factory=dict)
@@ -133,7 +131,8 @@ class UsuiTrack(Optimizer):
 
     A param group's `step_rule` is `"trust"` (default): `lr` is the relative
     step, against `||W||`. `"fixed"` sizes the step by the matrix's shape
-    instead, so a zero-initialized matrix moves (SPEC step 8).
+    instead, so a zero-initialized matrix moves (SPEC step 8); a zero matrix under
+    `"trust"` would never move and is refused.
 
     A param group's `frame_init` is `"range_finder"` (default): each frame is
     fitted to its matrix's first gradient. `"random"` draws the frames when the
@@ -141,10 +140,10 @@ class UsuiTrack(Optimizer):
     for pretraining from a zero-initialized output, whose first gradients carry
     no subspace (SPEC step 2).
 
-    A param group's `norm_bounds` is `(low, high)` in multiples of each
-    matrix's Frobenius norm at its first step, either side `None` for open;
-    the default `(None, None)` bounds nothing. After each write the norm is
-    clamped into the bounds; `(1, 1)` pins it (SPEC step 8).
+    A param group's `norm_bounds` is `(low, high)`, absolute Frobenius norms
+    for each of its matrices, either side `None` for open; the default
+    `(None, None)` bounds nothing. After each write the norm is clamped into
+    the bounds; `low == high` pins it (SPEC step 8).
     """
 
     def __init__(
@@ -198,6 +197,8 @@ class UsuiTrack(Optimizer):
             problem = f"frame_init {group['frame_init']!r}, not one of {FRAME_INITS}"
         if not _valid_bounds(group["norm_bounds"]):
             problem = f"norm_bounds {group['norm_bounds']!r}, not (low, high) with each positive or None and low <= high"
+        if problem is None and group["step_rule"] == "trust" and _holds_a_zero_matrix(group["params"]):
+            problem = "a zero matrix under step_rule 'trust', which never moves; 'fixed' moves it"
         if problem is not None:
             self.param_groups.pop()
             raise ValueError(f"UsuiTrack takes 2D matrix parameters with a valid side, step_rule, frame_init and norm_bounds; got {problem}")
@@ -270,13 +271,6 @@ class UsuiTrack(Optimizer):
             state[name] = buffer[index]
         return state
 
-    def _hold_init_norm(self, param: Tensor, value: Tensor | float) -> None:
-        block, index = self._block_of[param]
-        if block.init_norm is None:
-            block.init_norm = torch.zeros(len(block.params), device=param.device, dtype=torch.float32)
-        self.state[param]["init_norm"] = block.init_norm[index]
-        self.state[param]["init_norm"].copy_(torch.as_tensor(value))
-
     def load_state_dict(self, state_dict: dict) -> None:
         # torch casts loaded state to the param's dtype, then runs the load post hooks,
         # Molegrad's among them; `_after_load` runs first and reads the fp32 entries from here.
@@ -289,20 +283,23 @@ class UsuiTrack(Optimizer):
 
     def _after_load(self, _optimizer: Optimizer) -> None:
         self._pending.clear()
-        # A checkpoint from before `step_rule`, `frame_init` or `norm_bounds` carries groups without them; they keep the ones configured.
+        # A checkpoint from before `step_rule` or `frame_init` carries groups without them; they keep the ones configured.
+        # The bounds are always the configured ones: a checkpoint from before they were absolute holds
+        # multiples of a matrix's first norm under the same key.
         for group, (rule, init, bounds) in zip(self.param_groups, self._settings, strict=True):
             group.setdefault("step_rule", rule)
             group.setdefault("frame_init", init)
-            group["norm_bounds"] = tuple(group.setdefault("norm_bounds", bounds))
+            group["norm_bounds"] = bounds
         # torch rebuilds the group dicts, so re-point the index at the live ones.
         self._group_of = {param: group for group in self.param_groups for param in group["params"]}
-        # The loaded state is packed into fresh blocks. The span and the init norm are fp32
-        # (SPEC step 4, step 8), so they are taken again from the checkpoint, matched to
-        # params by order as torch matches them.
+        # The loaded state is packed into fresh blocks. The span is fp32 (SPEC step 4), so it
+        # is taken again from the checkpoint, matched to params by order as torch matches them.
         self._block_of = {}
         indices = [index for group in self._checkpoint["param_groups"] for index in group["params"]]
         live = [param for group in self.param_groups for param in group["params"]]
         for index, param in zip(indices, live, strict=True):
+            # `init_norm`, the reference of relative bounds, is no longer state.
+            self.state[param].pop("init_norm", None)
             loaded = dict(self.state[param])
             if "moment" not in loaded:
                 continue
@@ -319,8 +316,6 @@ class UsuiTrack(Optimizer):
                     self.state[param][name].copy_(loaded[name])
             if "frame_moment_span" in saved:
                 self.state[param]["frame_moment_span"].copy_(saved["frame_moment_span"])
-            if "init_norm" in saved:
-                self._hold_init_norm(param, saved["init_norm"])
         # A param the checkpoint holds no state for gets its drawn frame back, so it does not fit one.
         for group in self.param_groups:
             for param in group["params"]:
@@ -468,33 +463,19 @@ class UsuiTrack(Optimizer):
             rows, cols = params[0].shape
             fixed_scale = lr * math.sqrt(max(1.0, rows / cols) * block.rank)
         bounds = group["norm_bounds"]
-        reference = None if bounds == (None, None) else self._reference_norms(block, index, params)
         if params[0].is_cuda:
             from .write import write_block
 
-            scale = write_block(params, block.pointer_table(params), block.side, direction, frames, decay, lr, fixed_scale, bounds, reference)
+            scale = write_block(params, block.pointer_table(params), block.side, direction, frames, decay, lr, fixed_scale, bounds)
         else:
-            scale = _write_eager(block, params, direction, frames, decay, lr, fixed_scale, bounds, reference)
+            scale = _write_eager(block, params, direction, frames, decay, lr, fixed_scale, bounds)
         if self.diagnostics is not None:
             # The lift is an isometry, so `||U|| = ||O|| lr size` without a pass over `W`.
             self.diagnostics.update(params, torch.linalg.vector_norm(direction, dim=(-2, -1)) * scale)
 
-    def _reference_norms(self, block: Block, index: Tensor | None, params: list[Tensor]) -> Tensor:
-        """SPEC step 8, norm bounds: each member's `R`, its norm before its first write, `[b]`."""
-
-        fresh = [member for member, param in enumerate(params) if "init_norm" not in self.state[param]]
-        if fresh:
-            norms = torch.stack([torch.linalg.vector_norm(params[member], dtype=torch.float32) for member in fresh])
-            # One host read, on a matrix's first step only.
-            if bool((norms == 0.0).any()):
-                raise ValueError("UsuiTrack: norm_bounds are relative to a matrix's first norm, and this matrix starts at zero")
-            for member, norm in zip(fresh, norms.unbind(0)):
-                self._hold_init_norm(params[member], norm)
-        return block.init_norm if index is None else block.init_norm[index]
-
 
 def _write_eager(block: Block, params: list[Tensor], direction: Tensor, frames: Tensor | None, decay: float, lr: float,
-                 fixed_scale: float | None, bounds: tuple, reference: Tensor | None) -> Tensor:
+                 fixed_scale: float | None, bounds: tuple) -> Tensor:
     """`write_block`'s maths without its kernel: the members are stacked, written, rounded and copied back."""
 
     lift = frame.orient(direction if frames is None else direction @ frames.float().mT, block.side)
@@ -505,11 +486,10 @@ def _write_eager(block: Block, params: list[Tensor], direction: Tensor, frames: 
     else:
         scale = torch.full((len(params),), fixed_scale, device=weights.device)
     written = weights.float() * decay - scale[:, None, None] * lift
-    low, high = bounds
-    if (low, high) != (None, None):
+    if bounds != (None, None):
+        # A zero write has no direction to lift along and stays zero.
         norm = torch.linalg.vector_norm(written, dim=(-2, -1), keepdim=True)
-        bounded = norm.clamp(None if low is None else low * reference[:, None, None], None if high is None else high * reference[:, None, None])
-        written = written * (bounded / norm.clamp_min(1e-12))
+        written = written * (norm.clamp(*bounds) / norm.clamp_min(1e-12))
     round_into(weights, written)
     if len(params) > 1:
         torch._foreach_copy_(params, list(weights.unbind(0)))
@@ -524,6 +504,16 @@ def _work_bytes(param: Tensor, rank: int) -> int:
     rows, cols = param.shape
     write = 0 if param.is_cuda else (param.element_size() + 16) * rows * cols
     return write + 16 * (rows + cols) * rank
+
+
+def _holds_a_zero_matrix(params: list[Tensor]) -> bool:
+    """One host read per device; a meta param has no values to check."""
+
+    by_device: dict[torch.device, list[Tensor]] = {}
+    for param in params:
+        if not param.is_meta:
+            by_device.setdefault(param.device, []).append(param)
+    return any(bool((~torch.stack([param.any() for param in members])).any()) for members in by_device.values())
 
 
 def _valid_bounds(bounds) -> bool:

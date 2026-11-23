@@ -15,7 +15,7 @@ run yet; each "how to settle" is a proposal, not an agreed arm.
 
 ### N1. Can the step force an ideal weight norm?
 
-The step is relative to `||W||` (SPEC step 8), so a zero matrix never moves
+The step is relative to `||W||` (SPEC step 8), so a zero matrix would never move (a trust group refuses one)
 and a small-norm init moves slowly in absolute terms, however much its gradient
 says. Fine-tuning starts from trained norms; pretraining inits are non-zero but
 far from the final norm. The user's question: since the design favours geometry,
@@ -25,9 +25,9 @@ means (an init-scale rule, a measured trained-model norm per role), and whether
 that is the optimizer's job at all. How to settle: a small model trained from
 scratch, where the init is a free variable.
 State: a group's `step_rule="fixed"` moves a zero matrix, and `norm_bounds`
-clamps the norm into multiples of its init norm (SPEC step 8); nanodit pretrains
-under a ceiling. Open still: the fixed rule's lr against the trust rule's, and a
-target norm that is not the init's.
+clamps the norm into absolute bounds the caller states per group (SPEC step 8), so
+a target norm is a bound; nanodit pretrains under a ceiling. Open still: the fixed
+rule's lr against the trust rule's, and which norm per role to state.
 
 ### N2. Rising weight norms, and weight decay
 

@@ -419,7 +419,8 @@ rule below, for matrices that have no norm to be relative to.
 **The step rule.** A param group's `step_rule` is one of two.
 
 - `"trust"` (default): the rule above, `U_t = ||W_{t-1}||_F Lambda_{Q_t}(O_t)`.
-  A matrix with `||W|| = 0` never moves, since the step is sized against zero.
+  A matrix with `||W|| = 0` would never move, since the step is sized against zero,
+  so a trust group refuses one when it is added.
 - `"fixed"`: the step is sized by the matrix's shape, not its norm. For
   `W:[m,n]` as stored, whichever side the frame is on,
 
@@ -434,21 +435,21 @@ $$U_t=\sqrt{\max(1,m/n)}\,\sqrt r\;\Lambda_{Q_t}(O_t),\qquad
   is no longer a pure subspace knob for a fixed group.
 
 **Norm bounds.** A param group's `norm_bounds = (low, high)` (default
-`(None, None)`) bounds each matrix's Frobenius norm in multiples of `R`, its norm
-before its first write (state `init_norm`, fp32 also for a bf16 matrix, and loaded
-from the checkpoint unrounded). The written weight is clamped radially,
+`(None, None)`) bounds each of its matrices' Frobenius norm, in absolute terms: the
+caller states the norm, per group, so a group of one role and shape sets that role's
+scale. The written weight is clamped radially,
 
-$$W_t=\tilde W_t\,\frac{\operatorname{clamp}(\|\tilde W_t\|_F,\ \mathrm{low}\,R,\ \mathrm{high}\,R)}{\|\tilde W_t\|_F},$$
+$$W_t=\tilde W_t\,\frac{\operatorname{clamp}(\|\tilde W_t\|_F,\ \mathrm{low},\ \mathrm{high})}{\|\tilde W_t\|_F},$$
 
 $\tilde W_t$ the right-hand side of the update below, inside the same accumulator and the
-same single rounding; `None` opens a side. A write inside the bounds is unchanged.
-`(1, 1)` pins the norm: under the trust rule `lr` is then the relative step at every
-step, not only the first, and weight decay only rescales the step by
-`1/(1 - lr lambda)`. A ceiling alone lets the norm move below it, so decay acts
-until the floor, if any, holds it. `R` is read to the host once, at a matrix's first write; a matrix
-whose `R` is zero cannot be bounded relative to it and raises. A checkpoint without
-`init_norm` (saved without bounds) takes `R` from the weights it resumes with. The diagnostics read
-the update before the clamp.
+same single rounding; `None` opens a side. A write inside the bounds is unchanged. A zero
+write has no direction and stays zero; a floor lifts the first nonzero one, so a
+zero-initialized matrix under the fixed rule is bounded from its first step.
+`low == high` pins the norm: under the trust rule `lr` is then the relative step at every
+step, and weight decay only rescales the step by `1/(1 - lr lambda)`. A ceiling alone lets
+the norm move below it, so decay acts until the floor, if any, holds it. The bounds are
+configuration, not state: a load keeps the configured ones. The diagnostics read the update
+before the clamp.
 
 Weight decay, the lift and the rounding are the same under both rules, and a
 param group chooses its own, so one optimizer can hold both. `relative_step`
@@ -676,7 +677,7 @@ tensor (`docs/FACTS.md` on `lab`, "The fused fallback").
 | `moment` | `[m,r]` | `[n,r]` | parameter dtype |
 
 A matrix in its full space keeps only `moment`, `[max(m,n), s]`. That is the whole
-per-matrix state, with `init_norm` (fp32, 0-dim) under norm bounds;
+per-matrix state;
 each entry is a view into its block's buffer (Blocks), and a load packs a checkpoint
 into fresh blocks. A checkpoint without the frame moment starts it at zero. Projections and
 aims are transient pending work. Fallback parameters retain AdamW's fp32 first moment, second
