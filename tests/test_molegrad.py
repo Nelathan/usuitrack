@@ -469,3 +469,33 @@ def test_a_frame_moved_after_the_forward_is_the_one_its_backward_projects_on(com
         rank = optimizer.state[weight]["frame"].shape[-1]
         grad = frame.orient(twin_weight.grad, frame.resolve_side(weight.shape, "right", rank))
         torch.testing.assert_close(optimizer._pending[weight].projected, grad @ moved[weight])
+
+
+def test_molegrad_leaves_full_space_non_linears_on_autograd_and_refuses_tracked_ones():
+    """Full-space non-Linears (such as a stacked grouped conv `[G, c_out, c_in*k*k]`) already form G,
+    so Molegrad leaves them on UsuiTrack's native autograd path while still refusing tracked non-Linears."""
+
+    class _Mixed(torch.nn.Module):
+        def __init__(self, stack_shape):
+            super().__init__()
+            self.lin = torch.nn.Linear(IN, HIDDEN, bias=False)
+            self.stack = torch.nn.Parameter(torch.randn(*stack_shape) * 0.05)
+
+        def forward(self, x):
+            y = self.lin(x)
+            return y.sum() + (self.stack * self.stack).sum()
+
+    torch.manual_seed(0)
+    full_model = _Mixed((3, 32, 96))  # min(32, 96) = 32 -> full space at rank_fraction = 0.1
+    opt = UsuiTrack([{"params": [full_model.lin.weight, full_model.stack], "frame_init": "random"}], lr=1e-2, rank_fraction=0.1)
+    Molegrad(full_model, opt)
+    assert not full_model.lin.weight.requires_grad and full_model.stack.requires_grad
+    before_lin, before_stack = full_model.lin.weight.detach().clone(), full_model.stack.detach().clone()
+    full_model(torch.randn(2, 4, IN)).backward()
+    opt.step()
+    assert not torch.equal(full_model.lin.weight, before_lin) and not torch.equal(full_model.stack, before_stack)
+
+    tracked_model = _Mixed((2, 160, 320))  # tracked (r = 32 < 160 / 4) -> must still be refused
+    opt_tracked = UsuiTrack([tracked_model.lin.weight, tracked_model.stack], lr=1e-2, rank_fraction=0.1)
+    with pytest.raises(ValueError, match="not Linears"):
+        Molegrad(tracked_model, opt_tracked)

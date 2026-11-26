@@ -64,9 +64,9 @@ def rank(shape: torch.Size, rank_fraction: float) -> int:
 
 def fit(grad: Tensor, rank: int) -> Tensor:
     """A `rank`-dim orthonormal frame approximating the leading eigenspace of the side Gram `G^T G`, in
-    `grad`'s dtype: `range_find` on the fixed `sketch` (SPEC step 2)."""
+    `grad`'s dtype: `range_find` on the fixed `sketch` (SPEC step 2); per matrix of a `[k, m, n]` stack too."""
 
-    return range_find(grad, sketch(grad.shape[1], rank, grad.device))
+    return range_find(grad, sketch(grad.shape[-1], rank, grad.device))
 
 
 def sketch(length: int, rank: int, device: torch.device) -> Tensor:
@@ -83,7 +83,7 @@ def range_find(grad: Tensor, test: Tensor) -> Tensor:
     trace; a zero `grad` gives an arbitrary orthonormal frame (QR of zero)."""
 
     work = grad.float()
-    work = work / work.norm().clamp_min(1e-12)
+    work = work / torch.linalg.vector_norm(work, dim=(-2, -1), keepdim=True).clamp_min(1e-12)
     gram = work.mT @ work
     q = torch.linalg.qr(gram @ test).Q
     q = torch.linalg.qr(gram @ q).Q

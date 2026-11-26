@@ -64,7 +64,9 @@ class Block:
     first state, and a matrix's state holds views into it, so the step reads
     and writes the block's state in place, with no stacking copy."""
 
-    params: list[Tensor]
+    params: list[tuple[Tensor, int | None]]
+    """`(param, None)` for a 2D matrix, `(param, i)` for slice `i` of a 3D stack: indexing at step time
+    follows `param.data` replacement and keeps the live `nn.Parameter` for diagnostics."""
     side: str
     """The resolved side, `left` or `right`."""
     rank: int
@@ -76,6 +78,10 @@ class Block:
     pointers: dict[tuple[int, ...], Tensor] = field(default_factory=dict)
     """The CUDA write's tables of weight addresses, made once per set of addresses."""
 
+    def slice(self, member: int) -> Tensor:
+        param, idx = self.params[member]
+        return param if idx is None else param[idx]
+
     def index(self, members: list[int]) -> Tensor | None:
         """`None` for the whole block, which then reads its buffers as they are."""
 
@@ -83,7 +89,7 @@ class Block:
             return None
         key = tuple(members)
         if key not in self.indices:
-            self.indices[key] = torch.tensor(members, device=self.params[0].device)
+            self.indices[key] = torch.tensor(members, device=self.params[0][0].device)
         return self.indices[key]
 
     def pointer_table(self, params: list[Tensor]) -> Tensor:
@@ -169,7 +175,7 @@ class UsuiTrack(Optimizer):
         self.diagnostics: Diagnostics | None = Diagnostics() if diagnostics else None
         self._pending: dict[Tensor, Prepared] = {}
         self._group_of: dict[Tensor, dict] = {}
-        self._block_of: dict[Tensor, tuple[Block, int]] = {}
+        self._block_of: dict[Tensor, tuple[Block, int, int]] = {}
         self._checkpoint: dict | None = None
         self._settings: list | None = None
         self._frame_generators: dict[torch.device, torch.Generator] = {}
@@ -188,7 +194,8 @@ class UsuiTrack(Optimizer):
     def add_param_group(self, param_group: dict) -> None:
         super().add_param_group(param_group)
         group = self.param_groups[-1]
-        problem = next((f"shape {tuple(p.shape)}" for p in group["params"] if p.ndim != 2), None)
+        problem = next((f"shape {tuple(p.shape)}" for p in group["params"]
+                        if p.ndim not in (2, 3) or 0 in p.shape or (p.ndim == 3 and p.shape[0] > BLOCK_MEMBERS)), None)
         if group["side"] not in frame.SIDES:
             problem = f"side {group['side']!r}, not one of {frame.SIDES}"
         if group["step_rule"] not in STEP_RULES:
@@ -201,7 +208,7 @@ class UsuiTrack(Optimizer):
             problem = "a zero matrix under step_rule 'trust', which never moves; 'fixed' moves it"
         if problem is not None:
             self.param_groups.pop()
-            raise ValueError(f"UsuiTrack takes 2D matrix parameters with a valid side, step_rule, frame_init and norm_bounds; got {problem}")
+            raise ValueError(f"UsuiTrack takes 2D matrix (or stacked 3D) parameters with a valid side, step_rule, frame_init and norm_bounds; got {problem}")
         group["norm_bounds"] = tuple(group["norm_bounds"])
         for param in group["params"]:
             self._group_of[param] = group
@@ -212,33 +219,45 @@ class UsuiTrack(Optimizer):
 
     @staticmethod
     def _is_full(param: Tensor, group: dict) -> bool:
-        return frame.is_full(param.shape, frame.rank(param.shape, group["rank_fraction"]))
+        shape = _matrix_shape(param)
+        return frame.is_full(shape, frame.rank(shape, group["rank_fraction"]))
 
     def _draw_frame(self, param: Tensor, group: dict) -> Tensor:
         # One private generator per device, so the draws follow the param order
         # and training's random stream never shifts.
         if param.device not in self._frame_generators:
             self._frame_generators[param.device] = torch.Generator(param.device).manual_seed(0)
-        rank = frame.rank(param.shape, group["rank_fraction"])
-        length = frame.orient(param, frame.resolve_side(param.shape, group["side"], rank)).shape[1]
-        return frame.draw(length, rank, self._frame_generators[param.device], param.dtype)
+        shape = _matrix_shape(param)
+        rank = frame.rank(shape, group["rank_fraction"])
+        side = frame.resolve_side(shape, group["side"], rank)
+        length = shape[1] if side == "right" else shape[0]
+        gen = self._frame_generators[param.device]
+        if param.ndim == 2:
+            return frame.draw(length, rank, gen, param.dtype)
+        return torch.stack([frame.draw(length, rank, gen, param.dtype) for _ in range(param.shape[0])])
 
     def _form_blocks(self, group: dict) -> None:
         """Split a group into blocks: one per side and shape (and device, dtype), in
         param order, a new one each time the open one's work would pass `BLOCK_BYTES` or
-        its members `BLOCK_MEMBERS`.
+        its members `BLOCK_MEMBERS`. A 3D `[k, m, n]` parameter contributes its `k`
+        contiguous `[m, n]` slices together, so its state stays one view into the block.
         Formed at the group's first frame, so side and rank are read when they first matter."""
 
         open_blocks: dict[tuple, Block] = {}
         for param in group["params"]:
-            rank = frame.rank(param.shape, group["rank_fraction"])
-            side = frame.resolve_side(param.shape, group["side"], rank)
-            key = (param.device, param.dtype, side, tuple(param.shape))
+            shape = _matrix_shape(param)
+            count = 1 if param.ndim == 2 else param.shape[0]
+            rank = frame.rank(shape, group["rank_fraction"])
+            side = frame.resolve_side(shape, group["side"], rank)
+            key = (param.device, param.dtype, side, tuple(shape))
             block = open_blocks.get(key)
-            if block is None or len(block.params) == BLOCK_MEMBERS or (len(block.params) + 1) * _work_bytes(param, rank) > BLOCK_BYTES:
-                block = open_blocks[key] = Block([], side, rank, frame.is_full(param.shape, rank))
-            self._block_of[param] = (block, len(block.params))
-            block.params.append(param)
+            if block is None or len(block.params) + count > BLOCK_MEMBERS or (len(block.params) + count) * _work_bytes(param, rank) > BLOCK_BYTES:
+                block = open_blocks[key] = Block([], side, rank, frame.is_full(shape, rank))
+            self._block_of[param] = (block, len(block.params), count)
+            if param.ndim == 2:
+                block.params.append((param, None))
+            else:
+                block.params.extend((param, i) for i in range(count))
 
     def _hold_frame(self, param: Tensor, value: Tensor) -> Tensor:
         """Store a matrix's first frame and bind its state; the frame's moment and the
@@ -254,21 +273,22 @@ class UsuiTrack(Optimizer):
 
         if param not in self._block_of:
             self._form_blocks(self._group_of[param])
-        block, index = self._block_of[param]
+        block, start, count = self._block_of[param]
         if not block.buffers:
-            count = len(block.params)
-            sample = block.params[0]
+            total = len(block.params)
+            sample = block.slice(0)
             other, length = frame.orient(sample, block.side).shape
             device, dtype = sample.device, sample.dtype
-            block.buffers = {"moment": torch.zeros(count, other, block.rank, device=device, dtype=dtype)}
+            block.buffers = {"moment": torch.zeros(total, other, block.rank, device=device, dtype=dtype)}
             if not block.full:
-                block.buffers["frame"] = torch.zeros(count, length, block.rank, device=device, dtype=dtype)
-                block.buffers["frame_moment"] = torch.zeros(count, length, block.rank, device=device, dtype=dtype)
+                block.buffers["frame"] = torch.zeros(total, length, block.rank, device=device, dtype=dtype)
+                block.buffers["frame_moment"] = torch.zeros(total, length, block.rank, device=device, dtype=dtype)
                 # fp32: rounding `Y`'s large in-span part walks the frame (SPEC step 4).
-                block.buffers["frame_moment_span"] = torch.zeros(count, block.rank, block.rank, device=device, dtype=torch.float32)
+                block.buffers["frame_moment_span"] = torch.zeros(total, block.rank, block.rank, device=device, dtype=torch.float32)
         state = self.state[param]
+        slot = start if param.ndim == 2 else slice(start, start + count)
         for name, buffer in block.buffers.items():
-            state[name] = buffer[index]
+            state[name] = buffer[slot]
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
@@ -356,12 +376,13 @@ class UsuiTrack(Optimizer):
         if grad.is_sparse:
             raise RuntimeError("UsuiTrack does not support sparse gradients")
         group = self._group_of[param]
-        rank = frame.rank(param.shape, group["rank_fraction"])
-        grad = frame.orient(grad, frame.resolve_side(param.shape, group["side"], rank))
-        raw_norm = torch.linalg.vector_norm(grad, dtype=torch.float32)
+        shape = _matrix_shape(param)
+        rank = frame.rank(shape, group["rank_fraction"])
+        grad = frame.orient(grad, frame.resolve_side(shape, group["side"], rank))
+        raw_norm = torch.linalg.vector_norm(grad, dim=(-2, -1), dtype=torch.float32)
         grad = torch.nan_to_num(grad, nan=0.0, posinf=0.0, neginf=0.0)
         state = self.state[param]
-        if frame.is_full(param.shape, rank):
+        if frame.is_full(shape, rank):
             # No frame: `Z` is the oriented gradient, and there is no aim to follow.
             projected, aim = grad, None
         elif "frame" not in state:
@@ -369,7 +390,7 @@ class UsuiTrack(Optimizer):
             projected, aim = grad @ held, None
         else:
             projected, aim = frame.project_and_aim(grad, state["frame"])
-        self._pending[param] = Prepared(projected, torch.linalg.vector_norm(projected, dtype=torch.float32), aim, raw_norm)
+        self._pending[param] = Prepared(projected, torch.linalg.vector_norm(projected, dim=(-2, -1), dtype=torch.float32), aim, raw_norm)
         param.grad = None
 
     @torch.no_grad()
@@ -381,7 +402,7 @@ class UsuiTrack(Optimizer):
         for group in self.param_groups:
             # A block steps in one batched call per kind of phase-one work: the
             # matrices that fitted their frame this step hold it still.
-            parts: dict[tuple[Block, bool, bool], list[tuple[int, Prepared]]] = {}
+            parts: dict[tuple[Block, bool, bool], list[tuple[int, int, Prepared]]] = {}
             for param in group["params"]:
                 if param.grad is not None:
                     self._prepare(param)
@@ -389,31 +410,32 @@ class UsuiTrack(Optimizer):
                 if prepared is not None:
                     if "moment" not in self.state[param]:
                         self._bind_state(param)
-                    block, index = self._block_of[param]
-                    parts.setdefault((block, prepared.aim is None, prepared.probed), []).append((index, prepared))
+                    block, start, count = self._block_of[param]
+                    parts.setdefault((block, prepared.aim is None, prepared.probed), []).append((start, count, prepared))
             for (block, _fitted, _probed), entries in parts.items():
                 self._step_block(group, block, entries)
         if self.diagnostics is not None:
             self.diagnostics.step_end()
         return loss
 
-    def _step_block(self, group: dict, block: Block, entries: list[tuple[int, Prepared]]) -> None:
+    def _step_block(self, group: dict, block: Block, entries: list[tuple[int, int, Prepared]]) -> None:
         """Phase two for a block's members, batched: SPEC steps 5-8, then the frame
         moves and the moment is committed."""
 
-        members = [member for member, _prepared in entries]
-        prepared = [item for _member, item in entries]
+        members = [i for start, count, _prepared in entries for i in range(start, start + count)]
+        prepared = [item for _start, _count, item in entries]
         index = block.index(members)
-        params = [block.params[member] for member in members]
-        moment = self._blend_moment(params, block.take("moment", index), prepared, group["beta"])
+        slices = [block.slice(member) for member in members]
+        owners = [block.params[member][0] for member in members]
+        moment = self._blend_moment(owners, block.take("moment", index), prepared, group["beta"])
         frames = None if block.full else block.take("frame", index)
-        self._write_weights(group, block, index, params, unit_polar(moment), frames)
+        self._write_weights(group, block, index, slices, owners, unit_polar(moment), frames)
         # The weights were lifted through the held frames; only now do they move.
         # Matrices whose frame was fitted this step have no aim and hold still.
         if prepared[0].aim is not None:
-            moved = self._follow(block, index, torch.stack([item.aim for item in prepared]))
+            moved = self._follow(block, index, _batch([item.aim for item in prepared], 2))
             if self.diagnostics is not None:
-                self.diagnostics.frame_move(params, frames, moved)
+                self.diagnostics.frame_move(owners, frames, moved)
             # SPEC step 6: the frame is stored, the moment follows its in-span
             # rotation, then is rounded once.
             block.put("frame", index, moved.frame)
@@ -440,17 +462,17 @@ class UsuiTrack(Optimizer):
     def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float) -> Tensor:
         """SPEC step 5: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit."""
 
-        projected_norm = torch.stack([item.projected_norm for item in prepared])
-        unit = torch.stack([item.projected for item in prepared]).float() / projected_norm.clamp_min(1e-12)[:, None, None]
+        projected_norm = _batch([item.projected_norm for item in prepared], 0)
+        unit = _batch([item.projected for item in prepared], 2).float() / projected_norm.clamp_min(1e-12)[:, None, None]
         before = held.float()
         moment = beta * before + (1.0 - beta) * unit
         if self.diagnostics is not None:
-            raw_norm = torch.stack([item.raw_norm for item in prepared])
+            raw_norm = _batch([item.raw_norm for item in prepared], 0)
             self.diagnostics.gradient(params, projected_norm, raw_norm, prepared[0].probed)
             self.diagnostics.moment(params, unit, before, moment, beta)
         return moment
 
-    def _write_weights(self, group: dict, block: Block, index: Tensor | None, params: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
+    def _write_weights(self, group: dict, block: Block, index: Tensor | None, params: list[Tensor], owners: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
         """SPEC step 8: `W -= lr size lift(O)` for each member, decay folded in, rounded once
         (`O` itself, oriented back, in the full space, `frames` `None`);
         on CUDA by the Triton write (`write.py`), elsewhere in eager PyTorch."""
@@ -471,7 +493,7 @@ class UsuiTrack(Optimizer):
             scale = _write_eager(block, params, direction, frames, decay, lr, fixed_scale, bounds)
         if self.diagnostics is not None:
             # The lift is an isometry, so `||U|| = ||O|| lr size` without a pass over `W`.
-            self.diagnostics.update(params, torch.linalg.vector_norm(direction, dim=(-2, -1)) * scale)
+            self.diagnostics.update(owners, torch.linalg.vector_norm(direction, dim=(-2, -1)) * scale)
 
 
 def _write_eager(block: Block, params: list[Tensor], direction: Tensor, frames: Tensor | None, decay: float, lr: float,
@@ -496,12 +518,20 @@ def _write_eager(block: Block, params: list[Tensor], direction: Tensor, frames: 
     return scale
 
 
+def _matrix_shape(param: Tensor) -> torch.Size:
+    return param.shape[-2:]
+
+
+def _batch(tensors: list[Tensor], item_ndim: int) -> Tensor:
+    return torch.cat([t.unsqueeze(0) if t.ndim == item_ndim else t for t in tensors], dim=0)
+
+
 def _work_bytes(param: Tensor, rank: int) -> int:
-    """A matrix's share of its block's transient: about four fp32 copies of its moment and
+    """A matrix slice's share of its block's transient: about four fp32 copies of its moment and
     frame, and off CUDA the eager write's stacked weight and its four fp32 temporaries (the
     lift, the decayed copy, the scaled lift, the result); the CUDA write holds none."""
 
-    rows, cols = param.shape
+    rows, cols = _matrix_shape(param)
     write = 0 if param.is_cuda else (param.element_size() + 16) * rows * cols
     return write + 16 * (rows + cols) * rank
 
@@ -513,7 +543,8 @@ def _holds_a_zero_matrix(params: list[Tensor]) -> bool:
     for param in params:
         if not param.is_meta:
             by_device.setdefault(param.device, []).append(param)
-    return any(bool((~torch.stack([param.any() for param in members])).any()) for members in by_device.values())
+    return any(bool((~torch.cat([param.flatten(-2).any(-1).reshape(-1) for param in members])).any())
+               for members in by_device.values())
 
 
 def _valid_bounds(bounds) -> bool:

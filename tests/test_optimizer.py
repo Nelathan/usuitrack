@@ -979,3 +979,109 @@ def test_bounds_refuse_malformed_settings():
     for bounds in ((2.0, 1.0), (0.0, 1.0), (1.0,), "pin", (None, -1.0), (True, None)):
         with pytest.raises(ValueError, match="norm_bounds"):
             UsuiTrack([{"params": [torch.nn.Parameter(torch.randn(ROWS, COLS))], "norm_bounds": bounds}])
+
+
+@pytest.mark.parametrize("shape,rank_fraction,step_rule,frame_init", [
+    ((4, 32, 96), 0.1, "fixed", "random"),       # full space (r = 32)
+    ((3, 160, 192), 0.1, "trust", "range_finder"),  # tracked, range finder
+    ((3, 160, 192), 0.1, "fixed", "random"),     # tracked, random frame
+])
+def test_stacked_3d_matches_separate_2d_matrices(shape, rank_fraction, step_rule, frame_init):
+    """A 3D `[k, m, n]` parameter steps each `[m, n]` slice identically to `k` separate 2D parameters,
+    including per-slice norm bounds and checkpoint round-trip."""
+
+    k, m, n = shape
+    torch.manual_seed(0)
+    base = torch.randn(k, m, n)
+    grads = [torch.randn(k, m, n) for _ in range(4)]
+    ceiling = float(math.sqrt(m))
+    stacked = torch.nn.Parameter(base.clone())
+    separate = [torch.nn.Parameter(base[i].clone()) for i in range(k)]
+    opt_stack = UsuiTrack([{"params": [stacked], "step_rule": step_rule, "frame_init": frame_init, "norm_bounds": (None, ceiling)}],
+                          lr=0.05, rank_fraction=rank_fraction, diagnostics=True)
+    opt_sep = UsuiTrack([{"params": separate, "step_rule": step_rule, "frame_init": frame_init, "norm_bounds": (None, ceiling)}],
+                        lr=0.05, rank_fraction=rank_fraction, diagnostics=True)
+    for step, g in enumerate(grads):
+        stacked.grad = g.clone()
+        for p, gi in zip(separate, g.unbind(0), strict=True):
+            p.grad = gi.clone()
+        opt_stack.step()
+        opt_sep.step()
+        if step == 1:
+            saved = copy.deepcopy(opt_stack.state_dict())
+            restored_p = torch.nn.Parameter(stacked.detach().clone())
+            opt_restored = UsuiTrack([{"params": [restored_p], "step_rule": step_rule, "frame_init": frame_init, "norm_bounds": (None, ceiling)}],
+                                     lr=0.05, rank_fraction=rank_fraction)
+            opt_restored.load_state_dict(saved)
+        elif step > 1:
+            restored_p.grad = g.clone()
+            opt_restored.step()
+    for i in range(k):
+        torch.testing.assert_close(stacked.detach()[i], separate[i].detach(), rtol=1e-4, atol=1e-4)
+        assert stacked.detach()[i].norm().item() <= ceiling * (1 + 1e-4)
+    torch.testing.assert_close(stacked.detach(), restored_p.detach(), rtol=1e-5, atol=1e-5)
+    assert opt_stack.pop_diagnostics()["relative_step"] == pytest.approx(opt_sep.pop_diagnostics()["relative_step"], rel=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA write test")
+@pytest.mark.parametrize("shape", [(6, 128, 1152), (3, 160, 192)])  # full space and tracked
+def test_stacked_3d_matches_separate_2d_on_cuda(shape):
+    """CUDA Triton write matches separate 2D params slice-for-slice (fp32 exact, bf16 bounded) and follows
+    `param.data` replacement."""
+
+    k, m, n = shape
+    torch.manual_seed(0)
+    ceiling = math.sqrt(m)
+    base = torch.randn(k, m, n, device="cuda") * (n**-0.5)
+    grads = [torch.randn(k, m, n, device="cuda") for _ in range(3)]
+    stacked = torch.nn.Parameter(base.clone())
+    separate = [torch.nn.Parameter(base[i].clone()) for i in range(k)]
+    opt_stack = UsuiTrack([{"params": [stacked], "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, ceiling)}],
+                          lr=0.05, rank_fraction=0.1)
+    opt_sep = UsuiTrack([{"params": separate, "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, ceiling)}],
+                        lr=0.05, rank_fraction=0.1)
+    for g in grads:
+        stacked.grad = g.clone()
+        for p, gi in zip(separate, g.unbind(0), strict=True):
+            p.grad = gi.clone()
+        opt_stack.step()
+        opt_sep.step()
+    for i in range(k):
+        torch.testing.assert_close(stacked.detach()[i], separate[i].detach(), rtol=1e-4, atol=1e-4)
+        assert stacked.detach()[i].norm().item() <= ceiling * (1 + 1e-4)
+
+    # Replacing param.data still writes into the live storage (no stale unbind views).
+    replacement = base.clone()
+    stacked.data = replacement
+    stacked.grad = grads[0].clone()
+    opt_stack.step()
+    assert not torch.equal(stacked.detach(), base)
+
+    # bf16 stochastic write stays bounded per slice.
+    bf = torch.nn.Parameter(base.bfloat16())
+    opt_bf = UsuiTrack([{"params": [bf], "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, ceiling)}],
+                       lr=0.05, rank_fraction=0.1)
+    for g in grads:
+        bf.grad = g.bfloat16()
+        opt_bf.step()
+    norms = torch.linalg.vector_norm(bf.detach().float(), dim=(-2, -1))
+    assert (norms <= ceiling * 1.005).all() and (norms > 0).all()
+
+
+def test_stacked_3d_partial_block_and_invalid_shapes():
+    for bad in ((0, 32, 32), (3, 0, 32), (3, 32, 0)):
+        with pytest.raises(ValueError, match="shape"):
+            UsuiTrack([torch.nn.Parameter(torch.randn(*bad))])
+    partial_zero = torch.randn(3, 32, 32)
+    partial_zero[1].zero_()
+    with pytest.raises(ValueError, match="zero matrix"):
+        UsuiTrack([{"params": [torch.nn.Parameter(partial_zero)], "step_rule": "trust"}])
+    # Two 3D stacks sharing one block where only the second steps exercises partial-block indexing.
+    torch.manual_seed(0)
+    a = torch.nn.Parameter(torch.randn(2, 32, 64))
+    b = torch.nn.Parameter(torch.randn(2, 32, 64))
+    a_before = a.detach().clone()
+    opt = UsuiTrack([{"params": [a, b], "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, 4.0)}], lr=0.05, rank_fraction=0.1)
+    b.grad = torch.randn_like(b)
+    opt.step()
+    assert torch.equal(a.detach(), a_before) and not torch.equal(b.detach(), a_before)

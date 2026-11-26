@@ -134,6 +134,12 @@ class Molegrad:
                     if type(module) is not torch.nn.Linear:
                         raise ValueError(f"{name}: {type(module).__name__} has its own forward, which projecting would replace")
                     self._project(module, groups.pop(param))
+        # A matrix in its full space always forms `G`, so leaving a non-Linear one (e.g. a grouped conv
+        # stack) on autograd costs no memory; tracked non-Linears are still refused.
+        for param in list(groups):
+            shape = param.shape[-2:]
+            if frame.is_full(shape, frame.rank(shape, groups[param]["rank_fraction"])):
+                groups.pop(param)
         if groups:
             raise ValueError(f"Molegrad: {len(groups)} tracked matrices are not Linears and would still form G")
         optimizer.register_load_state_dict_post_hook(self._after_load)
