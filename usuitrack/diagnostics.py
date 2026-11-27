@@ -31,7 +31,7 @@ READS = {
     "grad_capture": (
         "||G Q|| / ||G||: the share of the gradient the tracked frame holds. Falls when "
         "the rank is too small or the frame lags a moving gradient. Compare runs at equal rank_fraction. "
-        "A matrix in its full space reads 1. "
+        "Only tracked matrices report it; full-space matrices have no tracked frame. "
         "A non-finite gradient counts as zero."
     ),
     "grad_capture_probe": (
@@ -80,14 +80,15 @@ class Diagnostics:
         if total:
             self._totals.add(name)
 
-    def gradient(self, params: list[Tensor], projected_norm: Tensor, raw_norm: Tensor, probed: bool) -> None:
+    def gradient(self, params: list[Tensor], projected_norm: Tensor, raw_norm: Tensor, probed: bool, full: bool = False) -> None:
         self.add_each("projected_grad_norm", projected_norm, params)
         # A non-finite gradient reads as zero capture rather than taking the
         # whole window's mean to NaN; `nonfinite_grads` flags that window.
         finite = torch.isfinite(raw_norm)
-        capture = projected_norm / raw_norm.clamp_min(1e-12)
-        name = "grad_capture_probe" if probed else "grad_capture"
-        self.add_each(name, torch.where(finite, capture, 0.0), params)
+        if not full:
+            capture = projected_norm / raw_norm.clamp_min(1e-12)
+            name = "grad_capture_probe" if probed else "grad_capture"
+            self.add_each(name, torch.where(finite, capture, 0.0), params)
         self.add_each("nonfinite_grads", (~finite).float(), params, total=True)
 
     def moment(self, params: list[Tensor], unit_grad: Tensor, before: Tensor, after: Tensor, beta: float) -> None:

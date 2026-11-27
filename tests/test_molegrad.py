@@ -86,9 +86,10 @@ def test_step_one_is_the_optimizers_own_first_step():
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_a_narrow_linear_hands_over_its_whole_gradient_and_steps_as_the_g_path(compiled):
-    """In the full space there is no frame: `Z` is the oriented `G` itself and there is no aim; three steps land where the ordinary optimizer's do. Both orientations: the
-    narrow output of `IN -> 32` and the narrow input of `32 -> IN`."""
+def test_a_narrow_linear_stays_on_autograd_and_steps_as_the_g_path(compiled):
+    """In the full space there is no subspace to project into: Molegrad leaves
+    narrow Linears unwrapped on PyTorch autograd, and three steps land where the
+    ordinary optimizer's do. Both orientations: narrow output and narrow input."""
 
     def build():
         torch.manual_seed(0)
@@ -98,19 +99,15 @@ def test_a_narrow_linear_hands_over_its_whole_gradient_and_steps_as_the_g_path(c
     model, optimizer = build()
     for weight in (model[0].weight, model[2].weight):
         assert frame.is_full(weight.shape, frame.rank(weight.shape, 0.1))
-    molegrad = Molegrad(model, optimizer)
+    Molegrad(model, optimizer)
+    assert type(model[0]) is torch.nn.Linear and type(model[2]) is torch.nn.Linear
+    assert model[0].weight.requires_grad and model[2].weight.requires_grad
     run = torch.compile(model, fullgraph=True) if compiled else model
     twin, twin_optimizer = build()
     for step in range(3):
         inputs, target = _batch(step)
         (run(inputs) * target).sum().backward()
-        molegrad.prepare()
         (twin(inputs) * target).sum().backward()
-        for weight, twin_weight in ((model[0].weight, twin[0].weight), (model[2].weight, twin[2].weight)):
-            pending = optimizer._pending[weight]
-            oriented = twin_weight.grad.mT if weight.shape[0] < weight.shape[1] else twin_weight.grad
-            torch.testing.assert_close(pending.projected, oriented)
-            assert pending.aim is None
         optimizer.step()
         twin_optimizer.step()
     for weight, twin_weight in ((model[0].weight, twin[0].weight), (model[2].weight, twin[2].weight)):
@@ -234,7 +231,9 @@ def test_what_it_cannot_project_is_refused():
         "own forward": torch.nn.Sequential(Custom(IN, HIDDEN, bias=False)),
         "shared": tied,
         "shared ": tied_to_a_table,
-        "not Linears": torch.nn.Sequential(torch.nn.Embedding(HIDDEN, IN)),
+        "Embedding": torch.nn.Sequential(torch.nn.Embedding(HIDDEN, IN)),
+        # Full-space Embedding (4096 x 64 has is_full=True at rank_fraction=0.1) must still be refused.
+        "Embedding ": torch.nn.Sequential(torch.nn.Embedding(4096, 64)),
     }
     for match, model in cases.items():
         optimizer = UsuiTrack(model.parameters(), rank_fraction=0.1)
@@ -472,28 +471,38 @@ def test_a_frame_moved_after_the_forward_is_the_one_its_backward_projects_on(com
 
 
 def test_molegrad_leaves_full_space_non_linears_on_autograd_and_refuses_tracked_ones():
-    """Full-space non-Linears (such as a stacked grouped conv `[G, c_out, c_in*k*k]`) already form G,
-    so Molegrad leaves them on UsuiTrack's native autograd path while still refusing tracked non-Linears."""
+    """Full-space matrices (narrow Linears or stacked grouped convs `[G, c_out, c_in*k*k]`) have no
+    subspace, so Molegrad leaves them on PyTorch autograd without polluting `grad_capture`, while
+    still refusing tracked non-Linears."""
 
     class _Mixed(torch.nn.Module):
         def __init__(self, stack_shape):
             super().__init__()
             self.lin = torch.nn.Linear(IN, HIDDEN, bias=False)
+            self.narrow = torch.nn.Linear(HIDDEN, 32, bias=False)
             self.stack = torch.nn.Parameter(torch.randn(*stack_shape) * 0.05)
 
         def forward(self, x):
-            y = self.lin(x)
+            y = self.narrow(self.lin(x))
             return y.sum() + (self.stack * self.stack).sum()
 
     torch.manual_seed(0)
     full_model = _Mixed((3, 32, 96))  # min(32, 96) = 32 -> full space at rank_fraction = 0.1
-    opt = UsuiTrack([{"params": [full_model.lin.weight, full_model.stack], "frame_init": "random"}], lr=1e-2, rank_fraction=0.1)
+    opt = UsuiTrack(
+        [{"params": [full_model.lin.weight, full_model.narrow.weight, full_model.stack], "frame_init": "random"}],
+        lr=1e-2, rank_fraction=0.1, diagnostics=True,
+    )
     Molegrad(full_model, opt)
-    assert not full_model.lin.weight.requires_grad and full_model.stack.requires_grad
-    before_lin, before_stack = full_model.lin.weight.detach().clone(), full_model.stack.detach().clone()
+    assert isinstance(full_model.lin, MoleLinear) and not full_model.lin.weight.requires_grad
+    assert type(full_model.narrow) is torch.nn.Linear and full_model.narrow.weight.requires_grad
+    assert full_model.stack.requires_grad
+    before = [p.detach().clone() for p in (full_model.lin.weight, full_model.narrow.weight, full_model.stack)]
     full_model(torch.randn(2, 4, IN)).backward()
     opt.step()
-    assert not torch.equal(full_model.lin.weight, before_lin) and not torch.equal(full_model.stack, before_stack)
+    for p, old in zip((full_model.lin.weight, full_model.narrow.weight, full_model.stack), before, strict=True):
+        assert not torch.equal(p, old)
+    drained = opt.pop_diagnostics()
+    assert "grad_capture" not in drained and "grad_capture_probe" in drained
 
     tracked_model = _Mixed((2, 160, 320))  # tracked (r = 32 < 160 / 4) -> must still be refused
     opt_tracked = UsuiTrack([tracked_model.lin.weight, tracked_model.stack], lr=1e-2, rank_fraction=0.1)

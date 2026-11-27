@@ -122,10 +122,11 @@ class Block:
 
 
 class UsuiTrack(Optimizer):
-    """Optimizer for 2D weights that are shared linear maps.
+    """Optimizer for 2D weights (`[m, n]`) and stacked 3D weights (`[k, m, n]`, stepped
+    as `k` independent `[m, n]` matrices) that are shared linear maps.
 
     Biases, norms, embeddings and other lookup tables go to a separate
-    optimizer (README, "Usage"). Per matrix it keeps a frame `[d, r]`, a
+    optimizer (README, "Use"). Per matrix it keeps a frame `[d, r]`, a
     moment `[other, r]` and the frame's moment, `[d, r]` in the parameter's
     dtype plus its in-span part `[r, r]` in fp32; a matrix in its full space
     keeps its moment alone.
@@ -147,9 +148,9 @@ class UsuiTrack(Optimizer):
     no subspace (SPEC step 2).
 
     A param group's `norm_bounds` is `(low, high)`, absolute Frobenius norms
-    for each of its matrices, either side `None` for open; the default
-    `(None, None)` bounds nothing. After each write the norm is clamped into
-    the bounds; `low == high` pins it (SPEC step 8).
+    for each `[m, n]` matrix (per slice for a 3D `[k, m, n]` stack), either side
+    `None` for open; the default `(None, None)` bounds nothing. After each write
+    the norm is clamped into the bounds; `low == high` pins it (SPEC step 8).
     """
 
     def __init__(
@@ -194,8 +195,13 @@ class UsuiTrack(Optimizer):
     def add_param_group(self, param_group: dict) -> None:
         super().add_param_group(param_group)
         group = self.param_groups[-1]
-        problem = next((f"shape {tuple(p.shape)}" for p in group["params"]
-                        if p.ndim not in (2, 3) or 0 in p.shape or (p.ndim == 3 and p.shape[0] > BLOCK_MEMBERS)), None)
+        problem = next((f"shape {tuple(p.shape)}" for p in group["params"] if p.ndim not in (2, 3) or 0 in p.shape), None)
+        if problem is None:
+            problem = next((f"3D stack of {p.shape[0]} matrices, above CUDA grid limit {BLOCK_MEMBERS}"
+                            for p in group["params"] if p.ndim == 3 and p.shape[0] > BLOCK_MEMBERS), None)
+        if problem is None:
+            problem = next(("float64 on CUDA, which the CUDA write kernel does not support"
+                            for p in group["params"] if p.is_cuda and p.dtype is torch.float64), None)
         if group["side"] not in frame.SIDES:
             problem = f"side {group['side']!r}, not one of {frame.SIDES}"
         if group["step_rule"] not in STEP_RULES:
@@ -427,9 +433,9 @@ class UsuiTrack(Optimizer):
         index = block.index(members)
         slices = [block.slice(member) for member in members]
         owners = [block.params[member][0] for member in members]
-        moment = self._blend_moment(owners, block.take("moment", index), prepared, group["beta"])
+        moment = self._blend_moment(owners, block.take("moment", index), prepared, group["beta"], block.full)
         frames = None if block.full else block.take("frame", index)
-        self._write_weights(group, block, index, slices, owners, unit_polar(moment), frames)
+        self._write_weights(group, block, slices, owners, unit_polar(moment), frames)
         # The weights were lifted through the held frames; only now do they move.
         # Matrices whose frame was fitted this step have no aim and hold still.
         if prepared[0].aim is not None:
@@ -459,7 +465,7 @@ class UsuiTrack(Optimizer):
         block.put("frame_moment", index, (frame_moment - new @ span).to(frames.dtype))
         return moved
 
-    def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float) -> Tensor:
+    def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float, full: bool) -> Tensor:
         """SPEC step 5: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit."""
 
         projected_norm = _batch([item.projected_norm for item in prepared], 0)
@@ -468,11 +474,11 @@ class UsuiTrack(Optimizer):
         moment = beta * before + (1.0 - beta) * unit
         if self.diagnostics is not None:
             raw_norm = _batch([item.raw_norm for item in prepared], 0)
-            self.diagnostics.gradient(params, projected_norm, raw_norm, prepared[0].probed)
+            self.diagnostics.gradient(params, projected_norm, raw_norm, prepared[0].probed, full=full)
             self.diagnostics.moment(params, unit, before, moment, beta)
         return moment
 
-    def _write_weights(self, group: dict, block: Block, index: Tensor | None, params: list[Tensor], owners: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
+    def _write_weights(self, group: dict, block: Block, params: list[Tensor], owners: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
         """SPEC step 8: `W -= lr size lift(O)` for each member, decay folded in, rounded once
         (`O` itself, oriented back, in the full space, `frames` `None`);
         on CUDA by the Triton write (`write.py`), elsewhere in eager PyTorch."""
@@ -490,17 +496,17 @@ class UsuiTrack(Optimizer):
 
             scale = write_block(params, block.pointer_table(params), block.side, direction, frames, decay, lr, fixed_scale, bounds)
         else:
-            scale = _write_eager(block, params, direction, frames, decay, lr, fixed_scale, bounds)
+            scale = _write_eager(block.side, params, direction, frames, decay, lr, fixed_scale, bounds)
         if self.diagnostics is not None:
             # The lift is an isometry, so `||U|| = ||O|| lr size` without a pass over `W`.
             self.diagnostics.update(owners, torch.linalg.vector_norm(direction, dim=(-2, -1)) * scale)
 
 
-def _write_eager(block: Block, params: list[Tensor], direction: Tensor, frames: Tensor | None, decay: float, lr: float,
+def _write_eager(side: str, params: list[Tensor], direction: Tensor, frames: Tensor | None, decay: float, lr: float,
                  fixed_scale: float | None, bounds: tuple) -> Tensor:
     """`write_block`'s maths without its kernel: the members are stacked, written, rounded and copied back."""
 
-    lift = frame.orient(direction if frames is None else direction @ frames.float().mT, block.side)
+    lift = frame.orient(direction if frames is None else direction @ frames.float().mT, side)
     # One member is written in place; more are stacked, then copied back in one call.
     weights = params[0].unsqueeze(0) if len(params) == 1 else torch.stack(params)
     if fixed_scale is None:

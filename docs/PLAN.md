@@ -103,6 +103,12 @@ against 4.09 s/step (FACTS, "UsuiTrack against a memory-matched LoRA"). Open:
 - Accumulation works under molegrad (FACTS, "S2 accumulates"), 6e-4 from the
   unsplit step, holding no gradient: S1's answer for a user who opts in. S1
   stays open for the `G` path.
+- **Tracked 3D stacks (e.g. MoE experts `[E, out, in]`) under Molegrad:** `UsuiTrack`
+  now accepts contiguous 3D `[k, m, n]` stacks, and `Molegrad` leaves full-space
+  3D stacks (e.g. grouped convs) on autograd while refusing tracked 3D stacks.
+  Large MoE expert stacks are where skipping `G` saves the most wall-time; open:
+  a clean forward/backward interface (`StackedLinear` or batched/grouped matmul
+  hook) so `Molegrad` can project tracked 3D stacks too.
 
 ---
 
@@ -138,6 +144,13 @@ FACTS "Blocks take nanodit's `step()` from 140 to about 62 ms") and 6 (the CUDA 
 is dropped; chapter 4, the write in the last backward, is next, its seam shaped around tiny-dit's loop.
 
 - V1. Clip instead of normalize `Z`, and clip to what? (topic, "Open nuance")
+- **V2. Simplify and end-to-end re-verify rank/full-space/kernel-cap rules (`RANK_CAP`, `FULL_SHARE`, `KERNEL_RANK`):**
+  the current rules (`RANK_CAP = 256`, `FULL_SHARE = 4` -> full space at `r >= s/4`, `KERNEL_RANK = 96`) were layered
+  from separate microbenches (including `outputs/tools/full_space_bench.py`, which compared full `UsuiTrack.step()`
+  against a stripped raw loop), and `7569b54`/`df79f02` regressed `rank_fraction = 0.1` (`r = 128, 160` pushed off
+  `gram.py` onto eager `bmm`; `ada.1` pushed to full space at 3.4× GPU time) without re-running `nanodit_phase_wall.py`.
+  Settle: real end-to-end `UsuiTrack.step()` benchmarks on `nanodit` (`c = 0.05` and `0.1`, d768×24) and LFM to derive
+  one clean mental model for when to track a subspace vs run full space, and whether `KERNEL_RANK` should cover `128`.
 
 ---
 

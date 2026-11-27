@@ -123,10 +123,13 @@ Each chapter is one or more reviewed commits, then a compaction.
    The moment blend is not fused yet.
    *After chapter 6, 2026-11-16, the polar on the Gram.* Newton-Schulz runs its schedule on the short-side `r x r`
    Gram for both maps, the frame's with the retraction as a sixth iteration, the `r x r` rounds one Triton
-   program per matrix up to `r = 128` and batched GEMMs above (SPEC step 7; user: "I think it's a win"). nanodit
-   `step()` 39 to 29 ms at rank 0.05, 69-72 to 60 ms at 32 layers (FACTS, "One polar step cannot follow `Q+Y`").
-   Molegrad's backward on nanodit is bandwidth-bound; a fused Triton body never beat cuBLAS, and its GEMMs are
-   padded to a multiple of 16 instead (FACTS, "On a small model Molegrad's backward is bandwidth").
+   program per matrix up to `KERNEL_RANK = 96` (dropped from 128 in `7569b54`) and batched GEMMs above (SPEC step 7;
+   user: "I think it's a win"). At `rank_fraction = 0.05` on d768×12, `step()` dropped 39 to 29 ms (69-72 to 60 ms at
+   32 layers; FACTS, "One polar step cannot follow `Q+Y`"); at `rank_fraction = 0.1` (what `nanodit` trains with),
+   d768×12 measured 40–42 ms (`outputs/nanodit_polar_release.log`, `outputs/nanodit_phase_wall_adamw.log`) and d768×24
+   measured 57.6 ms in `tiny-dit` (`log/2026-11-16-step-profile-d24.md`).
+   Molegrad's backward on nanodit is bandwidth-bound; a fused Triton body never beat cuBLAS, and once ranks rounded to
+   multiples of 32 (`9f5fd76`), `[Q | P]` became naturally 16-aligned and the zero-padding was deleted.
 
 ## Open nuance (do not lose)
 

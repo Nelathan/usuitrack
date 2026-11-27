@@ -531,8 +531,8 @@ def test_the_cuda_write_lands_where_the_eager_write_lands(side, bounds, fixed, f
         params = [weight.to(dtype) for weight in start]
         before = torch.stack(params).float()
         expected = list(before.clone().unbind(0))
-        block = Block(expected, side, rank, full)
-        _write_eager(block, expected, direction, frames, decay, lr, fixed_scale, bounds)
+        block = Block([(p, None) for p in expected], side, rank, full)
+        _write_eager(side, expected, direction, frames, decay, lr, fixed_scale, bounds)
         expected = torch.stack(expected)
         step = expected - before
         write_block(params, block.pointer_table(params), side, direction, frames, decay, lr, fixed_scale, bounds)
@@ -562,10 +562,10 @@ def test_the_cuda_write_lands_a_sub_ulp_step_in_expectation():
     direction = unit_polar(torch.randn(count, rows, rank, device="cuda"))
     before = start.float()
     expected = list(before.clone().unbind(0))
-    _write_eager(Block(expected, "right", rank, False), expected, direction, frames, 1.0, 1e-5, None, (None, None))
+    _write_eager("right", expected, direction, frames, 1.0, 1e-5, None, (None, None))
     step = torch.stack(expected) - before
     params = [weight.clone() for weight in start]
-    write_block(params, Block(params, "right", rank, False).pointer_table(params), "right", direction, frames, 1.0, 1e-5, None, (None, None))
+    write_block(params, Block([(p, None) for p in params], "right", rank, False).pointer_table(params), "right", direction, frames, 1.0, 1e-5, None, (None, None))
     moved = torch.stack(params).float() - before
     # bf16's spacing at each entry, from its fp32 bits (bf16 is their top half).
     magnitude = before.abs()
@@ -945,7 +945,7 @@ def test_the_cuda_write_leaves_a_zero_write_at_zero_under_a_floor():
     direction = torch.zeros(1, rows, rank, device="cuda")
     for dtype in (torch.float32, torch.bfloat16):
         params = [torch.zeros(rows, cols, device="cuda", dtype=dtype)]
-        write_block(params, Block(params, "right", rank, False).pointer_table(params), "right", direction, frames, 1.0, 1e-2, 1e-2, (0.5, 2.0))
+        write_block(params, Block([(p, None) for p in params], "right", rank, False).pointer_table(params), "right", direction, frames, 1.0, 1e-2, 1e-2, (0.5, 2.0))
         assert torch.equal(params[0], torch.zeros_like(params[0]))
 
 
@@ -1072,6 +1072,8 @@ def test_stacked_3d_partial_block_and_invalid_shapes():
     for bad in ((0, 32, 32), (3, 0, 32), (3, 32, 0)):
         with pytest.raises(ValueError, match="shape"):
             UsuiTrack([torch.nn.Parameter(torch.randn(*bad))])
+    with pytest.raises(ValueError, match="65535"):
+        UsuiTrack([torch.nn.Parameter(torch.empty(65536, 2, 2, device="meta"))])
     partial_zero = torch.randn(3, 32, 32)
     partial_zero[1].zero_()
     with pytest.raises(ValueError, match="zero matrix"):
@@ -1080,8 +1082,15 @@ def test_stacked_3d_partial_block_and_invalid_shapes():
     torch.manual_seed(0)
     a = torch.nn.Parameter(torch.randn(2, 32, 64))
     b = torch.nn.Parameter(torch.randn(2, 32, 64))
-    a_before = a.detach().clone()
-    opt = UsuiTrack([{"params": [a, b], "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, 4.0)}], lr=0.05, rank_fraction=0.1)
+    a_before, b_before = a.detach().clone(), b.detach().clone()
+    opt = UsuiTrack([{"params": [a, b], "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, 4.0)}],
+                    lr=0.05, rank_fraction=0.1, diagnostics=True)
     b.grad = torch.randn_like(b)
     opt.step()
-    assert torch.equal(a.detach(), a_before) and not torch.equal(b.detach(), a_before)
+    assert torch.equal(a.detach(), a_before) and not torch.equal(b.detach(), b_before)
+    # Full-space matrices have no tracked frame and do not publish grad_capture.
+    drained = opt.pop_diagnostics()
+    assert "grad_capture" not in drained and "relative_step" in drained
+    if torch.cuda.is_available():
+        with pytest.raises(ValueError, match="float64"):
+            UsuiTrack([torch.nn.Parameter(torch.randn(32, 32, device="cuda", dtype=torch.float64))])

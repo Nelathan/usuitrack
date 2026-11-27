@@ -19,9 +19,9 @@ basis-tracking path; see the [README](../README.md) for results and usage.
   its matrix's input and `auto` on its shorter side; neither knows a
   transformer's residual-facing axis, and a param group's `side` says it where
   it matters.
-- **`ndim == 2` is a shape gate, not the precondition.** Lookup tables pass it
-  and break the method, for reasons no numerical guard can see. See "Parameter
-  eligibility".
+- **`ndim in (2, 3)` is a shape gate, not the precondition.** Lookup tables pass
+  it and break the method, for reasons no numerical guard can see. See
+  "Parameter eligibility".
 - **Frame motion must be able to anneal.** What the tracker owes is the ability
   to settle -- motion that falls as the frame approaches its equilibrium. A
   normalization that fixes the move's size whatever the frame's distance from
@@ -35,6 +35,11 @@ basis-tracking path; see the [README](../README.md) for results and usage.
 Let a matrix parameter and gradient be
 
 $$W,G\in\mathbb R^{m\times n},\qquad 1\le r\le\min(m,n).$$
+
+A contiguous 3D parameter $W\in\mathbb R^{k\times m\times n}$ ($1 \le k \le 65535$)
+is treated as $k$ independent $m\times n$ matrices stepped together in one block:
+rank, side, polar map, step size, and `norm_bounds` apply per $m\times n$ slice,
+and its state tensors carry the leading dimension $k$.
 
 Rank is not configured per matrix. One model-wide `rank_fraction` `c`
 (default `0.05`) sizes every matrix by its shape, `s = min(m,n)` its shorter side:
@@ -559,19 +564,22 @@ sum in another order, so fp32 results agree to about `1e-5` relative, not bitwis
 
 ## Molegrad
 
-`Molegrad(model, optimizer)` is an opt-in path that never forms `G`.
-Every tracked matrix must be the weight of a plain `nn.Linear`, bias allowed;
-the weight is frozen for autograd, so no `dW` GEMM runs. With `X:[T,n]` the
+`Molegrad(model, optimizer)` is an opt-in path for **subspace-tracked** matrices
+that never forms `G`. Every tracked (`not full`) matrix must be the weight of a
+plain `nn.Linear`, bias allowed; the weight is frozen for autograd, so no `dW`
+GEMM runs. Full-space matrices (narrow `nn.Linear`s and full-space 3D stacks
+such as grouped convs) have no subspace to project into and are left unwrapped
+on standard PyTorch autograd. `nn.Embedding` lookup tables are always refused,
+even when their shape would fall into the full space. With `X:[T,n]` the
 Linear's input and `delta:[T,m]` the gradient at its output, `G = delta^T X`,
-and the Linear's backward returns, as gradients of storage-free leaves, what
-phase one would have read from `G`:
+and each tracked Linear's backward returns, as gradients of storage-free leaves,
+what phase one would have read from `G`:
 
 | | right | left |
 |---|---|---|
 | `Z` (step 3), exact | `delta^T (X Q)` | `X^T (delta Q)` |
 | the aim, replacing step 4's `A` | the token diagonal, `X^T (||delta_t||^2 * X Q)` | `delta` alone, `delta^T (delta Q)` |
 | `G P`, 16 Gaussian probes | `delta^T (X P)` | `delta^T (X P)` |
-| in the full space, `Z` and no aim | `delta^T X` | `X^T delta` |
 
 **The diagonal aim.** Step 4 aims at `G`'s own Gram, `G^T G = X^T (delta
 delta^T) X` on the right; its cross-token terms need `G`, and the token
@@ -608,12 +616,13 @@ load. `step()` collects the leaves itself; a closure would run its backward
 after that, so it raises. `zero_grad()` and a load drop leaves no step
 consumed, with the same warning as pending work.
 
-No `weight.grad` ever exists for a tracked matrix: gradient clipping,
+No `weight.grad` ever exists for a subspace-tracked Linear: gradient clipping,
 `GradScaler`, gradient-norm logging and anything else that reads it see only
-the fallback parameters. A tracked weight used outside its Linear, as a
+unwrapped full-space and fallback parameters. A tracked weight used outside its Linear, as a
 functional call, gets no gradient there and is not detected. The leaves are
 placed with the weights when it is built, so the model has its device and
-dtype by then. Refused with the reason, rather than trained wrong: a Linear
+dtype by then. Refused with the reason, rather than trained wrong: an
+`nn.Embedding` (lookup table, even in the full space), a tracked Linear
 subclass (its own forward would be replaced), a weight shared with another
 module, a tracked matrix that is not a Linear's weight, a Linear called more
 than once in the backward that fits its frame (each call fits its own), and
@@ -621,7 +630,7 @@ more than one process (the leaves are not all-reduced).
 
 ## Parameter eligibility
 
-`ndim == 2` is the structural gate `add_param_group` enforces, and it is not the
+`ndim in (2, 3)` is the structural gate `add_param_group` enforces, and it is not the
 precondition the method has. UsuiTrack tracks a subspace of a **shared linear
 map**: it assumes a weight's rows (or columns) are coordinates in one common
 space, so a basis fitted from a few batches means something for all of them.
@@ -650,7 +659,7 @@ policy; the library owns the structural rule.
 ## Fallback path
 
 Callers own a separate optimizer for everything UsuiTrack does not take --
-non-2D parameters and the excluded families above -- matching the standard Muon
+parameters outside its 2D/3D linear-map gate and the excluded families above -- matching the standard Muon
 split. The tested
 reference configuration uses AdamW with fp32 first/second moments, LR `1e-4`,
 `betas=(0.9,0.99)`, `eps=1e-8`, and zero weight decay; nothing about UsuiTrack
@@ -702,8 +711,8 @@ non-finite gradients are counted from the raw norm.
 | key | what it measures |
 |---|---|
 | `relative_step` | `sqrt(sum ||alpha U||^2) / sqrt(sum ||W||^2)` over every matrix of the step, against the weights after it, before rounding. `lr` whenever every matrix stepped under the trust rule and every moment fills its rank (step 8); below it by the rank the moments leave empty. A `fixed` group contributes its shape-sized step over its own `||W||`, so the read is `lr` only by coincidence there. The update is read before a norm bound's clamp (step 8) |
-| `grad_capture` | `||G_o Q|| / ||G||`: the share of the gradient's magnitude the frame catches. Reads the basis rather than the model |
-| `grad_capture_probe` | under molegrad, `||G_o Q||` over the probe estimate of `||G||` in place of `grad_capture`: a guide for sizing `rank_fraction`, noisy per matrix and able to exceed 1 |
+| `grad_capture` | `||G_o Q|| / ||G||` on tracked matrices (full-space matrices have no tracked frame and do not report it): the share of the gradient's magnitude the frame catches. Reads the basis rather than the model |
+| `grad_capture_probe` | under molegrad, `||G_o Q||` over the probe estimate of `||G||` on tracked matrices in place of `grad_capture`: a guide for sizing `rank_fraction`, noisy per matrix and able to exceed 1 |
 | `grad_moment_cosine` | this step's unit projected gradient against the moment *before* the blend, so the reading is not self-referential. Positive: the step under-travels and the gradient keeps its direction; negative: it overshoots |
 | `projected_grad_norm` | `||G_o Q||`. The step is blind to it; bursts mark outlier batches the fallback optimizer is not blind to |
 | `nonfinite_grads` | matrix gradients whose raw norm was non-finite and were sanitized. |

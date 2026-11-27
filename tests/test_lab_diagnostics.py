@@ -83,7 +83,23 @@ def test_frame_motion_is_sampled_across_param_groups():
     )
     optimizer.diagnostics = diagnostics
     _run(left + right, optimizer, 3)
-    assert diagnostics._sampled == set(left + right)
+    assert {param for param, _ in diagnostics._sampled} == set(left + right)
+    assert len(diagnostics._sampled) == 4
+
+
+def test_frame_motion_keeps_slices_of_a_tracked_3d_stack_separate():
+    """Slices of a tracked 3D `[k, m, n]` parameter keep independent snapshots and paths."""
+
+    torch.manual_seed(0)
+    stack = torch.nn.Parameter(torch.randn(3, ROWS, COLS))
+    diagnostics = LabDiagnostics(sample=4, snapshot_interval=2)
+    optimizer = UsuiTrack([stack], lr=1e-3, rank_fraction=RANK_FRACTION)
+    optimizer.diagnostics = diagnostics
+    _run([stack], optimizer, 6)
+    assert len(diagnostics._sampled) == 3
+    drained = optimizer.pop_diagnostics()
+    assert 0.0 < drained["transport_lag"] <= 1.0
+    assert 0.0 <= drained["transport_curve"] < 1.0
 
 
 def test_role_reads_reject_an_unknown_read():

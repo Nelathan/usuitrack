@@ -75,7 +75,7 @@ KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 class StochasticAdamW(Optimizer):
     """AdamW that keeps parameters and moments in bf16 with stochastic rounding.
 
-    The companion to UsuiTrack's matrix path: UsuiTrack owns 2D weights, and
+    The companion to UsuiTrack's matrix path: UsuiTrack owns 2D and stacked 3D weights, and
     every caller needs somewhere to put biases, norm gains, and any matrix the
     tracker excludes. Those are the weights that suffer *most* from bf16
     round-to-nearest -- measured on the same run, 1D gains and biases moved 74

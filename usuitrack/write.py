@@ -25,7 +25,7 @@ def _write_pass(pointers, rows, cols, alpha, sigma, seed, partials, M, N, R,
                 WRITE: tl.constexpr, LIFT: tl.constexpr, FULL: tl.constexpr, STOCHASTIC: tl.constexpr):
     tile_m = tl.program_id(0)
     tile_n = tl.program_id(1)
-    member = tl.program_id(2)
+    member = tl.program_id(2).to(tl.int64)
     weight = tl.load(pointers + member).to(tl.pointer_type(DTYPE))
     rm = tile_m * TILE + tl.arange(0, TILE)
     rn = tile_n * TILE + tl.arange(0, TILE)
@@ -47,7 +47,7 @@ def _write_pass(pointers, rows, cols, alpha, sigma, seed, partials, M, N, R,
         if STOCHASTIC:
             # bf16 keeps fp32's top 16 bits: adding 16 random low bits before truncating
             # carries into bit 16 with the discarded fraction's probability.
-            noise = tl.randint(tl.load(seed), (member.to(tl.int64) * M * N + offsets).to(tl.uint32)) & 0xFFFF
+            noise = tl.randint(tl.load(seed), (member * M * N + offsets).to(tl.uint32)) & 0xFFFF
             bits = (written.to(tl.int32, bitcast=True) + noise.to(tl.int32)) & -65536
             written = bits.to(tl.float32, bitcast=True)
         tl.store(weight + offsets, written.to(DTYPE), mask=inside)
@@ -65,6 +65,8 @@ def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Te
 
     if not all(param.is_contiguous() for param in params):
         raise ValueError("UsuiTrack: the CUDA weight write needs contiguous weights")
+    if params[0].dtype not in _TL_DTYPES:
+        raise ValueError(f"UsuiTrack: the CUDA weight write does not support {params[0].dtype}")
     count = len(params)
     M, N = params[0].shape
     # W = rows cols^T: on the input side the moment is [out, r] and the frame [in, r]. In the full
@@ -78,19 +80,20 @@ def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Te
                  col_b=cols.stride(0), col_n=cols.stride(1), col_r=cols.stride(2))
     kind = dict(DTYPE=_TL_DTYPES[params[0].dtype], TILE=TILE, RANK_CHUNK=RANK_CHUNK, FULL=frames is None, STOCHASTIC=params[0].dtype is torch.bfloat16)
     bounded = bounds != (None, None)
-    if fixed_scale is None or bounded:
-        partials = torch.empty(count, grid[0] * grid[1], 3, device=direction.device, dtype=torch.float32)
-        _write_pass[grid](pointers, rows, cols, partials, partials, partials, partials, **shape, **kind, WRITE=False, LIFT=bounded)
-        weight_sq, cross, lift_sq = partials.sum(dim=1).unbind(-1)
-    scale = lr * weight_sq.sqrt() if fixed_scale is None else torch.full((count,), fixed_scale, device=direction.device)
-    alpha = torch.full_like(scale, decay)
-    sigma = scale
-    if bounded:
-        # ||a W - s L||^2 from the partials: the clamp's factor without a pass over the result.
-        # A zero write has no direction to lift along and stays zero.
-        norm = (decay * decay * weight_sq - 2.0 * decay * scale * cross + scale * scale * lift_sq).clamp_min(0.0).sqrt()
-        factor = norm.clamp(*bounds) / norm.clamp_min(1e-12)
-        alpha, sigma = alpha * factor, sigma * factor
-    seed = torch.randint(0, 2**31 - 1, (1,), device=direction.device, dtype=torch.int32)
-    _write_pass[grid](pointers, rows, cols, alpha, sigma, seed, seed, **shape, **kind, WRITE=True, LIFT=True)
+    with torch.cuda.device(direction.device):
+        if fixed_scale is None or bounded:
+            partials = torch.empty(count, grid[0] * grid[1], 3, device=direction.device, dtype=torch.float32)
+            _write_pass[grid](pointers, rows, cols, partials, partials, partials, partials, **shape, **kind, WRITE=False, LIFT=bounded)
+            weight_sq, cross, lift_sq = partials.sum(dim=1).unbind(-1)
+        scale = lr * weight_sq.sqrt() if fixed_scale is None else torch.full((count,), fixed_scale, device=direction.device)
+        alpha = torch.full_like(scale, decay)
+        sigma = scale
+        if bounded:
+            # ||a W - s L||^2 from the partials: the clamp's factor without a pass over the result.
+            # A zero write has no direction to lift along and stays zero.
+            norm = (decay * decay * weight_sq - 2.0 * decay * scale * cross + scale * scale * lift_sq).clamp_min(0.0).sqrt()
+            factor = norm.clamp(*bounds) / norm.clamp_min(1e-12)
+            alpha, sigma = alpha * factor, sigma * factor
+        seed = torch.randint(0, 2**31 - 1, (1,), device=direction.device, dtype=torch.int32)
+        _write_pass[grid](pointers, rows, cols, alpha, sigma, seed, seed, **shape, **kind, WRITE=True, LIFT=True)
     return scale

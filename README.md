@@ -58,11 +58,14 @@ the optimizer is plain PyTorch.
 
 ## Use
 
-UsuiTrack only accepts 2D matrix parameters. Give it every `Linear`-style
-weight and route everything else to a separate optimizer, the same split Muon
-and other orthogonalized optimizers use. "Everything else" is wider than the
-non-2D tensors: lookup tables (embeddings) are 2D but are not shared linear
-maps, and belong in the fallback. `docs/SPEC.md` has the reasoning.
+UsuiTrack accepts 2D matrix parameters (`[m, n]`) and stacked 3D matrices
+(`[k, m, n]`, stepped as `k` independent `[m, n]` matrices, e.g. grouped
+convolution kernels `[G, c_out, c_in * kH * kW]` or MoE expert stacks `[E, out, in]`).
+Give it every `Linear`-style weight and route everything else (1D/4D tensors,
+biases, norms, and lookup tables) to a separate optimizer, the same split Muon
+and other orthogonalized optimizers use. Lookup tables (`nn.Embedding`) are 2D
+but are not shared linear maps, and belong in the fallback. `docs/SPEC.md` has
+the reasoning.
 
 Rank is not configured per matrix: `rank_fraction` (default `0.05`) sizes each
 matrix at `rank_fraction * sqrt(m * n)` rounded to the nearest multiple of 32 (at
@@ -80,14 +83,14 @@ torch's scheduler drives it, and the optimizer has no schedule of its own.
 ```python
 import torch
 from torch import nn
-from usuitrack import UsuiTrack
+from usuitrack import StochasticAdamW, UsuiTrack
 
 embedding_params = {id(p) for m in model.modules() if isinstance(m, nn.Embedding) for p in m.parameters()}
-matrix_params = [p for p in model.parameters() if p.ndim == 2 and id(p) not in embedding_params]
-other_params = [p for p in model.parameters() if p.ndim != 2 or id(p) in embedding_params]
+matrix_params = [p for p in model.parameters() if p.ndim in (2, 3) and id(p) not in embedding_params]
+other_params = [p for p in model.parameters() if p.ndim not in (2, 3) or id(p) in embedding_params]
 
 matrix_opt = UsuiTrack(matrix_params, lr=1e-4)
-other_opt = torch.optim.AdamW(other_params, lr=1e-4, betas=(0.9, 0.99))
+other_opt = StochasticAdamW(other_params, lr=1e-4, betas=(0.9, 0.99))
 
 loss = model(**batch).loss
 loss.backward()
@@ -126,11 +129,13 @@ matrix_opt = UsuiTrack(matrix_params, lr=1e-4)
 Molegrad(model, matrix_opt)  # after the model's device and dtype and the optimizer
 ```
 
-The loop is unchanged; `step()` collects the projections. Every matrix must be
-a plain `nn.Linear`'s weight, and the tracked weights have no `.grad`, so
-clipping, `GradScaler` and gradient-norm logging see only the fallback
-parameters. A setup it cannot handle raises with the reason. `docs/SPEC.md`,
-"Molegrad", has the contract.
+The loop is unchanged; `step()` collects the projections. `Molegrad` wraps only
+**subspace-tracked** plain `nn.Linear` weights (their weights have no `.grad`);
+full-space matrices (narrow `nn.Linear`s or full-space 3D stacks such as grouped
+convs) have no subspace to project into and stay on standard PyTorch autograd.
+`nn.Embedding` lookup tables and tracked non-`Linear` weights (including tracked
+3D stacks) are refused with the reason. `docs/SPEC.md`, "Molegrad", has the
+contract.
 
 See [`examples/`](examples) for a plain-PyTorch loop, an HF `Trainer`
 integration, and a full-finetune run through Unsloth's `FastModel` loader
@@ -167,15 +172,32 @@ above, not a mode of operation.
 
 ### Norm bounds
 
-A param group's `norm_bounds = (low, high)` clamps each matrix's Frobenius norm
-after every write into `[low, high]`, absolute norms the caller states; either
-side may be `None`, and the default `(None, None)` bounds nothing. A group per
-role sets that role's scale: `(None, c)` caps growth at `c` (pass a matrix's
-init norm to keep it from growing past it), and `(c, c)` pins it, so that with
-the trust rule `lr` stays the relative step for the whole run rather than
-shrinking as the weights grow. A floor lifts a zero-initialized matrix onto it
-from its first nonzero write. The bounds are configuration: a checkpoint load
-keeps the configured ones.
+A param group's `norm_bounds = (low, high)` clamps each `[m, n]` matrix's
+Frobenius norm after every write into `[low, high]` (per slice for a 3D
+`[k, m, n]` stack), absolute norms the caller states; either side may be `None`,
+and the default `(None, None)` bounds nothing. For pretraining under
+`step_rule="fixed"` with `std = 1/sqrt(fan_in)` init, each matrix's expected
+init norm is `sqrt(fan_out)`, so grouping by `param.shape[-2]` gives every shape
+its natural ceiling:
+
+```python
+import math
+from collections import defaultdict
+
+by_fan_out = defaultdict(list)
+for p in matrix_params:
+    by_fan_out[p.shape[-2]].append(p)
+groups = [
+    {"params": ps, "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, math.sqrt(fan_out))}
+    for fan_out, ps in by_fan_out.items()
+]
+matrix_opt = UsuiTrack(groups, lr=1e-2)
+```
+
+`(c, c)` pins the norm so that with the trust rule `lr` stays the relative step
+for the whole run rather than shrinking as the weights grow. A floor lifts a
+zero-initialized matrix onto it from its first nonzero write. The bounds are
+configuration: a checkpoint load keeps the configured ones.
 
 ### Step rule and zero-initialized matrices
 

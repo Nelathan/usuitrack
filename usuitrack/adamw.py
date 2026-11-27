@@ -90,6 +90,7 @@ def step(fixed: Table, grads: list[Tensor], scalars: list[float], dtype: torch.d
     pointers = torch.tensor([g.data_ptr() for g in grads], dtype=torch.int64).pin_memory().to(device, non_blocking=True)
     values = torch.tensor(scalars, dtype=torch.float32).pin_memory().to(device, non_blocking=True)
     seed = torch.randint(0, 2**31 - 1, (1,), device=device, dtype=torch.int32)
-    _adamw[(fixed.chunk_member.numel(),)](fixed.params, pointers, fixed.avgs, fixed.squares, values, fixed.chunk_member,
-                                         fixed.member_first, fixed.numels, seed, P_DTYPE=_TL_DTYPES[dtype],
-                                         S_DTYPE=_TL_DTYPES[state_dtype], BLOCK=BLOCK, STOCHASTIC=dtype is torch.bfloat16)
+    with torch.cuda.device(device):
+        _adamw[(fixed.chunk_member.numel(),)](fixed.params, pointers, fixed.avgs, fixed.squares, values, fixed.chunk_member,
+                                             fixed.member_first, fixed.numels, seed, P_DTYPE=_TL_DTYPES[dtype],
+                                             S_DTYPE=_TL_DTYPES[state_dtype], BLOCK=BLOCK, STOCHASTIC=dtype is torch.bfloat16)

@@ -16,11 +16,6 @@ from . import frame
 from .optimizer import Prepared, UsuiTrack
 
 PROBES = 16
-ALIGN = 16
-
-
-def _aligned(width: int) -> int:
-    return -(-width // ALIGN) * ALIGN
 
 
 class _Projected(torch.autograd.Function):
@@ -37,7 +32,7 @@ class _Projected(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad: Tensor):
         x, weight, probes, test = ctx.saved_tensors
-        right, full = ctx.module.right, ctx.module.full
+        right = ctx.module.right
         grad_x = grad @ weight
         stream = x.reshape(-1, x.shape[-1])
         delta = grad.reshape(-1, grad.shape[-1])
@@ -49,33 +44,24 @@ class _Projected(torch.autograd.Function):
             basis = fitted = frame.range_find(gradient, test)
         else:
             basis = ctx.module.basis
-        if full:
-            # No frame: `Z` is the oriented gradient itself, and there is no aim.
-            z = delta.mT @ stream if right else stream.mT @ delta
-            action, probed = None, delta.mT @ (stream @ probes)
         # The probes ride with the frame in one GEMM over each stream: [Q | P].
-        elif right:
-            rank, count = basis.shape[-1], probes.shape[-1]
-            # Zero columns pad [Q | P] to a multiple of ALIGN: an unaligned width
-            # (any rank not a multiple of 16) drops cuBLAS off its tensor-core tiles.
-            width = _aligned(rank + count)
-            joined = torch.cat([basis, probes, basis.new_zeros(basis.shape[0], width - rank - count)], dim=1)
-            projected_x = stream @ joined
+        # Tracked ranks are multiples of 32 and PROBES = 16, so [Q | P] is already 16-aligned.
+        if right:
+            rank = basis.shape[-1]
+            projected_x = stream @ torch.cat([basis, probes], dim=1)
             z_probed = delta.mT @ projected_x
-            z, probed = z_probed[:, :rank], z_probed[:, rank:rank + count]
+            z, probed = z_probed[:, :rank], z_probed[:, rank:]
             # ||delta_t||^2 without an fp32 copy of delta; zero past the last
             # supervised token, so it also masks the rows G never sees.
             weights = torch.linalg.vector_norm(delta, dim=-1, keepdim=True, dtype=torch.float32).square()
-            # Aligned too: the columns past `rank` are the probes' and are cut after.
-            action = (stream.mT @ (projected_x[:, :_aligned(rank)] * weights).to(stream.dtype))[:, :rank]
+            action = stream.mT @ (projected_x[:, :rank] * weights).to(stream.dtype)
         else:
             rank = basis.shape[-1]
             projected_delta = delta @ basis
             z = stream.mT @ projected_delta
             action_probed = delta.mT @ torch.cat([projected_delta, stream @ probes], dim=1)
             action, probed = action_probed[:, :rank], action_probed[:, rank:]
-        action = None if action is None else action.float()
-        return grad_x, None, grad_bias, fitted, None, None, None, None, z, action, probed.float()
+        return grad_x, None, grad_bias, fitted, None, None, None, None, z, action.float(), probed.float()
 
 
 def _anchor(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> Tensor:
@@ -84,17 +70,15 @@ def _anchor(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) ->
 
 
 class MoleLinear(torch.nn.Linear):
-    """A Linear whose weight gradient arrives projected; `Molegrad` swaps
-    every tracked Linear's class to this."""
+    """A tracked Linear whose weight gradient arrives projected; `Molegrad` swaps
+    every tracked (subspace) Linear's class to this."""
 
-    basis: Tensor | None
-    """The held frame; `None` in the full space."""
+    basis: Tensor
+    """The held frame `[d, r]`."""
     probes: Tensor
     test: Tensor | None
     """The range finder's draw while the basis waits for its fit, drawn outside any compiled region."""
     right: bool
-    full: bool
-    """The full space: no frame, and the backward forms no aim."""
     z: Tensor
     action: Tensor
     probed: Tensor
@@ -103,20 +87,21 @@ class MoleLinear(torch.nn.Linear):
         if not torch.is_grad_enabled():
             return F.linear(x, self.weight, self.bias)
         # A basis that still requires grad is waiting for its fit.
-        fit = self.basis is not None and self.basis.requires_grad
+        fit = self.basis.requires_grad
         return _Projected.apply(x, self.weight, self.bias, self.basis, self.probes, self.test, self, fit, self.z, self.action, self.probed)
 
 
 class Molegrad:
-    """Trains `optimizer`'s matrices from projections, never forming `G`; build
-    it after the optimizer, before the first backward."""
+    """Trains `optimizer`'s tracked (subspace) matrices from projections, never forming `G`;
+    build it after the optimizer, before the first backward. Full-space matrices have no
+    subspace to project into and stay on PyTorch autograd."""
 
     def __init__(self, model: torch.nn.Module, optimizer: UsuiTrack) -> None:
         self.optimizer = optimizer
         groups = {param: group for group in optimizer.param_groups for param in group["params"]}
         self._projected: list[MoleLinear] = []
         self._fitted: dict[Tensor, MoleLinear] = {}
-        self._probes: dict[tuple[int, torch.device], Tensor] = {}
+        self._probes: dict[tuple[int, torch.device, torch.dtype], Tensor] = {}
         self._generators: dict[torch.device, torch.Generator] = {}
         if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
             raise ValueError("Molegrad: the projected gradients are not all-reduced across processes")
@@ -128,18 +113,22 @@ class Molegrad:
             if len(owners[param]) > 1:
                 (name, _module), (other, _other_module) = owners[param][:2]
                 raise ValueError(f"{name}: its weight is shared with {other}, which would get no gradient")
+            for name, module in owners[param]:
+                if isinstance(module, torch.nn.Embedding):
+                    raise ValueError(f"{name}: Embedding is a lookup table, not a linear map; pass it to the fallback optimizer")
         for param in list(groups):
+            group = groups[param]
+            shape = param.shape[-2:]
+            # Molegrad is for subspace-tracked matrices only: a full-space matrix always forms `G`,
+            # so it stays on standard PyTorch autograd (whether Linear or a stacked 3D parameter).
+            if frame.is_full(shape, frame.rank(shape, group["rank_fraction"])):
+                groups.pop(param)
+                continue
             for name, module in owners[param]:
                 if isinstance(module, torch.nn.Linear) and module.weight is param:
                     if type(module) is not torch.nn.Linear:
                         raise ValueError(f"{name}: {type(module).__name__} has its own forward, which projecting would replace")
                     self._project(module, groups.pop(param))
-        # A matrix in its full space always forms `G`, so leaving a non-Linear one (e.g. a grouped conv
-        # stack) on autograd costs no memory; tracked non-Linears are still refused.
-        for param in list(groups):
-            shape = param.shape[-2:]
-            if frame.is_full(shape, frame.rank(shape, groups[param]["rank_fraction"])):
-                groups.pop(param)
         if groups:
             raise ValueError(f"Molegrad: {len(groups)} tracked matrices are not Linears and would still form G")
         optimizer.register_load_state_dict_post_hook(self._after_load)
@@ -200,7 +189,7 @@ class Molegrad:
             raw_norm = torch.where(torch.isfinite(estimate), estimate, torch.nan)
             z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
             aim = None
-            if not (module.full or param in self._fitted):
+            if param not in self._fitted:
                 aim = frame.aim(torch.nan_to_num(action, nan=0.0, posinf=0.0, neginf=0.0), module.basis)
             self.optimizer._pending[param] = Prepared(z, torch.linalg.vector_norm(z, dtype=torch.float32), aim, raw_norm, probed=True)
             prepared = True
@@ -215,8 +204,7 @@ class Molegrad:
         length, other = (weight.shape[1], weight.shape[0]) if right else (weight.shape[0], weight.shape[1])
         module.__class__ = MoleLinear
         module.right = right
-        module.full = frame.is_full(weight.shape, rank)
-        module.basis = None if module.full else torch.zeros(length, rank, dtype=weight.dtype, device=weight.device)
+        module.basis = torch.zeros(length, rank, dtype=weight.dtype, device=weight.device)
         module.probes = self._probe(weight.shape[1], weight.device, weight.dtype)
         module.z = _anchor((other, rank), weight.dtype, weight.device)
         module.action = _anchor((length, rank), torch.float32, weight.device)
@@ -233,9 +221,6 @@ class Molegrad:
         """The frame lives only in optimizer state, which a load replaces: the
         module reads it from there, or holds a leaf that waits for its fit."""
 
-        if module.full:
-            module.test = None
-            return
         weight = module.weight
         held = self.optimizer.state[weight].get("frame")
         if held is not None:

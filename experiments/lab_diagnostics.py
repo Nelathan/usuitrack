@@ -51,10 +51,10 @@ class LabDiagnostics(Diagnostics):
         self.role_reads = frozenset(role_reads)
         self.sample_size = sample
         self.snapshot_interval = snapshot_interval
-        self._sampled: set[Tensor] = set()
-        self._updates: dict[Tensor, int] = {}
-        self._snapshots: dict[Tensor, Tensor] = {}
-        self._paths: dict[Tensor, Tensor] = {}
+        self._sampled: set[tuple[Tensor, int]] = set()
+        self._updates: dict[tuple[Tensor, int], int] = {}
+        self._snapshots: dict[tuple[Tensor, int], Tensor] = {}
+        self._paths: dict[tuple[Tensor, int], Tensor] = {}
         self._indices: dict[tuple, Tensor] = {}
 
     def add_each(self, name: str, values: Tensor, params: list[Tensor], total: bool = False) -> None:
@@ -89,30 +89,39 @@ class LabDiagnostics(Diagnostics):
         root = math.sqrt(rotation.shape[-1])
         self.add_each("transport_correction", torch.linalg.vector_norm(rotation - rotation.mT, dim=(-2, -1)) / (2.0 * root), params)
 
-        # The first `sample` matrices to move, across every group.
+        # Key each slice by (param, occurrence_in_block) so slices of a tracked 3D stack stay distinct.
+        seen: dict[Tensor, int] = {}
+        keys: list[tuple[Tensor, int]] = []
         for param in params:
+            occ = seen.get(param, 0)
+            seen[param] = occ + 1
+            keys.append((param, occ))
+
+        # The first `sample` matrices to move, across every group.
+        for key in keys:
             if len(self._sampled) >= self.sample_size:
                 break
-            self._sampled.add(param)
-        members = [member for member, param in enumerate(params) if param in self._sampled]
+            self._sampled.add(key)
+        members = [member for member, key in enumerate(keys) if key in self._sampled]
         if not members:
             return
         index = self._index(members, before.device)
         sampled = [params[member] for member in members]
+        sampled_keys = [keys[member] for member in members]
         start, end = before[index].float(), moved.frame[index].float()
         speeds = torch.linalg.vector_norm(end - start @ (start.mT @ end), dim=(-2, -1)) / root
         self.add_each("transport_speed", speeds, sampled)
         if self.snapshot_interval <= 0:
             return
-        for param, speed, current in zip(sampled, speeds.unbind(0), end.unbind(0), strict=True):
-            path = self._paths.get(param)
-            self._paths[param] = speed if path is None else path + speed
-            self._updates[param] = self._updates.get(param, 0) + 1
-            if self._updates[param] % self.snapshot_interval:
+        for key, speed, current in zip(sampled_keys, speeds.unbind(0), end.unbind(0), strict=True):
+            path = self._paths.get(key)
+            self._paths[key] = speed if path is None else path + speed
+            self._updates[key] = self._updates.get(key, 0) + 1
+            if self._updates[key] % self.snapshot_interval:
                 continue
-            previous = self._snapshots.get(param)
-            self._snapshots[param] = current.clone()
-            path = self._paths.pop(param)
+            previous = self._snapshots.get(key)
+            self._snapshots[key] = current.clone()
+            path = self._paths.pop(key)
             if previous is None:
                 continue
             overlap = previous.mT @ current
