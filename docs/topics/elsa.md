@@ -19,12 +19,14 @@ arms directly. Evidence from the initial exploration lives in
   (`d=256, r=32`, seed 1: `+46.9pp` val acc at step 1600, `-200` steps to 95%,
   beating exact $O(N^2)$ ANNA; seed 2: baseline already grokked at step 1400
   with no plateau to break).
-- **Measured on LFM3-1.7B finetuning (300 steps, 24 mixer writers, `lam=0.1`,
-  `cost_axis_split`):** engineering overhead negligible (`3.28 s/step`, `+140 MB`
-  peak VRAM, zero Dynamo recompile warnings), but **hurt finetuning**
-  (`+0.052` target, `2x` source forgetting) while raising `grad_capture_probe`
-  (`0.786 -> 0.832`) and revealing a critical **moment-amplification calibration
-  rule** for `nanodit` (see E6 below).
+- **Measured on LFM3-1.7B finetuning (300 steps, 24 mixer writers, `lam=0.1`
+  and `lam=0.01`, `cost_axis_split`):** engineering overhead negligible
+  (`3.28–3.43 s/step`, `+140 MB` peak VRAM, zero Dynamo recompile warnings).
+  `lam=0.1` clearly over-regularized (`+0.052` target, `moment_persistence +1.84`);
+  `lam=0.01` kept `moment_persistence` near zero (`+0.0099`) and `source`
+  in line (`2.6964`), with a small `+0.0086` target lag against an unpaired
+  2026-11-15 baseline while `mean_cos` rose `0.54 -> 0.914` and `elsa_loss`
+  was still falling at step 300 (see E6 below).
 - **Unmeasured on continuous pretraining (`nanodit`).**
 
 ## Settled shape (why one path)
@@ -162,33 +164,38 @@ and `elsa/grad_ratio`. Does fusing writer inputs raise `grad_capture_probe`
 Standard arm (`seed=1`, `lr=4e-5`, `beta=0.95`, `rank_fraction=0.05`, Molegrad,
 compiled decoder layers, activation checkpointing, 300 steps), ELSA on all 24
 mixer writers (`o_proj` + `conv.out_proj`, `k=16->64` snapped to powers of 2,
-`polar_sum`, `revival="cost_axis_split"`, `lam=0.1` after warmup `50->100`,
-calibrated to raw `grad_ratio=0.014`/layer):
+`polar_sum`, `revival="cost_axis_split"`, warmup `50->100`). Note: baseline
+`defaults-xside-mole-s1` is an **unpaired** 2026-11-15 run (prior to `df79f02` /
+`04bc6b5`) whose `source` retention was logged at step 500, not 300.
 
-| metric | `defaults-xside-mole-s1` (baseline) | `elsa` (`lam=0.1`, 300 steps) |
-|---|---:|---:|
-| target @100 / @200 / @300 | `1.4232` / `1.3726` / `1.3557` | `1.4536` / `1.4352` / `1.4078` (`+0.052`) |
-| source delta | `+0.0475` (@500) | `+0.0956` (@300 — `2x` forgetting) |
-| `grad_capture_probe` | `0.7858` | **`0.8315`** (`+4.6pp`) |
-| `grad_moment_cosine` | `-0.0072` | **`+0.0615`** |
-| `moment_persistence` | `-0.0010` | **`+1.8404`** |
-| `grad_norm` | `2.678` | `3.759` (`+40%`) |
-| `s/step` / peak VRAM | `3.56 s` (Nov 15) / `7.49 GB` | **`3.28 s` / `7.63 GB`** (`+140 MB`) |
+| metric | `defaults-xside-mole-s1` (unpaired) | `elsa lam=0.1` (300 steps) | `elsa lam=0.01` (300 steps) |
+|---|---:|---:|---:|
+| target @100 / @200 / @300 | `1.4232` / `1.3726` / `1.3557` | `1.4536` / `1.4352` / `1.4078` | `1.4245` / `1.3776` / `1.3644` |
+| source delta (from `2.6494`) | `+0.0475` (@500) | `+0.0956` (@300) | `+0.0471` (@300) |
+| `grad_capture_probe` | `0.7858` | `0.8315` | `0.7939` |
+| `grad_moment_cosine` | `-0.0072` | `+0.0615` | `+0.0465` |
+| `moment_persistence` | `-0.0010` | `+1.8404` | `+0.0099` |
+| `grad_norm` | `2.678` | `3.759` | `2.363` |
+| `elsa/mean_cos` (step 25 -> 300) | — | — | `0.543 -> 0.914` (`eff_k ~ 15.2`) |
+| `elsa/grad_ratio` (step 100 -> 300) | — | `0.014` (probe) | `0.0009 -> 0.0002` |
+| `s/step` / peak VRAM | `3.56 s` / `7.49 GB` | `3.28 s` / `7.63 GB` | `3.43 s` / `7.63 GB` |
 
 **Mechanism & takeaway:**
-1. **Zero engineering overhead at 1.7B scale:** `3.28 s/step` (`5000 tok/s`),
-   `+140 MB` peak VRAM, zero Dynamo recompile warnings after power-of-2 `K`
-   snapping and a shared `_elsa_pre_hook` function.
-2. **Revival is essential on real transformers:** in the 5-step probe without
-   revival, `eff_k` collapsed `22.5 -> 3.88` (`dead=26.7%`); with
-   `cost_axis_split`, revival reversed it (`3.84 -> 5.82` by step 11).
-3. **Why `lam=0.1` over-regularized LFM3:** at trained `lr`, the persistent
-   task directions are already drained out of the spectrum (so `moment_persistence`
-   sits near `0` and `grad_moment_cosine` near `-0.007`), while ELSA's centroid
-   pull stays persistent across batches. Inside `UsuiTrack`'s EMA moment
-   (`beta=0.95`), that persistent pull accumulated coherently against the
-   drained task stream (`moment_persistence` jumped `-0.001 -> +1.84`,
-   `grad_norm +40%`), pulling pretrained weights off pretrained geometry even
-   while raising `grad_capture_probe` (`0.786 -> 0.832`). On `nanodit`
-   (`beta=0.99`, even lower task cosine), start much gentler (`grad_ratio ~
-   0.001–0.003`/layer) so ELSA does not overwhelm the drained task signal.
+1. **Zero engineering overhead at 1.7B scale:** `3.28–3.43 s/step`, `+140 MB`
+   peak VRAM, zero Dynamo recompile warnings after power-of-2 `K` snapping and
+   a shared `_elsa_pre_hook` function.
+2. **Revival is essential on real transformers:** without revival, `eff_k`
+   collapsed `22.5 -> 3.88` (`dead=26.7%`); with `cost_axis_split`, `eff_k`
+   lifted `8.3 -> 17.0` during warmup and held `~15` through step 300.
+3. **Watch `elsa/mean_cos` and `grad_moment_cosine`, not just `grad_ratio`:**
+   at trained `lr`, persistent task directions are drained out of the spectrum
+   (leaving task `grad_moment_cosine` near zero or negative), so even at
+   `lam=0.01` (`grad_ratio = 0.0002–0.0009`) ELSA kept `grad_moment_cosine` at
+   `+0.0465` and drove `mean_cos` from `0.54` to `0.914` while `elsa_loss` was
+   still falling (`0.58 -> 0.17`).
+4. **Evaluate for representation quality / long horizon, not short-run speed:**
+   low-rate ELSA (`lam=0.01` or lower) is a gentle structure regularizer — it
+   fuses diffuse clouds and `cost_axis_split` bisects high-variance ones along
+   PC1 (with no inter-centroid repulsion). Its payoff, if any, is on long runs
+   (5k+ steps) or pretraining (`nanodit` samples, generalization, subspace
+   capture), not faster 300-step loss descent.

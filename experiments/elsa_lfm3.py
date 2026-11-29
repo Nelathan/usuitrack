@@ -118,7 +118,7 @@ def main() -> None:
 
     def wrapped_wandb_log(wandb_run, data, step):
         elsa: Elsa | None = state["elsa"]
-        if elsa is not None and not state["probe_lams"] and any(k.startswith("usuitrack/") for k in data):
+        if elsa is not None and not state["probe_lams"] and any(k.startswith(("opt/", "usuitrack/")) for k in data):
             d = elsa.pop_diagnostics()
             if d:
                 data = dict(data)
