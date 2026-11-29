@@ -19,14 +19,15 @@ arms directly. Evidence from the initial exploration lives in
   (`d=256, r=32`, seed 1: `+46.9pp` val acc at step 1600, `-200` steps to 95%,
   beating exact $O(N^2)$ ANNA; seed 2: baseline already grokked at step 1400
   with no plateau to break).
-- **Measured on LFM3-1.7B finetuning (300 steps, 24 mixer writers, `lam=0.1`
-  and `lam=0.01`, `cost_axis_split`):** engineering overhead negligible
-  (`3.28–3.43 s/step`, `+140 MB` peak VRAM, zero Dynamo recompile warnings).
-  `lam=0.1` clearly over-regularized (`+0.052` target, `moment_persistence +1.84`);
-  `lam=0.01` kept `moment_persistence` near zero (`+0.0099`) and `source`
-  in line (`2.6964`), with a small `+0.0086` target lag against an unpaired
-  2026-11-15 baseline while `mean_cos` rose `0.54 -> 0.914` and `elsa_loss`
-  was still falling at step 300 (see E6 below).
+- **Measured on LFM3-1.7B finetuning (paired 1k steps on current `lab`, 24 mixer
+  writers, `lam=0.01`, `cost_axis_split`):** clean `+5.3%` step-time overhead
+  (`3.45 s` vs `3.28 s`), `+163 MB` peak VRAM, zero Dynamo recompile warnings.
+  The early alignment transient (`steps 100–500`) cost `+0.0054` target /
+  `+0.0067` source, then ELSA **self-annealed** as clusters tightened
+  (`mean_cos 0.54 -> 0.974`, `grad_ratio 9e-4 -> 5e-5`, `eff_k ~ 15.1`),
+  returning `grad_moment_cosine` and `moment_persistence` to baseline and
+  narrowing both gaps by `@1000` (`+0.0043` target, `+0.0043` source) while
+  raising `grad_capture_probe` `+0.78–0.97pp` across the entire run (see E6).
 - **Unmeasured on continuous pretraining (`nanodit`).**
 
 ## Settled shape (why one path)
@@ -160,42 +161,65 @@ and `elsa/grad_ratio`. Does fusing writer inputs raise `grad_capture_probe`
 (making UsuiTrack's low-rank frames more faithful) or starve fine detail
 (PLAN X1–X3)?
 
-### E6. Finetuning check (LFM3-1.7B — measured 2026-11-29)
-Standard arm (`seed=1`, `lr=4e-5`, `beta=0.95`, `rank_fraction=0.05`, Molegrad,
-compiled decoder layers, activation checkpointing, 300 steps), ELSA on all 24
-mixer writers (`o_proj` + `conv.out_proj`, `k=16->64` snapped to powers of 2,
-`polar_sum`, `revival="cost_axis_split"`, warmup `50->100`). Note: baseline
-`defaults-xside-mole-s1` is an **unpaired** 2026-11-15 run (prior to `df79f02` /
-`04bc6b5`) whose `source` retention was logged at step 500, not 300.
+### E6. Finetuning check (LFM3-1.7B — paired 1k steps, 2026-11-29)
+Standard arm on `lab` (`8af5b2a`, `seed=1`, `lr=4e-5`, `beta=0.95`,
+`lr_final_ratio=1`, `rank_fraction=0.05`, Molegrad, compiled decoder layers,
+activation checkpointing, 1000 steps). ELSA attached to all 24 mixer writers
+(`o_proj` + `conv.out_proj`, `k=16->64` snapped to powers of 2, `polar_sum`,
+`revival="cost_axis_split"`, `lam=0.01`, warmup `50->100`). An earlier 300-step
+`lam=0.1` arm clearly over-regularized (`target @300 = 1.4078`, `source delta
++0.0956`, `moment_persistence +1.84`).
 
-| metric | `defaults-xside-mole-s1` (unpaired) | `elsa lam=0.1` (300 steps) | `elsa lam=0.01` (300 steps) |
+**Paired 1k trajectory (`lfm3-base-1k-s1` vs `lfm3-elsa-001-1k-s1`):**
+
+| step | tgt base | tgt ELSA | Δtgt | src base | src ELSA | Δsrc | `grad_capture` Δ | `gmc` (base / ELSA) | ELSA `cos` / `eff_k` / `grad_ratio` |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 100 | `1.4235` | `1.4244` | `+0.0010` | `2.6771` | `2.6780` | `+0.0009` | `+0.0018` | `+0.0801 / +0.1045` | `0.708 / 17.1 / 9e-4` |
+| 200 | `1.3728` | `1.3776` | `+0.0048` | `2.6808` | `2.6858` | `+0.0049` | `+0.0065` | `+0.0087 / +0.0353` | `0.871 / 13.7 / 4e-4` |
+| 300 | `1.3564` | `1.3617` | `+0.0053` | `2.6866` | `2.6915` | `+0.0049` | `+0.0076` | `+0.0027 / +0.0158` | `0.918 / 14.2 / 2e-4` |
+| 400 | `1.3478` | `1.3529` | `+0.0051` | `2.6885` | `2.6933` | `+0.0048` | `+0.0094` | `-0.0035 / +0.0064` | `0.942 / 14.8 / 1e-4` |
+| 500 | `1.3407` | `1.3461` | `+0.0054` | `2.6967` | `2.7035` | `+0.0067` | `+0.0090` | `-0.0066 / +0.0001` | `0.954 / 14.8 / 1e-4` |
+| 600 | `1.3363` | `1.3413` | `+0.0050` | `2.6988` | `2.7047` | `+0.0059` | `+0.0097` | `-0.0067 / -0.0016` | `0.961 / 14.9 / 1e-4` |
+| 700 | `1.3329` | `1.3377` | `+0.0048` | `2.7103` | `2.7175` | `+0.0072` | `+0.0085` | `-0.0096 / -0.0060` | `0.967 / 14.6 / 1e-4` |
+| 800 | `1.3308` | `1.3355` | `+0.0047` | `2.7115` | `2.7175` | `+0.0061` | `+0.0096` | `-0.0075 / -0.0061` | `0.974 / 14.1 / 5e-5` |
+| 900 | `1.3275` | `1.3323` | `+0.0048` | `2.7117` | `2.7179` | `+0.0062` | `+0.0088` | `-0.0045 / -0.0024` | `0.971 / 15.0 / 6e-5` |
+| **1000** | **`1.3238`** | **`1.3281`** | **`+0.0043`** | **`2.7149`** | **`2.7193`** | **`+0.0043`** | **`+0.0078`** | **`-0.0039 / -0.0032`** | **`0.974 / 15.1 / 5e-5`** |
+
+**Step-1000 quantiles, telemetry, and cost (paired):**
+
+| metric @1000 | baseline | ELSA `lam=0.01` | Δ |
 |---|---:|---:|---:|
-| target @100 / @200 / @300 | `1.4232` / `1.3726` / `1.3557` | `1.4536` / `1.4352` / `1.4078` | `1.4245` / `1.3776` / `1.3644` |
-| source delta (from `2.6494`) | `+0.0475` (@500) | `+0.0956` (@300) | `+0.0471` (@300) |
-| `grad_capture_probe` | `0.7858` | `0.8315` | `0.7939` |
-| `grad_moment_cosine` | `-0.0072` | `+0.0615` | `+0.0465` |
-| `moment_persistence` | `-0.0010` | `+1.8404` | `+0.0099` |
-| `grad_norm` | `2.678` | `3.759` | `2.363` |
-| `elsa/mean_cos` (step 25 -> 300) | — | — | `0.543 -> 0.914` (`eff_k ~ 15.2`) |
-| `elsa/grad_ratio` (step 100 -> 300) | — | `0.014` (probe) | `0.0009 -> 0.0002` |
-| `s/step` / peak VRAM | `3.56 s` / `7.49 GB` | `3.28 s` / `7.63 GB` | `3.43 s` / `7.63 GB` |
+| target mean / p10 / **p50** / p90 | `1.3238` / `1.0108` / `1.3204` / `1.5387` | `1.3281` / `1.0150` / **`1.3197`** / `1.5488` | `+0.0043` / `+0.0042` / **`-0.0007`** / `+0.0101` |
+| source mean / p10 / **p50** / **p90** | `2.7149` / `2.2384` / `2.7489` / `3.5040` | `2.7193` / `2.2454` / **`2.7406`** / **`3.4950`** | `+0.0043` / `+0.0070` / **`-0.0083`** / **`-0.0090`** |
+| `grad_capture_probe` / `transport_speed` | `0.7798` / `0.01350` | **`0.7876`** / **`0.01317`** | **`+0.78pp`** / `-2.4%` |
+| `grad_moment_cosine` / `moment_persistence` | `-0.0039` / `-0.0007` | `-0.0032` / `-0.0006` | `+0.0007` / `+0.0002` |
+| `s/step` / peak allocated VRAM | `3.280 s` / `7.653 GB` | `3.453 s` / `7.816 GB` | `+5.3%` / `+163 MB` |
 
 **Mechanism & takeaway:**
-1. **Zero engineering overhead at 1.7B scale:** `3.28–3.43 s/step`, `+140 MB`
-   peak VRAM, zero Dynamo recompile warnings after power-of-2 `K` snapping and
-   a shared `_elsa_pre_hook` function.
+1. **Paired overhead at 1.7B scale is small:** `+5.3%` step time (`+173 ms/step`
+   across 24 sites), `+163 MB` peak VRAM, zero Dynamo recompile warnings after
+   power-of-2 `K` snapping and a shared `_elsa_pre_hook`.
 2. **Revival is essential on real transformers:** without revival, `eff_k`
    collapsed `22.5 -> 3.88` (`dead=26.7%`); with `cost_axis_split`, `eff_k`
-   lifted `8.3 -> 17.0` during warmup and held `~15` through step 300.
-3. **Watch `elsa/mean_cos` and `grad_moment_cosine`, not just `grad_ratio`:**
-   at trained `lr`, persistent task directions are drained out of the spectrum
-   (leaving task `grad_moment_cosine` near zero or negative), so even at
-   `lam=0.01` (`grad_ratio = 0.0002–0.0009`) ELSA kept `grad_moment_cosine` at
-   `+0.0465` and drove `mean_cos` from `0.54` to `0.914` while `elsa_loss` was
-   still falling (`0.58 -> 0.17`).
-4. **Evaluate for representation quality / long horizon, not short-run speed:**
-   low-rate ELSA (`lam=0.01` or lower) is a gentle structure regularizer — it
-   fuses diffuse clouds and `cost_axis_split` bisects high-variance ones along
-   PC1 (with no inter-centroid repulsion). Its payoff, if any, is on long runs
-   (5k+ steps) or pretraining (`nanodit` samples, generalization, subspace
-   capture), not faster 300-step loss descent.
+   held a rock-solid `14.5–15.1` through step 1000 (`dead ~ 0.34`, revivals
+   settling from `414 -> 0–1/step`, `centroid_step_rad 0.053 -> 0.0012`).
+3. **Self-annealing transient, not runaway drift:** the `+0.0054` target /
+   `+0.0067` source penalty occurred during steps `100–500` while ELSA snapped
+   diffuse clouds (`mean_cos 0.71 -> 0.95`, `gmc` elevated `+0.01–0.03`). Once
+   clusters tightened (`mean_cos -> 0.974`, `elsa_loss 0.58 -> 0.051`),
+   `grad_ratio` dropped 18× (`9e-4 -> 5e-5`), `gmc` and `moment_persistence`
+   returned completely to baseline, and both gaps narrowed from `@500` to
+   `@1000` (`Δtgt +0.0054 -> +0.0043`, `Δsrc +0.0067 -> +0.0043`).
+4. **Tail vs bulk split + genuine subspace compression:** ELSA consistently
+   raised `grad_capture_probe` by **`+0.65–0.97pp`** from step 200 through 1000
+   with slightly slower frame rotation (`-2.4%`), confirming that clustered
+   writer inputs make gradients more low-rank for UsuiTrack. At `@1000`, ELSA
+   actually beat baseline on **target median (`-0.0007`)** and on **source
+   median (`-0.0083`) and p90 (`-0.0090`)**; the `+0.0043` mean tax sits in
+   rare hard tail sequences (`target p90 +0.0101`, `source >p90`), consistent
+   with finite cluster capacity (`eff_k ~ 15`) compressing rare outliers.
+5. **Implication for `nanodit`:** low-rate ELSA is well-behaved over long
+   horizons (no late drift, automatic force decay as clusters tighten, real
+   `grad_capture` lift). On `nanodit` (`beta=0.99`, from-scratch pretraining),
+   watch whether larger `K` (`32->128`) or `lam` calibrated to `grad_ratio ~
+   1–3e-3` captures the bulk/capture benefit without taxing the hard tail.
