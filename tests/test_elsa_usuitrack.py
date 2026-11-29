@@ -30,11 +30,11 @@ def test_elsa_works_with_usuitrack_and_molegrad_either_order(attach_before_moleg
     opt = UsuiTrack([{"params": mats, "frame_init": "random"}], lr=1e-3, rank_fraction=0.05, side="right")
 
     if attach_before_molegrad:
-        elsa = Elsa.attach(blk, names=["out"], k_early=8, k_late=8, lam=0.2, accum_steps=2, diagnostics=True)
+        elsa = Elsa.attach(blk, names=["out"], k=8, lam=0.2, accum_steps=2, diagnostics=True)
         mole = Molegrad(blk, opt)
     else:
         mole = Molegrad(blk, opt)
-        elsa = Elsa.attach(blk, names=["out"], k_early=8, k_late=8, lam=0.2, accum_steps=2, diagnostics=True)
+        elsa = Elsa.attach(blk, names=["out"], k=8, lam=0.2, accum_steps=2, diagnostics=True)
 
     c0 = elsa.banks["out"].centroids.clone()
     w0 = blk.up.weight.detach().clone()
@@ -62,7 +62,7 @@ def test_elsa_molegrad_cuda_bf16_checkpoint_compile(revival):
     mats = [blk.up.weight, blk.out.weight]
     opt = UsuiTrack([{"params": mats, "frame_init": "random"}], lr=1e-3, rank_fraction=0.05, side="right")
     mole = Molegrad(blk, opt)
-    elsa = Elsa.attach(blk, names=["out"], k_early=8, k_late=8, lam=0.0, accum_steps=2, revival=revival, diagnostics=True)
+    elsa = Elsa.attach(blk, names=["out"], k=8, lam=0.0, accum_steps=2, revival=revival, diagnostics=True)
     compiled_blk = torch.compile(blk, fullgraph=True)
 
     for lam in (0.0, 0.2):
