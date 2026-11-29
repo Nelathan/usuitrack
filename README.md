@@ -1,3 +1,5 @@
+![UsuiTrack — Thin Subspace Momentum • Polar Frame Tracking](assets/banner.jpg)
+
 # UsuiTrack
 
 A PyTorch optimizer for matrix parameters that keeps a rank-limited, moving
