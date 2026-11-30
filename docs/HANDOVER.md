@@ -11,9 +11,7 @@ step, `+1.55 GB`). `../elsa` is pushed (`9f6cd60`). Runner: `experiments/elsa_lf
 (`37ad769`). Offline wandb runs sit in `wandb/offline-run-2026112*`; sync with
 `uv run --no-sync wandb sync <dir>`. Not measured: nanodit, packed/zero-padded LFM3
 (new baseline needed), seed noise of the quantile gains, source per-step series.
-To review: `37ad769` and the topic rewrite. `tests/test_llm_harness.py` showed 3
-failures while the GPU was busy (c10d double-registration, `Lfm2ForCausalLM`
-import, CUDA error); see the suite result in the commit following this entry.
+To review: `37ad769` and the topic rewrite. Full suite with the GPU free: 207 passed (the earlier `test_llm_harness.py` failures were GPU contention).
 
 ## Group V, 2026-11-15 (read this first)
 
