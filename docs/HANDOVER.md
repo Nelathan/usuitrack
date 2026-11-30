@@ -3,6 +3,18 @@
 Written 2026-10-28, updated 2026-11-16. Orientation only; `PLAN.md` carries the questions,
 `FACTS.md` the insights, `AGENTS.md` how to run things.
 
+## ELSA on LFM3, 2026-11-30 (read first)
+
+`docs/topics/elsa.md` carries the working setup, wiring contract and paired 1k
+record (writers, K=64, P=10, masked, SR: target `+0.0021`, p50 `-0.0053`, faster
+step, `+1.55 GB`). `../elsa` is pushed (`9f6cd60`). Runner: `experiments/elsa_lfm3.py`
+(`37ad769`). Offline wandb runs sit in `wandb/offline-run-2026112*`; sync with
+`uv run --no-sync wandb sync <dir>`. Not measured: nanodit, packed/zero-padded LFM3
+(new baseline needed), seed noise of the quantile gains, source per-step series.
+To review: `37ad769` and the topic rewrite. `tests/test_llm_harness.py` showed 3
+failures while the GPU was busy (c10d double-registration, `Lfm2ForCausalLM`
+import, CUDA error); see the suite result in the commit following this entry.
+
 ## Group V, 2026-11-15 (read this first)
 
 A new arc: `docs/topics/fast-step.md` carries the decisions, the six chapters in order, the nanodit baselines and
