@@ -1,36 +1,28 @@
 # ELSA: E-means Local Spherical Alignment
 
-Topic doc for exploring **ELSA** (`../elsa`) as an activation-structuring
-regularizer alongside UsuiTrack + Molegrad. Written so the `nanodit` agent (and
-future LFM / Anima runs) can read the settled shape, wiring contract, and open
-arms directly. Evidence from the initial exploration lives in
+Topic doc for **ELSA** (`../elsa`), an activation-structuring regularizer run
+alongside UsuiTrack + Molegrad. Math: `../elsa/SPEC.md`. Early exploration:
 `docs/notes/2026-11-28-anna-emeans-subspace.md`.
 
-## Status (2026-11-29)
+## Status (2026-11-30)
 
-- Standalone package built and tested at `../elsa` (`SPEC.md` there is
-  authoritative for the math). Zero dependency on `usuitrack`; zero changes to
-  `usuitrack/`'s release surface.
-- Verified on CPU and CUDA bf16: analytic-vs-autograd gradient match,
-  `torch.utils.checkpoint` (`use_reentrant=True` and `False`), multi-micro-batch
-  gradient accumulation, `torch.compile(fullgraph=True)` with zero graph breaks
-  and zero recompiles when $\lambda(t)$ changes, and `Molegrad` wiring.
-- Proven on discrete `mod 97` grokking under subspace-tracked `UsuiTrack + Molegrad`
-  (`d=256, r=32`, seed 1: `+46.9pp` val acc at step 1600, `-200` steps to 95%,
-  beating exact $O(N^2)$ ANNA; seed 2: baseline already grokked at step 1400
-  with no plateau to break).
-- **Measured on LFM3-1.7B finetuning (paired 1k steps on current `lab`, 24 mixer
-  writers, `lam=0.01`, `cost_axis_split`):** clean `+5.3%` step-time overhead
-  (`3.45 s` vs `3.28 s`), `+163 MB` peak VRAM, zero Dynamo recompile warnings.
-  The early alignment transient (`steps 100–500`) cost `+0.0054` target /
-  `+0.0067` source, then ELSA **self-annealed** as clusters tightened
-  (`mean_cos 0.54 -> 0.974`, `grad_ratio 9e-4 -> 5e-5`, `eff_k ~ 15.1`),
-  returning `grad_moment_cosine` and `moment_persistence` to baseline and
-  narrowing both gaps by `@1000` (`+0.0043` target, `+0.0043` source) while
-  raising `grad_capture_probe` `+0.78–0.97pp` across the entire run (see E6).
+- Standalone package at `../elsa`, zero dependency on `usuitrack`, release
+  surface untouched. Verified: analytic-vs-autograd gradient, checkpointing
+  (reentrant and not), accumulation, `torch.compile(fullgraph=True)` with no
+  recompiles, Molegrad wiring; 23 tests.
+- `mod 97` grokking: `+46.9pp` val acc at step 1600, `-200` steps to 95% (seed 1).
+- **LFM3-1.7B, working setup** (Record below): 48 writer sites, constant `K=64`, `P=10`
+  from step 1, `lam=0.01`, loss-masked, bf16 stochastic rounding. At 1k steps:
+  target `+0.0021`, source `+0.0022` vs paired baseline, target **p50 `-0.0053`**,
+  `grad_capture` `+0.9pp`, **faster** than baseline (`3.175` vs `3.280 s/step`),
+  `+1.55 GB` peak VRAM. The mean tax sits in the hard tail.
 - **Unmeasured on continuous pretraining (`nanodit`).**
+- Gotcha: LFM3 runs before 2026-11-29 night (unmasked, `P=1`, inverse-depth K)
+  were broken -- pad tokens polluted centroids and the bf16 dead zone ate the
+  pull. Their numbers carry no information; `all` modules breaks training.
 
 ## Settled shape (why one path)
+
 
 One core path in `../elsa`, derived from the ablations in
 `docs/notes/2026-11-28-anna-emeans-subspace.md`:
@@ -49,7 +41,7 @@ One core path in `../elsa`, derived from the ablations in
    `polar(Q + Y)`):
    $$y_j \leftarrow (1 - \alpha)\,y_j + \alpha\,\frac{s_j}{\bar{n}}, \qquad
    c_{j,+} = \frac{\rho\,c_j + y_j}{\|\rho\,c_j + y_j\|_2}, \qquad
-   \alpha = 0.05,\ \rho = 1.$$
+   \alpha = 0.25\ (\text{LFM3, }P{=}10),\ \rho = 1.$$
    **$\alpha$ never decays to zero** because model representations evolve
    continuously (cosine decay of $\alpha$ failed under drift). The anchor $\rho$
    gives per-cluster SNR damping (`1/(rho + R_j)` instead of `1/R_j`), cutting
@@ -61,47 +53,45 @@ One core path in `../elsa`, derived from the ablations in
    `gdn_proj`, `w_up`, `w_gate`, `fc1`). On `mod 97`, hooking `fc1` (residual
    stream) jammed training (`va@3000 = 0.163`) and drove `varQ` down
    (`0.638 -> 0.515`); hooking `out` (attention output) worked cleanly.
+5. **Constant `K` (64) at every site.** Per-layer occupancy probe on LFM3
+   (40 real batches, real tokens only): `eff_k` early/mid/late
+   `40.2/33.0/39.6`, dead `0.08/0.28/0.17`, `mean_cos ~0.39` everywhere; no
+   depth trend worth a schedule (L0/L1 highest, `51.8/49.9`; attn `45.0` vs conv
+   `31.3`).
+6. **Loss mask.** `Elsa.set_token_mask(mask)` excludes masked tokens from
+   centering, `N_eff`, centroid sums/counts/revival and `grad_ratio`, and zeroes
+   `g_x` exactly. On LFM3, hidden `t` is masked by `labels[:, t+1] == -100`.
+   Unmasked, padding wrecks the stats (L0 `eff_k 51.8 -> 8.3`, `cos 0.60 -> 0.955`
+   at 27% pad).
+7. **bf16 stochastic rounding on `grad_y + g_x`.** Round-to-nearest zeroes the
+   pull below the ULP: effective scale `0.476/0.115/0.058/0.029` at `grad_ratio`
+   `9e-4/2e-4/1e-4/5e-5`; SR restores `~1.00`. Compiled overhead `~0 ms/site`.
+8. **No `lam` warmup; `P=10`** (`set_active(False)` skips the tap between ELSA
+   steps). Centroids are good enough from step 1; `alpha=0.25` seats them.
 
-## Wiring contract for `nanodit` (checkpointing + accumulation + `torch.compile`)
+## Wiring contract for `nanodit`
 
-Do **not** compute an auxiliary scalar loss inside a checkpointed block and
-return/append it for `.backward()`: that pins block activations in VRAM, breaks
-`use_reentrant=True`, double-updates centroids during recompute, and causes
-Dynamo graph breaks.
-
-`elsa` solves this with a backward-only tap (`_ElsaTap`):
-- **Forward:** returns `x` unchanged (identity, zero extra activation memory).
-- **Backward:** runs **once** per micro-batch on recomputed `x`, adds the exact
-  analytic gradient `g_x` (scaled by `lam / accum_steps`) directly to `grad_y`,
-  and returns functional micro-batch cluster stats into storage-free anchor
-  leaves (same pattern as `Molegrad`).
-- **`elsa.step()`:** called once per optimizer step, outside the compiled graph,
-  consuming the summed micro-batch leaves to run one centroid update + optional
-  revival.
+Do not compute an auxiliary scalar loss inside a checkpointed block (pins
+activations, breaks `use_reentrant=True`, double-updates on recompute, graph
+breaks). `elsa` uses a backward-only tap (`_ElsaTap`): forward is identity;
+backward runs once per micro-batch on recomputed `x`, adds `g_x * lam/accum` to
+`grad_y`, and returns micro-batch stats through storage-free anchor leaves
+(Molegrad pattern). `elsa.step()` runs once per optimizer step outside the
+compiled graph.
 
 ```python
 from elsa import Elsa
 
-# Attach BEFORE or AFTER Molegrad (forward pre-hook preserves `type(m) is nn.Linear`).
-# For nanodit d768x12 / d768x24: start with mixer writers (`blocks.*.out`).
 elsa = Elsa.attach(
     model,
     site_filter=lambda name, _m: name.endswith(".out") and name.startswith("blocks."),
-    k_early=16,
-    k_late=64,
-    lam=0.0,
-    accum_steps=grad_accum,
-    engine="polar_sum",
-    alpha=0.05,
-    rho=1.0,
-    revival="none",  # open arm: compare against "cost_axis_split"
-    diagnostics=True,
+    k=64, lam=0.01, accum_steps=grad_accum,
+    engine="polar_sum", alpha=0.25, rho=1.0,
+    revival="cost_axis_split", diagnostics=True,
 )
-# Or place `ElsaLayer(bank)` explicitly inside each block right before `self.out(x)`
-# if your loop captures a whole-iteration CUDA graph without module hooks.
-
 for step in range(total_steps):
-    elsa.set_strength(lam_schedule(step), accum_steps=grad_accum)  # in-place device scalar, zero recompile
+    elsa.set_active(step % P == 0)          # P=10 on LFM3
+    elsa.set_token_mask(mask)               # skip if no padding (fixed patch grids)
     for micro in micro_batches:
         (loss_fn(model(micro)) / grad_accum).backward()
     optimizer.step()
@@ -111,115 +101,75 @@ for step in range(total_steps):
         metrics.update({f"elsa/{k}": v for k, v in elsa.pop_diagnostics().items()})
 ```
 
-If a step bails out (OOM retry), call `elsa.zero_grad()`. For checkpoint resume,
-save/load `elsa.state_dict()`.
+OOM retry: `elsa.zero_grad()`. Resume: `elsa.state_dict()`. LFM3 runner:
+`experiments/elsa_lfm3.py` (defaults are the working setup).
 
-## Open questions (the `nanodit` lattice)
+## Open questions
 
-Hold these open until measured on `nanodit` (do not pre-commit from `mod 97`):
+### E1. Does ELSA help or hurt continuous flow-matching pretraining (`nanodit`)?
+Unknown whether structuring writer inputs helps caption eval loss / samples /
+`grad_capture_probe` or blurs fine detail. **First step:** a 5-10 step
+`elsa/grad_ratio` probe. Under UsuiTrack, task noise cancels in the moment `M`
+by `1/sqrt((1+beta)/(1-beta))` while the persistent pull adds coherently: ELSA's
+share inside `M` is amplified `6.2x` at `beta=0.95`, `14x` at `beta=0.99`.
+Calibrate `lam` on `nanodit` (`beta=0.99`) from `grad_ratio` and watch
+`moment_persistence`; LFM3's steady `grad_ratio ~2e-3` at `lam=0.01` is the
+only reference.
 
-### E1. Does ELSA help or hurt continuous flow-matching pretraining?
-ANNA accelerated discrete grokking 6× but raised CPPN pixel MSE without a polish
-phase. Unknown whether structuring mixer outputs helps `nanodit`'s 6k caption
-eval loss / sample quality / `grad_capture_probe`, or blurs fine continuous
-detail.
-- **First step (mandatory before a 6k run) — moment-aware $\lambda$ calibration:**
-  a 5–10 step probe reading `elsa/grad_ratio = ||g_elsa|| / ||grad_task||`.
-  **CRITICAL (learned from LFM3 E6 below):** under `UsuiTrack`, noisy task
-  gradients cancel in the EMA moment `M` by `1/sqrt((1+beta)/(1-beta))`, while
-  ELSA's persistent centroid pull adds coherently — amplifying ELSA's share
-  inside `M` by **`6.2x` at `beta=0.95` and `14x` at `beta=0.99`**! On
-  `nanodit` (`beta=0.99`, 12–24 layers), target a much smaller raw per-layer
-  `grad_ratio ~ 0.001–0.003` (NOT `0.015`), and verify `moment_persistence`
-  does not explode.
+### E2. `lam(t)`: constant vs floor vs cooldown
+LFM3 uses constant. Floor/cooldown only if constant taxes late loss on `nanodit`.
 
-### E2. $\lambda(t)$ schedule: constant vs floor vs cooldown
-Centroid $\alpha$ stays fixed (`0.05`). For the loss weight $\lambda(t)$ after
-warmup (e.g. `0 -> lam` over the first 5–10% of steps):
-- **Constant $\lambda$** (cleanest first arm; avoids decaying away structure
-  while the model is still evolving).
-- **Decay to a floor $\lambda_{\min}$** (e.g. `0.1–0.2 * lam`) or **cooldown to
-  0** in the final 20% only if constant $\lambda$ taxes late val loss.
-
-### E3. Revival on Zipf-heavy image patches (`none` vs `cost_axis_split`)
-On `mod 97` (`K=8..32`, uniform classes), `dead_frac` stayed `0.00` and
-`revival="none"` beat `cost_axis_split` by avoiding unneeded splits. Image
-patches (and Anima finetuning, which is heavily Zipf / top-singular-value
-dominated) are far less uniform and likely use larger `K` (`16->64` or
-`32->128`). Compare `revival="none"` vs `"cost_axis_split"`, watching
-`elsa/dead_frac`, `elsa/effective_k`, and `elsa/revivals`.
+### E3. Revival on Zipf-heavy image patches
+`cost_axis_split` held `eff_k ~54` of 64 on LFM3; on `mod 97` `none` won (no
+dead clusters). Compare on `nanodit`/Anima via `dead_frac`, `effective_k`,
+`revivals`.
 
 ### E4. Writer sites: `blocks.*.out` alone vs `out` + `w_down`
-`nanodit` has 9 GDN + 3 attention blocks (d768x12), all ending in `blocks.*.out`
-(`d=768`), plus SwiGLU writers `blocks.*.w_down` (`d=3072`). Start with
-`blocks.*.out` alone (ANNA's strongest site), then test adding `w_down` if `out`
-shows signal.
+LFM3 uses `o_proj` + `conv.out_proj` + `w2`. Start `nanodit` with `out`.
 
-### E5. Interaction with PLAN Group X (`grad_capture` and detail)
-Log `usuitrack/grad_capture_probe` alongside `elsa/effective_k`, `elsa/mean_cos`,
-and `elsa/grad_ratio`. Does fusing writer inputs raise `grad_capture_probe`
-(making UsuiTrack's low-rank frames more faithful) or starve fine detail
-(PLAN X1–X3)?
+### E5. Interaction with PLAN Group X
+Log `grad_capture_probe` with `eff_k`, `mean_cos`, `grad_ratio`. LFM3 says `+0.9pp`.
 
-### E6. Finetuning check (LFM3-1.7B — paired 1k steps, 2026-11-29)
-Standard arm on `lab` (`8af5b2a`, `seed=1`, `lr=4e-5`, `beta=0.95`,
-`lr_final_ratio=1`, `rank_fraction=0.05`, Molegrad, compiled decoder layers,
-activation checkpointing, 1000 steps). ELSA attached to all 24 mixer writers
-(`o_proj` + `conv.out_proj`, `k=16->64` snapped to powers of 2, `polar_sum`,
-`revival="cost_axis_split"`, `lam=0.01`, warmup `50->100`). An earlier 300-step
-`lam=0.1` arm clearly over-regularized (`target @300 = 1.4078`, `source delta
-+0.0956`, `moment_persistence +1.84`).
+### E6. LFM3 headroom (untried arms)
+Untried, each its own arm: larger `K`; `P`/`alpha` sweep; `lam` sweep at
+P=10; averaged (not summed) pulls for shared-input residual readers (idea,
+unmeasured; `all` modules broke training with stacked pulls); zero-padding /
+packed batches (needs a new baseline; the LFM3 conv kernel takes `seq_idx`).
 
-**Paired 1k trajectory (`lfm3-base-1k-s1` vs `lfm3-elsa-001-1k-s1`):**
+## Record: LFM3-1.7B paired 1k (2026-11-29/30)
 
-| step | tgt base | tgt ELSA | Δtgt | src base | src ELSA | Δsrc | `grad_capture` Δ | `gmc` (base / ELSA) | ELSA `cos` / `eff_k` / `grad_ratio` |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 100 | `1.4235` | `1.4244` | `+0.0010` | `2.6771` | `2.6780` | `+0.0009` | `+0.0018` | `+0.0801 / +0.1045` | `0.708 / 17.1 / 9e-4` |
-| 200 | `1.3728` | `1.3776` | `+0.0048` | `2.6808` | `2.6858` | `+0.0049` | `+0.0065` | `+0.0087 / +0.0353` | `0.871 / 13.7 / 4e-4` |
-| 300 | `1.3564` | `1.3617` | `+0.0053` | `2.6866` | `2.6915` | `+0.0049` | `+0.0076` | `+0.0027 / +0.0158` | `0.918 / 14.2 / 2e-4` |
-| 400 | `1.3478` | `1.3529` | `+0.0051` | `2.6885` | `2.6933` | `+0.0048` | `+0.0094` | `-0.0035 / +0.0064` | `0.942 / 14.8 / 1e-4` |
-| 500 | `1.3407` | `1.3461` | `+0.0054` | `2.6967` | `2.7035` | `+0.0067` | `+0.0090` | `-0.0066 / +0.0001` | `0.954 / 14.8 / 1e-4` |
-| 600 | `1.3363` | `1.3413` | `+0.0050` | `2.6988` | `2.7047` | `+0.0059` | `+0.0097` | `-0.0067 / -0.0016` | `0.961 / 14.9 / 1e-4` |
-| 700 | `1.3329` | `1.3377` | `+0.0048` | `2.7103` | `2.7175` | `+0.0072` | `+0.0085` | `-0.0096 / -0.0060` | `0.967 / 14.6 / 1e-4` |
-| 800 | `1.3308` | `1.3355` | `+0.0047` | `2.7115` | `2.7175` | `+0.0061` | `+0.0096` | `-0.0075 / -0.0061` | `0.974 / 14.1 / 5e-5` |
-| 900 | `1.3275` | `1.3323` | `+0.0048` | `2.7117` | `2.7179` | `+0.0062` | `+0.0088` | `-0.0045 / -0.0024` | `0.971 / 15.0 / 6e-5` |
-| **1000** | **`1.3238`** | **`1.3281`** | **`+0.0043`** | **`2.7149`** | **`2.7193`** | **`+0.0043`** | **`+0.0078`** | **`-0.0039 / -0.0032`** | **`0.974 / 15.1 / 5e-5`** |
+Standard arm (`seed=1`, `lr=4e-5`, `beta=0.95`, `lr_final_ratio=1`,
+`rank_fraction=0.05`, Molegrad, 1000 steps). Baseline `lfm3-base-1k-s1`; ELSA
+`lfm3-elsa-writers-k64-p10-1k-s1` (setup above). Noise floor 6e-4 target / 1e-3
+source.
 
-**Step-1000 quantiles, telemetry, and cost (paired):**
+| step | tgt base | tgt ELSA | Δtgt |
+|---:|---:|---:|---:|
+| 100 | `1.4235` | `1.4238` | `+0.0003` |
+| 200 | `1.3728` | `1.3738` | `+0.0010` |
+| 300 | `1.3564` | `1.3571` | `+0.0008` |
+| 400 | `1.3478` | `1.3484` | `+0.0006` |
+| 500 | `1.3407` | `1.3417` | `+0.0010` |
+| 600 | `1.3363` | `1.3376` | `+0.0014` |
+| 700 | `1.3329` | `1.3344` | `+0.0015` |
+| 800 | `1.3308` | `1.3325` | `+0.0017` |
+| 900 | `1.3275` | `1.3297` | `+0.0022` |
+| **1000** | **`1.3238`** | **`1.3259`** | **`+0.0021`** |
 
-| metric @1000 | baseline | ELSA `lam=0.01` | Δ |
+| @1000 | baseline | ELSA | Δ |
 |---|---:|---:|---:|
-| target mean / p10 / **p50** / p90 | `1.3238` / `1.0108` / `1.3204` / `1.5387` | `1.3281` / `1.0150` / **`1.3197`** / `1.5488` | `+0.0043` / `+0.0042` / **`-0.0007`** / `+0.0101` |
-| source mean / p10 / **p50** / **p90** | `2.7149` / `2.2384` / `2.7489` / `3.5040` | `2.7193` / `2.2454` / **`2.7406`** / **`3.4950`** | `+0.0043` / `+0.0070` / **`-0.0083`** / **`-0.0090`** |
-| `grad_capture_probe` / `transport_speed` | `0.7798` / `0.01350` | **`0.7876`** / **`0.01317`** | **`+0.78pp`** / `-2.4%` |
-| `grad_moment_cosine` / `moment_persistence` | `-0.0039` / `-0.0007` | `-0.0032` / `-0.0006` | `+0.0007` / `+0.0002` |
-| `s/step` / peak allocated VRAM | `3.280 s` / `7.653 GB` | `3.453 s` / `7.816 GB` | `+5.3%` / `+163 MB` |
+| target mean / p10 / **p50** / p90 | `1.3238` / `1.0108` / `1.3204` / `1.5387` | `1.3259` / `1.0045` / **`1.3151`** / `1.5403` | `+0.0021` / `-0.0064` / **`-0.0053`** / `+0.0017` |
+| source mean / p10 / p50 / p90 | `2.7149` / `2.2384` / `2.7489` / `3.5040` | `2.7171` / `2.2344` / `2.7492` / `3.5076` | `+0.0022` / `-0.0040` / `+0.0003` / `+0.0036` |
+| `grad_capture_probe` | `0.7798` | `0.7888` | `+0.9pp` |
+| `gmc` / `moment_persistence` | `-0.0039` / `-0.0007` | `-0.0056` / `-0.0009` | |
+| `s/step` / peak VRAM | `3.280` / `7.653 GB` | `3.175` / `9.203 GB` | `-3.2%` / `+1.55 GB` |
 
-**Mechanism & takeaway:**
-1. **Paired overhead at 1.7B scale is small:** `+5.3%` step time (`+173 ms/step`
-   across 24 sites), `+163 MB` peak VRAM, zero Dynamo recompile warnings after
-   power-of-2 `K` snapping and a shared `_elsa_pre_hook`.
-2. **Revival is essential on real transformers:** without revival, `eff_k`
-   collapsed `22.5 -> 3.88` (`dead=26.7%`); with `cost_axis_split`, `eff_k`
-   held a rock-solid `14.5–15.1` through step 1000 (`dead ~ 0.34`, revivals
-   settling from `414 -> 0–1/step`, `centroid_step_rad 0.053 -> 0.0012`).
-3. **Self-annealing transient, not runaway drift:** the `+0.0054` target /
-   `+0.0067` source penalty occurred during steps `100–500` while ELSA snapped
-   diffuse clouds (`mean_cos 0.71 -> 0.95`, `gmc` elevated `+0.01–0.03`). Once
-   clusters tightened (`mean_cos -> 0.974`, `elsa_loss 0.58 -> 0.051`),
-   `grad_ratio` dropped 18× (`9e-4 -> 5e-5`), `gmc` and `moment_persistence`
-   returned completely to baseline, and both gaps narrowed from `@500` to
-   `@1000` (`Δtgt +0.0054 -> +0.0043`, `Δsrc +0.0067 -> +0.0043`).
-4. **Tail vs bulk split + genuine subspace compression:** ELSA consistently
-   raised `grad_capture_probe` by **`+0.65–0.97pp`** from step 200 through 1000
-   with slightly slower frame rotation (`-2.4%`), confirming that clustered
-   writer inputs make gradients more low-rank for UsuiTrack. At `@1000`, ELSA
-   actually beat baseline on **target median (`-0.0007`)** and on **source
-   median (`-0.0083`) and p90 (`-0.0090`)**; the `+0.0043` mean tax sits in
-   rare hard tail sequences (`target p90 +0.0101`, `source >p90`), consistent
-   with finite cluster capacity (`eff_k ~ 15`) compressing rare outliers.
-5. **Implication for `nanodit`:** low-rate ELSA is well-behaved over long
-   horizons (no late drift, automatic force decay as clusters tighten, real
-   `grad_capture` lift). On `nanodit` (`beta=0.99`, from-scratch pretraining),
-   watch whether larger `K` (`32->128`) or `lam` calibrated to `grad_ratio ~
-   1–3e-3` captures the bulk/capture benefit without taxing the hard tail.
+Telemetry: `eff_k ~54` (55-56 from step 250), `dead_frac ~0.017`,
+`mean_cos ~0.43`, `grad_ratio 0.0019-0.0021` steady (no self-anneal to zero
+under P=10 + SR), `~55` revivals per logged window.
+
+Read: the target gap widens slowly (`+0.0003 -> +0.0021`) and ends above the
+noise floor, so ELSA at this `lam` is a small mean tax, not free. The tax is in
+the hard tail; the median and p10 improve. Whether the median gain is
+structure or noise is not settled (one seed; per-sequence quantile noise
+unmeasured). Source per-step series not read.
