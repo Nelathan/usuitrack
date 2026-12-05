@@ -78,7 +78,7 @@ def test_only_the_frame_its_moment_and_the_moment_are_kept():
 @pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("shape", [(64, 512), (512, 64)])
 def test_a_narrow_matrix_steps_in_its_full_space(shape, side, device):
-    """A rank of a quarter of the shorter side takes all of it, on that side whatever `side` says:
+    """A rank of half the shorter side takes all of it, on that side whatever `side` says:
     no frame, the moment is the whole oriented gradient's, and the step is its unit polar factor at `lr` of `||W||` (on CUDA up to the write's TF32 lift). A
     checkpoint carries it on."""
     torch.manual_seed(0)

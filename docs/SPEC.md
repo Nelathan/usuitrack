@@ -60,22 +60,19 @@ per-role rank sized from measured live planes, with no measurement of its own
 (`FACTS.md` on `lab`, "Rank is a fraction of the matrix's size"). Matrices of one shape
 share one rank.
 
-**The full space.** A matrix whose `r_c` reaches a quarter of its shorter side steps in all
+**The full space.** A matrix whose `r_c` reaches half its shorter side steps in all
 of it, `r = s`, oriented to the shorter side whatever `side` says. It has no frame: no fit, no aim and no frame moment (steps 2, 4 and 6 do not run), `Z = G_o` is
 the oriented gradient itself, the moment is `[max(m,n), s]`, and the step writes `O` oriented
 back, with no lift. Its state is bound at its first step, as a fit is. Steps 5, 7 and 8 run as
-for any matrix. The tracker's own work -- the projection, the aim, the frame's polar, its span
-and the moment's rotation -- costs more wall time there than the full space's larger polar,
-and up to `s = 128` no less GPU time; the full space holds more state, `[max(m,n), s]` against
-`[max(m,n), r]` plus `2sr + r^2` (`FACTS.md` on `lab`, "Full space wins wall time"). The
-ceiling of 256 keeps every side past 1024 tracked. Between 256 and 1024 the full space's
-larger polar costs GPU time -- 3.4x the tracked quarter's at `s = 768`, where it still wins
-wall time -- and at `s = 1024` it loses both, the rule's edge. A tracked rank is under a
-quarter of `s`, so the frame always has room to move in.
+for any matrix. Half the shorter side sits near the memory crossover where tracked state
+(`[max(m,n), r]` plus `2sr + r^2`) approaches full-space state (`[max(m,n), s]`), catches tiny
+projections (`s <= 64` at `r = 32`), and avoids flipping wide MLPs onto full-weight moments and
+`O(s^3)` full-Gram polars (`FACTS.md` on `lab`, "V2 end-to-end `UsuiTrack.step()` benchmark").
+The ceiling of 256 keeps every side past 512 tracked. A tracked rank is under half of `s`, so
+the frame always has room to move in.
 
-Anima's `(2048, 68)` patch embedding asks for 19 planes at `c = 0.05`, 32 on the grid, past
-its quarter of 17, and steps in its 68. At `0.1` the ceiling binds on LFM3's MLP matrices,
-which ask for 397.
+Olmicro's `(8, 640)` gate projections ask for 32 planes at `c = 0.05`, past half of 8, and step
+in their 8. At `0.1` the ceiling binds on LFM3's MLP matrices, which ask for 397.
 The default is the smaller: on LFM3 `0.1` buys capture and no loss under
 either aim (`ARCHIVE.md` on `lab`, "a live aim does not make a larger rank pay").
 
