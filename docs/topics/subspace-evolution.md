@@ -3,18 +3,12 @@
 Topic doc for PLAN group X, opened 2026-11-13. It holds this line's questions,
 framing and candidate reads; measured numbers go to FACTS, closures to ARCHIVE.
 
-## Status (2026-11-15)
+## Status (2026-12-05)
 
-Measured on LFM3 (FACTS, "A warm frame matches an exact Gram EMA's" and
-"Output-side capture is low for rank on most writers"): from step ~200 today's
-turn holds what an exact Gram EMA's frame holds, so a causal tracker has little
-left to gain on a warm frame; on the output side what persists is as wide as
-the frame or wider.
-The twin, written down below, is the release's tracker since 2026-11-15
-(SPEC step 4). On the input side the residual writers' step costs source in
-finetuning (ARCHIVE, "the input side's writer step costs source by its
-direction"); every matrix takes it by default anyway (ARCHIVE, "every matrix
-on the input side"), which closes X5.
+- **X2 answered on `elsa` 12L pretraining** (FACTS, "X2: Residual persistence, MP edge lock, NS geodesic & moment counter-pull"): `Q` beats single-batch cross-batch top-32 (`cap = 0.975–0.988`), yet `G_perp` carries strong persistent signal (`cos(G_perp) = 0.52 -> 0.17`, top-8 overlap `0.58–0.62` vs `0.189` random) with only ~3% of `||G||^2`, 82–96% in `W`'s MP bulk while `Q` locks onto `W`'s upper edge (`in_Q = 0.85–0.89`, `drift -> 0.04`).
+- **Fast NS geodesic + moment counter-pull (`geo_raw_mprot_a1`):** Replacing `eigh` with `polar_ns(H)` on the horizontal tangent of raw `aim` (no `Y`/`S` buffers, ~1/3 less tracked state VRAM) and anchoring `Q` by `I + alpha * M^T M / mean` beats `twin` on both `elsa` 12L (`.01875` vs `.01990` 2-seed mean) and `olmicro-275m-base` (`2.2394` vs `2.2407` target, `3.1657` vs `3.1676` source).
+- **Coherent `Q_perp` rotation (`geo_raw_mprot_cohrot8`, no moment reset):** Steering the 8 weakest-moment columns toward a 25-step refreshed Molegrad-compatible `G_perp` probe (`G_perp P = G P` for `Q^T P = 0`) improves `elsa` 12L further to `.01810` 2-seed mean (`.0174` s1 / `.0188` s2) at `<2%` wall overhead.
+- **Earlier (2026-11-15):** On LFM3, from step ~200 the turn held what an exact Gram EMA's frame held; every matrix takes the input side by default (ARCHIVE, "every matrix on the input side"), closing X5.
 
 ## The goal
 

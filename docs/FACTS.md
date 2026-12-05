@@ -1978,6 +1978,38 @@ everywhere, its launches. GPU kernel time (profiler, `outputs/tools/gram_eager_g
 
 `2e-4` brackets the optimum cleanly: `4e-4` leads only at step 100 (end of warmup), sits higher across the entire stable plateau (`+0.014`–`+0.019` worse at steps 500–900), and despite a larger decay drop (`-0.0381` vs `-0.0220`), still finishes `+0.0028` worse on target and `+0.0738` worse on source. `2e-4` beats `1e-4` by `-0.0224` target (`2.2407` vs `2.2631`).
 
+### X2: Residual persistence, MP edge lock, NS geodesic & moment counter-pull (2026-12-05)
+
+**`elsa` 12-layer mixture toy** (`d=256`, `layers=12`, 1k WSD, `beta=0.9`, `step_rule="fixed"`, `norm_bounds=(None, sqrt(fan_out))`, `rf=0.05` → `r=32`, `lr=2e-2`; scratch scripts in conversation brain):
+
+- **X2 residual & spectral-edge probe (`twin` baseline, seed 1):** At fixed weights (steps 50–1000, two independent batches `G_a`, `G_b`), `Q` captures `0.975–0.988` of `||G||` on `qkv`/`attn_out`/`mlp_in` (`0.774–0.857` on `mlp_out`), beating single-batch cross-batch top-32 (`0.960–0.980`). Yet `G_perp = G (I - Q Q^T)` is strongly persistent: split-batch `cos(G_perp)` is `0.52` (50) → `0.32` (200) → `0.22` (600) → `0.17` (800), with top-8 subspace overlap `0.58–0.62` (vs `0.189` random; `0.42` vs `0.090` on `mlp_out`). On `qkv`/`mlp_in`, `W`'s MP upper edge caps at `k = 30–37`, `85–89%` sits inside `Q`, `Q` drift drops to `0.04`, and `82–96%` of persistent `G_perp` sits in `W`'s bulk with only ~3% of `||G||^2`. Rayleigh skew inside `Q` is mild (`min ~0.3x mean`, `pr ~24/32`).
+- **Tracker & exploration arms (`rf=0.05`, `r=32`, `lr=2e-2` unless noted):**
+
+| arm | s1 @200 | s1 @400 | **s1 @1000** | **s2 @1000** | 2-seed mean | `b12_r2` (s1/s2) | wall |
+|---|---:|---:|---:|---:|---:|---|---:|
+| `twin` baseline (`polar(Q + Y)`) | .0883 | .0544 | .0205 | .0193 | **.01990** | .844 / .843 | 171s |
+| `rand_cycle25` (no tracking, redraw `Q` / 25) | .0873 | .0549 | .0194 | — | — | .768 / — | 171s |
+| `ns_geodesic_raw_005` (`eta=0.05`, no `Y`/`S`) | .0883 | .0559 | .0188 | — | — | .851 / — | 170s |
+| `ns_geodesic_ema_005` (`eta=0.05`, NS on `Y`) | .0904 | .0573 | .0186 | — | — | .852 / — | 171s |
+| `old_geodesic_eta005` (`eigh` on `Y`) | .0889 | .0553 | .0182 | — | — | .851 / — | 182s |
+| `geo_raw_mprot_a1` (`eta=0.05`, `alpha=1.0`, no `Y`/`S`) | .0853 | .0535 | .0186 | .0189 | **.01875** | .847 / .846 | 171s |
+| `geodesic_perp_swap8` (hard swap 8 cols / 25, resets `M`) | .0913 | .0534 | .0176 | .0190 | **.01830** | .857 / .852 | 172s |
+| `geo_raw_mprot_cohrot8` (`alpha=1.0` + 25-step coherent `Q_perp` rotation, no `M` reset) | **.0849** | **.0520** | **.0174** | **.0188** | **.01810** | **.854 / .848** | 174s |
+| *(ruler: `twin` `rf=0.10`, `r=64/32`, `lr=1e-2`)* | .0835 | .0496 | .0171 | — | — | .841 / — | 171s |
+| *(ruler: `twin` `rf=0.15`, `r=96/32`, `lr=1e-2`)* | .0798 | .0482 | .0160 | — | — | .847 / — | 170s |
+| *(ruler: `full`, `rf=1.0`, `lr=5e-3`)* | .0575 | .0347 | .0113 | — | — | .793 / — | 170s |
+
+**`olmicro-275m-base` cross-check** (1k WSD `lr=2e-4`, `beta=0.95`, `c=0.05`, Molegrad on, seed 1):
+
+| arm | wandb | @100 | @300 | @500 | @700 | @900 | **final @1000** | source @1000 | step_s | speed | corr |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `twin` baseline | `drl5ktg8` | 2.4294 | 2.3291 | 2.2971 | 2.2729 | 2.2627 | 2.2407 | 3.1676 | 0.528 | 0.010 | 0.00054 |
+| `nsgeo-ema005` (`eta=0.05`) | `war2m68d` | 2.4288 | 2.3290 | 2.2973 | 2.2729 | 2.2628 | 2.2408 | 3.1671 | 0.529 | 0.044 | 0.00090 |
+| `nsgeo-raw005` (`eta=0.05`, no `Y`/`S`) | `totaewvg` | 2.4270 | 2.3268 | 2.2958 | 2.2717 | 2.2617 | 2.2398 | 3.1658 | 0.530 | 0.050 | 0.00105 |
+| `geo_raw_mprot_a1` (`eta=0.05`, `alpha=1.0`, no `Y`/`S`) | `325twkfq` | **2.4266** | **2.3267** | **2.2957** | **2.2714** | **2.2614** | **2.2394** | **3.1657** | 0.531 | 0.070 | 0.00092 |
+
+`geo_raw_mprot_a1` leads `twin` at every eval on `olmicro-275m-base` (`-0.0013` target, `-0.0019` source) and on both seeds of `elsa` 12L (`-0.00115` mean), lowers `transport_correction` vs un-protected `nsgeo-raw005` (`0.00092` vs `0.00105`) despite higher mean `transport_speed` (`0.070` vs `0.050`), and eliminates `frame_moment` (`Y`) and `frame_moment_span` (`S`) (~1/3 less tracked state VRAM).
+
 ### V2 end-to-end `UsuiTrack.step()` benchmark: `FULL_SHARE` and `KERNEL_RANK` (2026-12-05)
 
 Real `UsuiTrack.step()` wall time (CUDA-synced median of 12–15 steps after warmup, Molegrad-equivalent `_pending` leaves for tracked matrices and `.grad` for full-space matrices, `side="right"`), persistent state MiB, across `olmicro-275m` (96 mats), `olmicro-1.4b` (192 mats), and `nanodit-d768x24` (149 mats).
