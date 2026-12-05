@@ -1992,26 +1992,47 @@ everywhere, its launches. GPU kernel time (profiler, `outputs/tools/gram_eager_g
 | `ns_geodesic_raw_005` (`eta=0.05`, no `Y`/`S`) | .0883 | .0559 | .0188 | — | — | .851 / — | 170s |
 | `ns_geodesic_ema_005` (`eta=0.05`, NS on `Y`) | .0904 | .0573 | .0186 | — | — | .852 / — | 171s |
 | `old_geodesic_eta005` (`eigh` on `Y`) | .0889 | .0553 | .0182 | — | — | .851 / — | 182s |
-| `geo_raw_mprot_a1` (`eta=0.05`, `alpha=1.0`, no `Y`/`S`) | .0853 | .0535 | .0186 | .0189 | **.01875** | .847 / .846 | 171s |
-| `geo_mprot_pow05` (`tau=clamp(0.08*h_rms^0.5, 0.03, 0.5)`, `alpha=1.0`) | .0853 | .0552 | .0183 | — | — | .852 / — | 175s |
-| `geodesic_perp_swap8` (hard swap 8 cols / 25, resets `M`) | .0913 | .0534 | .0176 | .0190 | **.01830** | .857 / .852 | 172s |
-| `geo_raw_mprot_cohrot8` (`alpha=1.0` + 25-step 2-pwr `Q_perp` rot, no `M` reset) | **.0849** | **.0520** | **.0174** | **.0188** | **.01810** | **.854 / .848** | 174s |
-| `geo_mprot_pow05_cohrot` (`pow05` + 1-pwr `polar_ns` batched `cohrot`) | .0883 | .0526 | .0186 | .0193 | .01895 | .854 / .852 | 179s |
+| `geo_raw_mprot_a1` (`eta=0.05`, `alpha=1.0`, no `Y`/`S`, early prototype) | .0853 | .0535 | .0186 | .0189 | .01875 | .847 / .846 | 171s |
+| `geo_mprot_pow05` (`tau=clamp(0.08*h_rms^0.5, 0.03, 0.5)`, `alpha=1.0`) | .0853 | .0552 | .0183 | .0192 | .01875 | .852 / .847 | 175–183s |
+| `nsgeo_raw_007` (clean single-NS `r x r`, `alpha=0`, `eta=0.07`, speed-matched) | .0887 | .0557 | .0189 | — | — | .859 / — | 184s |
+| `geo_mprot_a1_clean` (clean single-NS `r x r`, live fp32 `M_t`, `eta=0.05`, `alpha=1.0`) | .0852 | .0538 | .0177 | — | — | .848 / — | 198s |
+| `geodesic_perp_swap8` (hard swap 8 cols / 25, resets `M`) | .0913 | .0534 | .0176 | .0190 | .01830 | .857 / .852 | 172s |
+| `geo_raw_mprot_cohrot8` (`alpha=1.0` + 25-step 2-pwr `Q_perp` rot, no `M` reset) | .0849 | .0520 | .0174 | .0188 | .01810 | .854 / .848 | 174s |
+| `bi_cohrot8` (basis-invariant `M^T M` weak eigenbasis, 25-step `Q_perp` rot) | .0861 | .0557 | .0184 | — | — | .857 / — | 189s |
+| `bi_cohrot8_wrelief` (`bi_cohrot8` + top-8/16 by `||G v||/||W v||`) | .0862 | .0562 | .0179 | — | — | .853 / — | 189s |
+| `bi_cohrot8_ambient` (`bi_cohrot8` + `M <- M (Q^T Q_+)` shedding) | .0846 | .0566 | .0179 | — | — | .855 / — | 184s |
+| `persist_G_Mt` (`A = G_t^T M_t`, energy-dominated) | .0831 | .0538 | .0183 | — | — | .848 / — | 192s |
+| `persist_blend50` (`0.5 H_p + 0.5 H_e`, clean single-NS `mprot_a1`) | .0819 | .0523 | .0175 | — | — | .853 / — | 185s |
+| **`persist_blend80` (`0.8 H_p + 0.2 H_e`, clean single-NS `mprot_a1`)** | .0731 | .0495 | **.0169** | — | — | .830 / — | 190s |
+| `persist_pure` (`A = G_t^T M_{t-1}`, `lr=1e-2`) | .0806 | .0474 | .0214 | — | — | .718 / — | 186s |
+| `persist_pure` (`A = G_t^T M_{t-1}`, `lr=2e-2`; `@800 .0315/.0310`) | .0691 | .0417 | .0179–.0184 | .0190 | .0186 | .783 / .787 | 185s |
+| **`persist_pure` (`A = G_t^T M_{t-1}`, `lr=3e-2`; `@800 .0328`)** | **.0651** | **.0400** | **.0173** | — | — | .811 / — | 187s |
+| `persist_pure` (`A = G_t^T M_{t-1}`, `lr=4e-2`) | .0640 | .0452 | .0188 | — | — | .811 / — | 186s |
 | *(ruler: `twin` `rf=0.10`, `r=64/32`, `lr=1e-2`)* | .0835 | .0496 | .0171 | — | — | .841 / — | 171s |
 | *(ruler: `twin` `rf=0.15`, `r=96/32`, `lr=1e-2`)* | .0798 | .0482 | .0160 | — | — | .847 / — | 170s |
 | *(ruler: `full`, `rf=1.0`, `lr=5e-3`)* | .0575 | .0347 | .0113 | — | — | .793 / — | 170s |
 
-**`olmicro-275m-base` cross-check** (1k WSD `lr=2e-4`, `beta=0.95`, `c=0.05`, Molegrad on, seed 1):
+- **Audit findings on `elsa` 12L (2026-12-05, `x2_track1_elsa_audit_v2.log`, `x2_track2b_persist_probe.log`):**
+  - **Numerics fix (exact Grassmann `H` + exact `r x r` `G_T`):** Removing `0.5*(proj+proj^T)` (which left skew in-span leakage into `H`), re-projecting `U_H = U_H - Q(Q^T U_H)`, and forming exact `G_T = A^T (Q^T Q) A + s(A^T Q^T U_H + U_H^T Q A) + s^2 (U_H^T U_H)` cut `max||Q^T U_H||` from `0.73` to `1e-7–4e-6`, `max||Q_new^T Q_new - I||` from `0.08` to `1e-4`, and `corr` to `3e-5`, while improving `geo_mprot_a1` s1 from `.0186` to `.0177` (beating speed-matched `nsgeo_raw_007` `.0189` at matched speed `0.069` vs `0.067`).
+  - **Noisy small-batch check (`bs=16`, 16x noisier, `lr=5e-3`, 400 steps):** `TRACKER_BETA=0.9` beat `0.0` at every eval (`@100 .3027/.3069`, `@400 .1691/.1710`, `b12_r2 .368/.363`), confirming raw single-step `H` pays a small noise tax on tiny batches.
+  - **Mechanism probes:** Even clean `geo_mprot_a1` (`.0177`) stays locked on `W`'s MP upper edge (`qkv`/`mlp_in` `edge k = 33.6/36.8`, `in_Q = 0.851/0.826`). `bi_cohrot8` expanded `edge k` to `44.8/50.0` (`in_Q = 0.594/0.565`). **`persist_pure` (`A = G_t^T M_{t-1}`)** broke the edge lock from inside the aim itself without `Q_perp` probing: `edge k` expanded to **`53.5/58.6`**, `in_Q` dropped to **`0.369/0.348`**, `cap` dropped to `0.26–0.37` (repelling `Q` off overshooting edge walls, `ray pr = 29/32`, `pr12 = 20.0–20.8` matching `full`), crushing `r=96` across steps 200–800 (`.0691 -> .0315` at `2e-2`, `.0651 -> .0328 -> .0173` at `3e-2`). `persist_blend80` kept `edge k = 48.1/57.7` while recovering cooldown `cap = 0.65` to finish at **`.0169`** (beating `r=64` `twin` `.0171` at `r=32`).
 
-| arm | wandb | @100 | @300 | @500 | @700 | @900 | **final @1000** | source @1000 | step_s | speed | corr |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `twin` baseline | `drl5ktg8` | 2.4294 | 2.3291 | 2.2971 | 2.2729 | 2.2627 | 2.2407 | 3.1676 | 0.528 | 0.010 | 0.00054 |
-| `nsgeo-ema005` (`eta=0.05`) | `war2m68d` | 2.4288 | 2.3290 | 2.2973 | 2.2729 | 2.2628 | 2.2408 | 3.1671 | 0.529 | 0.044 | 0.00090 |
-| `nsgeo-raw005` (`eta=0.05`, no `Y`/`S`) | `totaewvg` | 2.4270 | 2.3268 | 2.2958 | 2.2717 | 2.2617 | 2.2398 | 3.1658 | 0.530 | 0.050 | 0.00105 |
-| `geo_raw_mprot_a1` (`eta=0.05`, `alpha=1.0`, no `Y`/`S`) | `325twkfq` | **2.4266** | **2.3267** | **2.2957** | **2.2714** | **2.2614** | **2.2394** | 3.1657 | 0.531 | 0.070 | 0.00092 |
-| `geo_mprot_pow05` (`0.08*h_rms^0.5`, `alpha=1.0`, no `Y`/`S`) | `tia40mra` | 2.4268 | 2.3269 | 2.2963 | **2.2714** | 2.2617 | 2.2397 | **3.1656** | 0.531 | 0.074 | **0.00091** |
+**`olmicro-275m-base` cross-check** (1k WSD `lr=2e-4` unless noted, `beta=0.95`, `c=0.05`, Molegrad on, seed 1):
 
-`geo_raw_mprot_a1` and `geo_mprot_pow05` both beat `twin` at every eval on `olmicro-275m-base` (`-0.0010` to `-0.0013` target, `-0.0019` source) and on `elsa` 12L (`.0183`–`.0186` vs `.0205`), lower `transport_correction` vs unprotected `nsgeo-raw005` (`0.00091–0.00092` vs `0.00105`) despite higher mean `transport_speed` (`0.070–0.074` vs `0.050`), and eliminate `frame_moment` (`Y`) and `frame_moment_span` (`S`) (~1/3 less tracked state VRAM). Under `frame_init="random"` on `elsa` 12L, `h_rms = ||H||_F / sqrt(r)` drops from `med 5.4` (`p90 12.1`) at step 2 to `0.25` (`p10 0.15`, `p90 1.1`) on the plateau, and both `geo_mprot_fixed` (`.0185`, `@100 .1451`) and `geo_mprot_pow05` (`.0186`, `@100 .1456`) beat `twin_randinit` (`.0189`, `@100 .1511`).
+| arm | `lr` | wandb | @100 | @300 | @500 | @700 | @900 | **final @1000** | source @1000 | cap | step_s | speed | corr |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `twin` baseline | `2e-4` | `drl5ktg8` | 2.4294 | 2.3291 | 2.2971 | 2.2729 | 2.2627 | 2.2407 | 3.1676 | 0.770 | 0.528 | 0.010 | 0.00054 |
+| `twin` (hot LR) | `4e-4` | `fv0zeyzd` | 2.4098 | 2.3350 | 2.3113 | 2.2895 | 2.2816 | 2.2435 | 3.2414 | 0.742 | 0.528 | 0.011 | 0.00055 |
+| `nsgeo-ema005` (`eta=0.05`) | `2e-4` | `war2m68d` | 2.4288 | 2.3290 | 2.2973 | 2.2729 | 2.2628 | 2.2408 | 3.1671 | 0.768 | 0.529 | 0.044 | 0.00090 |
+| `nsgeo-raw005` (`eta=0.05`, no `Y`/`S`) | `2e-4` | `totaewvg` | 2.4270 | 2.3268 | 2.2958 | 2.2717 | 2.2617 | 2.2398 | 3.1658 | 0.766 | 0.530 | 0.050 | 0.00105 |
+| `nsgeo_raw007_clean` (`eta=0.07`, speed-matched) | `2e-4` | `i4ypojfm` | 2.4268 | 2.3268 | 2.2958 | 2.2717 | 2.2617 | 2.2397 | 3.1650 | 0.765 | 0.532 | 0.070 | 0.00050 |
+| `geo_mprot_a1_clean` (`eta=0.05`, `alpha=1.0`, clean `r x r`) | `2e-4` | `76paldmp` | 2.4265 | 2.3265 | 2.2956 | 2.2717 | 2.2614 | 2.2394 | 3.1659 | 0.765 | 0.533 | 0.070 | 0.00060 |
+| `geo_mprot_pow05` (`0.08*h_rms^0.5`, `alpha=1.0`) | `2e-4` | `tia40mra` | 2.4268 | 2.3269 | 2.2963 | 2.2714 | 2.2617 | 2.2397 | 3.1656 | 0.766 | 0.531 | 0.074 | 0.00091 |
+| `persist_blend80` (`0.8 H_p + 0.2 H_e`, Molegrad exact `X^T(δM)`) | `2e-4` | `l8282p11` | 2.4185 | 2.3221 | 2.2914 | 2.2664 | 2.2573 | 2.2362 | 3.1688 | 0.759 | 0.560 | 0.071 | 0.00061 |
+| **`persist_pure` (`A = X^T(δ M_{t-1})`, Molegrad exact)** | `2e-4` | `f3abayu3` | 2.4160 | 2.3151 | 2.2840 | 2.2586 | 2.2486 | **2.2354** | **3.1511** | 0.624 | 0.548 | 0.076 | 0.00082 |
+| **`persist_pure` (`A = X^T(δ M_{t-1})`, hot LR)** | **`4e-4`** | **`u90wpsjb`** | **2.3934** | **2.3078** | **2.2800** | **2.2559** | **2.2481** | **2.2260** | 3.2076 | 0.591 | 0.543 | 0.075 | 0.00081 |
+
+Under Molegrad on `olmicro-275m`, clean single-NS `r x r` numerics hold across all 80 tracked bf16 matrices (`max||U_H'U_H-I|| <= 0.0087`, `max||Q'U_H|| <= 5.5e-4`, `max||Qn-I|| <= 0.0023`), and Molegrad diagonal-aim `h_rms` (`p10 0.24`, `med 0.32`, `p90 0.61` on plateau) matches `elsa`'s `G^T G Q` scale (`0.15 / 0.25 / 1.1`). Replacing `G^T G Q` / diagonal aim with the Molegrad-exact persistence aim `A = G_t^T M_{t-1} = X^T (δ M_{t-1})` (zero diagonal approximation, linear in `G` so micro-batch accumulation is exact, zero `Y`/`S` buffers) beats `twin` at `2e-4` by **`-0.014` across the plateau and `-0.0053` final** (`2.2354` vs `2.2407`) while **simultaneously cutting source loss by `-0.0165`** (`3.1511` vs `3.1676`) at lower `grad_capture_probe` (`0.624` vs `0.770`), confirming X1/X3 that energy-ranked `G^T G Q` spends planes on high-variance chatter (`Cov(G)`). At `lr=4e-4` (where `twin` regresses to `2.2435` target / `3.2414` source), `persist_pure` drops to **`2.2260`** (`-0.0147` vs `twin 2e-4`, `-0.0175` vs `twin 4e-4`) with `-0.0338` better source than `twin 4e-4` (`3.2076`).
 
 ### V2 end-to-end `UsuiTrack.step()` benchmark: `FULL_SHARE` and `KERNEL_RANK` (2026-12-05)
 

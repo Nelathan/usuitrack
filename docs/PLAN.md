@@ -116,16 +116,19 @@ against 4.09 s/step (FACTS, "UsuiTrack against a memory-matched LoRA"). Open:
 
 Can the frame's rank evolve faster, and is energy the right thing for it to
 follow? Question, gates, the paper behind it and the candidate reads:
-`docs/topics/subspace-evolution.md`. State (2026-12-05): X2 answered on `elsa`
-12L (`Q` locks onto `W`'s MP upper edge while 82–96% of persistent `G_perp`
-sits in `W`'s bulk); fast `eigh`-free NS geodesic + `M^T M` counter-pull
-(dropping `Y`/`S`, ~1/3 less tracked state VRAM) beats `twin` on both `elsa` 12L
-and `olmicro-275m-base`, and coherent `Q_perp` rotation breaks past the
-`G^T G Q` ceiling on `elsa`. Open: closing the 6 audit shortcuts on the core
-tracker (speed-matched `mprot`, Molegrad `h_rms`, raw-`H` numerics/single-NS,
-noisy-batch `Y=0`, post-fix mechanism probe) and exploring the 4 next approaches
-(`Q_perp` Molegrad scouting, `G_t^T M_{t-1}` persistence aim, spectral relief,
-`M Q^T Q_+` shedding) — all tracked in `docs/topics/subspace-evolution.md`.
+`docs/topics/subspace-evolution.md`. State (2026-12-05): all 6 Track 1 audit
+shortcuts closed (exact Grassmann `H`, exact `r x r` `G_T`, speed-matched
+`mprot`, Molegrad `h_rms`, noisy-batch check, post-fix probes). Breakthrough on
+X1/X2/X3: the cross-step persistence aim `A = G_t^T M_{t-1}` (exact under
+Molegrad as `X^T (delta M_{t-1})`, linear in `G` so micro-batch accumulation is
+exact, drops `Y`/`S` buffers for ~1/3 less tracked state VRAM) breaks `W`'s MP
+edge lock on `elsa` (`edge k: 34/37 -> 54/59`; `blend80` `.0169`, `pure`
+`lr=3e-2` `.0173` vs `twin` `.0205`) and on `olmicro-275m-base` beats `twin` at
+`lr=2e-4` (`2.2354` vs `2.2407` target, `3.1511` vs `3.1676` source) and opens
+2x LR headroom (`2.2260` at `lr=4e-4` vs `twin` `2.2435`). Open before landing
+in `usuitrack/` (awaiting user review): `persist_pure` vs `blend80`, whether
+`mprot` (`alpha=1`) is still needed with `G_t^T M_{t-1}`, 2nd seed / noisy-batch
+/ `pow05` checks under `G_t^T M_{t-1}`, and `olmicro` `lr > 4e-4` upper bracket.
 
 - X1. Archetype or detail: where does the gradient's energy lie?
 - X2. Settled or starved: is there persistent gradient outside a settled frame?
