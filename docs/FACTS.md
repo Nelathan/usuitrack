@@ -1993,8 +1993,10 @@ everywhere, its launches. GPU kernel time (profiler, `outputs/tools/gram_eager_g
 | `ns_geodesic_ema_005` (`eta=0.05`, NS on `Y`) | .0904 | .0573 | .0186 | — | — | .852 / — | 171s |
 | `old_geodesic_eta005` (`eigh` on `Y`) | .0889 | .0553 | .0182 | — | — | .851 / — | 182s |
 | `geo_raw_mprot_a1` (`eta=0.05`, `alpha=1.0`, no `Y`/`S`) | .0853 | .0535 | .0186 | .0189 | **.01875** | .847 / .846 | 171s |
+| `geo_mprot_pow05` (`tau=clamp(0.08*h_rms^0.5, 0.03, 0.5)`, `alpha=1.0`) | .0853 | .0552 | .0183 | — | — | .852 / — | 175s |
 | `geodesic_perp_swap8` (hard swap 8 cols / 25, resets `M`) | .0913 | .0534 | .0176 | .0190 | **.01830** | .857 / .852 | 172s |
-| `geo_raw_mprot_cohrot8` (`alpha=1.0` + 25-step coherent `Q_perp` rotation, no `M` reset) | **.0849** | **.0520** | **.0174** | **.0188** | **.01810** | **.854 / .848** | 174s |
+| `geo_raw_mprot_cohrot8` (`alpha=1.0` + 25-step 2-pwr `Q_perp` rot, no `M` reset) | **.0849** | **.0520** | **.0174** | **.0188** | **.01810** | **.854 / .848** | 174s |
+| `geo_mprot_pow05_cohrot` (`pow05` + 1-pwr `polar_ns` batched `cohrot`) | .0883 | .0526 | .0186 | .0193 | .01895 | .854 / .852 | 179s |
 | *(ruler: `twin` `rf=0.10`, `r=64/32`, `lr=1e-2`)* | .0835 | .0496 | .0171 | — | — | .841 / — | 171s |
 | *(ruler: `twin` `rf=0.15`, `r=96/32`, `lr=1e-2`)* | .0798 | .0482 | .0160 | — | — | .847 / — | 170s |
 | *(ruler: `full`, `rf=1.0`, `lr=5e-3`)* | .0575 | .0347 | .0113 | — | — | .793 / — | 170s |
@@ -2006,9 +2008,10 @@ everywhere, its launches. GPU kernel time (profiler, `outputs/tools/gram_eager_g
 | `twin` baseline | `drl5ktg8` | 2.4294 | 2.3291 | 2.2971 | 2.2729 | 2.2627 | 2.2407 | 3.1676 | 0.528 | 0.010 | 0.00054 |
 | `nsgeo-ema005` (`eta=0.05`) | `war2m68d` | 2.4288 | 2.3290 | 2.2973 | 2.2729 | 2.2628 | 2.2408 | 3.1671 | 0.529 | 0.044 | 0.00090 |
 | `nsgeo-raw005` (`eta=0.05`, no `Y`/`S`) | `totaewvg` | 2.4270 | 2.3268 | 2.2958 | 2.2717 | 2.2617 | 2.2398 | 3.1658 | 0.530 | 0.050 | 0.00105 |
-| `geo_raw_mprot_a1` (`eta=0.05`, `alpha=1.0`, no `Y`/`S`) | `325twkfq` | **2.4266** | **2.3267** | **2.2957** | **2.2714** | **2.2614** | **2.2394** | **3.1657** | 0.531 | 0.070 | 0.00092 |
+| `geo_raw_mprot_a1` (`eta=0.05`, `alpha=1.0`, no `Y`/`S`) | `325twkfq` | **2.4266** | **2.3267** | **2.2957** | **2.2714** | **2.2614** | **2.2394** | 3.1657 | 0.531 | 0.070 | 0.00092 |
+| `geo_mprot_pow05` (`0.08*h_rms^0.5`, `alpha=1.0`, no `Y`/`S`) | `tia40mra` | 2.4268 | 2.3269 | 2.2963 | **2.2714** | 2.2617 | 2.2397 | **3.1656** | 0.531 | 0.074 | **0.00091** |
 
-`geo_raw_mprot_a1` leads `twin` at every eval on `olmicro-275m-base` (`-0.0013` target, `-0.0019` source) and on both seeds of `elsa` 12L (`-0.00115` mean), lowers `transport_correction` vs un-protected `nsgeo-raw005` (`0.00092` vs `0.00105`) despite higher mean `transport_speed` (`0.070` vs `0.050`), and eliminates `frame_moment` (`Y`) and `frame_moment_span` (`S`) (~1/3 less tracked state VRAM).
+`geo_raw_mprot_a1` and `geo_mprot_pow05` both beat `twin` at every eval on `olmicro-275m-base` (`-0.0010` to `-0.0013` target, `-0.0019` source) and on `elsa` 12L (`.0183`–`.0186` vs `.0205`), lower `transport_correction` vs unprotected `nsgeo-raw005` (`0.00091–0.00092` vs `0.00105`) despite higher mean `transport_speed` (`0.070–0.074` vs `0.050`), and eliminate `frame_moment` (`Y`) and `frame_moment_span` (`S`) (~1/3 less tracked state VRAM). Under `frame_init="random"` on `elsa` 12L, `h_rms = ||H||_F / sqrt(r)` drops from `med 5.4` (`p90 12.1`) at step 2 to `0.25` (`p10 0.15`, `p90 1.1`) on the plateau, and both `geo_mprot_fixed` (`.0185`, `@100 .1451`) and `geo_mprot_pow05` (`.0186`, `@100 .1456`) beat `twin_randinit` (`.0189`, `@100 .1511`).
 
 ### V2 end-to-end `UsuiTrack.step()` benchmark: `FULL_SHARE` and `KERNEL_RANK` (2026-12-05)
 
