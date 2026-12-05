@@ -144,13 +144,12 @@ FACTS "Blocks take nanodit's `step()` from 140 to about 62 ms") and 6 (the CUDA 
 is dropped; chapter 4, the write in the last backward, is next, its seam shaped around tiny-dit's loop.
 
 - V1. Clip instead of normalize `Z`, and clip to what? (topic, "Open nuance")
-- **V2. Simplify and end-to-end re-verify rank/full-space/kernel-cap rules (`RANK_CAP`, `FULL_SHARE`, `KERNEL_RANK`):**
-  the current rules (`RANK_CAP = 256`, `FULL_SHARE = 4` -> full space at `r >= s/4`, `KERNEL_RANK = 96`) were layered
-  from separate microbenches (including `outputs/tools/full_space_bench.py`, which compared full `UsuiTrack.step()`
-  against a stripped raw loop), and `7569b54`/`df79f02` regressed `rank_fraction = 0.1` (`r = 128, 160` pushed off
-  `gram.py` onto eager `bmm`; `ada.1` pushed to full space at 3.4× GPU time) without re-running `nanodit_phase_wall.py`.
-  Settle: real end-to-end `UsuiTrack.step()` benchmarks on `nanodit` (`c = 0.05` and `0.1`, d768×24) and LFM to derive
-  one clean mental model for when to track a subspace vs run full space, and whether `KERNEL_RANK` should cover `128`.
+- **V2. Rank/full-space/kernel-cap rules (`RANK_CAP`, `FULL_SHARE`, `KERNEL_RANK`):**
+  End-to-end `UsuiTrack.step()` benchmarked across `olmicro-275m`, `olmicro-1.4b`, and `nanodit-d768x24`
+  (FACTS, "V2 end-to-end `UsuiTrack.step()` benchmark"). Settled: `FULL_SHARE = 2` (full at `r >= s/2`,
+  2.2x faster and 1.76x less state than `4` on `olmicro-275m c=0.10`), and `KERNEL_RANK = 96` (current
+  single-CTA `gram.py` loses from `r = 128` up). Open: a multi-CTA kernel for `r >= 128` if rank grows,
+  a per-group full-rank override (e.g. for `ada`), and whether `RANK_CAP = 256` stays or is removed.
 
 ---
 

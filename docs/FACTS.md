@@ -1958,6 +1958,60 @@ everywhere, its launches. GPU kernel time (profiler, `outputs/tools/gram_eager_g
 0.15-0.32 and 0.15-0.39. At 128 the kernel loses on both counts; at 96 it wins against the launches and costs
 0.4-0.6 ms GPU more per call where the step is GPU-bound. The user caps it at 96.
 
+### Olmicro-275M baseline (2026-12-05)
+
+`allenai/olmicro-275m-base` (`04437a6`), 500 steps, bs16 x 1024 (`12228` supervised tokens/step), `lr 4e-5`, `beta 0.95`, `lr_final_ratio 1`, `rank_fraction 0.05`, Molegrad on, input side everywhere (`outputs/olmicro_275m_baseline_s1.log`, wandb `olmicro-275m-baseline-s1`). 96 2D matrices: 16 `(8, 640)` linear-attn `a_proj`/`b_proj` full-space (`r=8`), 80 tracked (`r=32/64/96`).
+
+- **Speed & memory:** `0.546 s/step` (`30,013 tok/s`, 4m 44s measured for 500 steps + evals; ~7.1x faster than LFM3-1.7B). Peak CUDA `2.18 GiB` allocated (`2.54 GiB` reserved); optimizer state `60.5 MiB` (`59.9 MiB` matrix + `0.61 MiB` fallback).
+- **Losses (seed 1):** target val `2.8759 -> 2.5208 (100) -> 2.4308 (200) -> 2.3925 (300) -> 2.3714 (400) -> 2.3556 (500)` (`p10 2.0115`, `p50 2.3499`, `p90 2.7495`); source val `2.9617 -> 3.0636` (`+0.1018`, `p10 2.5804`, `p50 3.1094`, `p90 3.7738`).
+- **Step-500 telemetry:** `grad_capture_probe 0.8004`, `grad_moment_cosine 0.0186`, `moment_persistence 0.0056`, `transport_speed 0.00874`, `transport_correction 0.000527`, `relative_step 4.0e-5`, `nonfinite_grads 0`.
+
+### Olmicro-275M 1k WSD LR sweep (2026-12-05)
+
+`allenai/olmicro-275m-base` (`04437a6`), 1000 steps, bs16 x 1024, WSD (100 warmup, 800 stable, 100 linear decay to `0.0`), `beta 0.95`, `rank_fraction 0.05`, Molegrad on, `FULL_SHARE = 2`, seed 1 (`outputs/olmicro_275m_wsd1k_lr*_s1.log`). ~`0.528 s/step` (`31,000 tok/s`), `2.26 GiB` peak CUDA, `60.5 MiB` state.
+
+| `lr` | wandb | target @100 | @300 | @500 | @700 | @900 | **final @1000** | source @1000 (`Δ`) | capture | speed |
+|---:|---|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| `1e-4` | `170dt7wa` | 2.4850 | 2.3480 | 2.3125 | 2.2893 | 2.2765 | **2.2631** | 3.1234 (`+0.1617`) | 0.7851 | 0.00949 |
+| `2e-4` | `drl5ktg8` | 2.4294 | 2.3291 | 2.2971 | 2.2729 | 2.2627 | **2.2407** | 3.1676 (`+0.2059`) | 0.7696 | 0.01004 |
+| `4e-4` | `fv0zeyzd` | 2.4098 | 2.3350 | 2.3113 | 2.2895 | 2.2816 | **2.2435** | 3.2414 (`+0.2797`) | 0.7422 | 0.01078 |
+
+`2e-4` brackets the optimum cleanly: `4e-4` leads only at step 100 (end of warmup), sits higher across the entire stable plateau (`+0.014`–`+0.019` worse at steps 500–900), and despite a larger decay drop (`-0.0381` vs `-0.0220`), still finishes `+0.0028` worse on target and `+0.0738` worse on source. `2e-4` beats `1e-4` by `-0.0224` target (`2.2407` vs `2.2631`).
+
+### V2 end-to-end `UsuiTrack.step()` benchmark: `FULL_SHARE` and `KERNEL_RANK` (2026-12-05)
+
+Real `UsuiTrack.step()` wall time (CUDA-synced median of 12–15 steps after warmup, Molegrad-equivalent `_pending` leaves for tracked matrices and `.grad` for full-space matrices, `side="right"`), persistent state MiB, across `olmicro-275m` (96 mats), `olmicro-1.4b` (192 mats), and `nanodit-d768x24` (149 mats).
+
+**`KERNEL_RANK` sweep (`FULL_SHARE = 1`):**
+
+| model | `c` | ranks | `kr=0` (bmm) | `kr=96` | `kr=128` | `kr=160` | `kr=192` | `kr=256` |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| olmicro-275m | 0.05 | `8,32,64,96` | 19.44 ms | **14.88 ms** | 14.86 ms | 14.82 ms | 14.82 ms | 14.86 ms |
+| olmicro-275m | 0.10 | `8,96,128,192` | 28.66 ms | **26.89 ms** | 30.37 ms | 30.38 ms | 55.65 ms | 55.95 ms |
+| olmicro-1.4b | 0.05 | `16,64,96,128,192` | 106.43 ms | **107.59 ms** | 114.26 ms | 111.80 ms | 185.38 ms | 185.45 ms |
+| olmicro-1.4b | 0.10 | `16,128,160,224,256` | 152.32 ms | **152.29 ms** | 154.55 ms | 167.06 ms | 167.08 ms | 513.42 ms |
+| nanodit-d768x24 | 0.05 | `32,64,96` | 24.65 ms | **17.38 ms** | 17.37 ms | 17.32 ms | 17.36 ms | 17.34 ms |
+| nanodit-d768x24 | 0.10 | `32,64,96,160,192` | 41.11 ms | **36.57 ms** | 36.51 ms | 52.96 ms | 60.11 ms | 60.22 ms |
+
+`KERNEL_RANK = 96` is optimal: `gram.py` wins at `r <= 96` and loses to cuBLAS batched GEMM from `r = 128` up.
+
+**`FULL_SHARE` sweep (`KERNEL_RANK = 128`; `olmicro-275m c=0.10` is where `FULL_SHARE=4` flips 30 MLP matrices to full space):**
+
+| model | `c` | `FULL_SHARE=4` | `FULL_SHARE=2` | `FULL_SHARE=1` |
+|---|---:|---|---|---|
+| olmicro-275m | 0.05 | 14.89 ms / 59.9 MiB (16 full) | 14.88 ms / 59.9 MiB (16 full) | 14.87 ms / 59.9 MiB (16 full) |
+| olmicro-275m | 0.10 | 67.53 ms / 223.4 MiB (46 full) | **30.40 ms / 126.9 MiB (16 full)** | 30.41 ms / 126.9 MiB (16 full) |
+| nanodit-d768x24 | 0.10 | 36.13 ms / 176.0 MiB (2 full) | **36.66 ms / 171.5 MiB (0 full)** | 36.57 ms / 171.5 MiB (0 full) |
+
+Per-shape isolation (batched `UsuiTrack.step()`, `bmm` at `r >= 128`):
+- `olmicro275 mlp_up (5120,640) x10`: full **17.68 ms / 62.5 MiB** vs tracked `r=192` **4.96 ms / 24.8 MiB** (3.6x faster, 0.40x state), `r=256` **6.78 ms / 33.8 MiB** (2.6x faster, 0.54x state).
+- `olmicro275 mlp_dn (640,5120) x10`: full **17.97 ms / 62.5 MiB** vs tracked `r=192` **6.78 ms / 41.2 MiB** (2.65x faster, 0.66x state), `r=256` **8.41 ms / 55.6 MiB** (2.1x faster, 0.89x state).
+- `nanodit mlp (3072,768) x24`: full **48.91 ms / 108.0 MiB** vs tracked `r=256` **12.17 ms / 60.0 MiB** (4.0x faster, 0.56x state).
+- `olmicro1.4b mlp (10240,1280) x10`: full **117.65 ms / 250.0 MiB** vs tracked `r=256` **16.10 ms / 65.0 MiB** (7.3x faster, 0.26x state).
+- `nanodit ada.1 (4608,768) x1`: full **2.29 ms / 6.8 MiB** vs tracked `r=192` **2.82 ms / 2.4 MiB** (+0.53 ms, 0.35x state).
+
+Full space at `r >= s/4` is slower (2–4x on MLPs, because `O(s^3)` polar on the full Gram dominates) and uses 1.5–2.5x more persistent state than tracking; `FULL_SHARE = 2` (`r >= s/2`) matches the memory crossover and still catches tiny gate projections (`s=8, 16`) without flipping MLPs to full-weight moments.
+
 ## Run ledger (Anima)
 
 | run | what changed | outcome |
