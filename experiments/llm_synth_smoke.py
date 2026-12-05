@@ -30,8 +30,8 @@ if not __package__:
 from experiments.lab_diagnostics import LabDiagnostics
 
 
-DEFAULT_MODEL = "LiquidAI/LFM3-1.7B-Base"
-DEFAULT_MODEL_REVISION = "545fc8f4c7b5fa9f405105274cd29c4f8f44b526"
+DEFAULT_MODEL = "allenai/olmicro-275m-base"
+DEFAULT_MODEL_REVISION = "04437a6ce781aa9fbd3063f74d372cf7e1999c06"
 DEFAULT_SOURCE_HF_DATASET = "HuggingFaceFW/finepdfs_50BT-dclm_30BT-fineweb_edu_20BT-shuffled"
 DEFAULT_FALLBACK_LR = 1e-4
 DEFAULT_LORA_RANK = 44
@@ -839,14 +839,19 @@ def apply_lr_schedule(
     total_steps: int,
     final_ratio: float,
     decay: str,
+    decay_steps: int = 0,
 ) -> float:
-    """Linear warmup, then a `linear` or `cosine` decay to `final_ratio` of the peak at `total_steps`."""
+    """Linear warmup, optional stable plateau (WSD when `decay_steps > 0`), then a `linear` or `cosine` decay to `final_ratio` of the peak at `total_steps`."""
     if optimizer_step < warmup_steps:
         scale = optimizer_step / warmup_steps
     else:
-        progress = min(1.0, (optimizer_step - warmup_steps) / max(total_steps - warmup_steps, 1))
-        shape = 0.5 * (1.0 - math.cos(math.pi * progress)) if decay == "cosine" else progress
-        scale = 1.0 - (1.0 - final_ratio) * shape
+        decay_start = max(warmup_steps, total_steps - decay_steps) if decay_steps > 0 else warmup_steps
+        if optimizer_step <= decay_start:
+            scale = 1.0
+        else:
+            progress = min(1.0, (optimizer_step - decay_start) / max(total_steps - decay_start, 1))
+            shape = 0.5 * (1.0 - math.cos(math.pi * progress)) if decay == "cosine" else progress
+            scale = 1.0 - (1.0 - final_ratio) * shape
     for group, base_lr in zip(optimizer.param_groups, base_lrs, strict=True):
         group["lr"] = base_lr * scale
     return scale
@@ -1006,9 +1011,9 @@ def run_optimizer(
 
     for step in range(args.warmup_steps):
         batch_index = step
-        apply_lr_schedule(optimizer, base_lrs, step + 1, args.lr_warmup_steps, args.warmup_steps + args.max_steps, args.lr_final_ratio, args.lr_decay)
+        apply_lr_schedule(optimizer, base_lrs, step + 1, args.lr_warmup_steps, args.warmup_steps + args.max_steps, args.lr_final_ratio, args.lr_decay, args.lr_decay_steps)
         if fallback_optimizer is not None:
-            apply_lr_schedule(fallback_optimizer, fallback_base_lrs, step + 1, args.lr_warmup_steps, args.warmup_steps + args.max_steps, args.lr_final_ratio, args.lr_decay)
+            apply_lr_schedule(fallback_optimizer, fallback_base_lrs, step + 1, args.lr_warmup_steps, args.warmup_steps + args.max_steps, args.lr_final_ratio, args.lr_decay, args.lr_decay_steps)
         train_step(
             model,
             optimizer,
@@ -1034,9 +1039,9 @@ def run_optimizer(
     for step in range(args.max_steps):
         batch_index = args.warmup_steps + step
         global_step = step + 1
-        apply_lr_schedule(optimizer, base_lrs, args.warmup_steps + global_step, args.lr_warmup_steps, args.warmup_steps + args.max_steps, args.lr_final_ratio, args.lr_decay)
+        apply_lr_schedule(optimizer, base_lrs, args.warmup_steps + global_step, args.lr_warmup_steps, args.warmup_steps + args.max_steps, args.lr_final_ratio, args.lr_decay, args.lr_decay_steps)
         if fallback_optimizer is not None:
-            apply_lr_schedule(fallback_optimizer, fallback_base_lrs, args.warmup_steps + global_step, args.lr_warmup_steps, args.warmup_steps + args.max_steps, args.lr_final_ratio, args.lr_decay)
+            apply_lr_schedule(fallback_optimizer, fallback_base_lrs, args.warmup_steps + global_step, args.lr_warmup_steps, args.warmup_steps + args.max_steps, args.lr_final_ratio, args.lr_decay, args.lr_decay_steps)
         should_log_train = args.wandb_log_every > 0 and global_step % args.wandb_log_every == 0
         should_eval = args.eval_every > 0 and global_step % args.eval_every == 0
         collect_norms = should_log_train
@@ -1259,7 +1264,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lora-lr", type=float, default=2e-4)
     parser.add_argument("--lora-grad-clip-norm", type=float, default=1.0, help="global gradient clip for LoRA adapter parameters")
     parser.add_argument("--lr-warmup-steps", type=int, default=50, help="linearly ramp optimizer learning rates over this many optimizer steps; 0 disables")
-    parser.add_argument("--lr-final-ratio", type=float, default=1.0, help="after warmup, decay learning rates to this fraction of the peak at the last step; 1 holds them constant")
+    parser.add_argument("--lr-decay-steps", type=int, default=0, help="WSD decay tail length in optimizer steps; 0 decays across all post-warmup steps")
+    parser.add_argument("--lr-final-ratio", type=float, default=1.0, help="after warmup (and optional WSD plateau), decay learning rates to this fraction of the peak at the last step; 1 holds them constant")
     parser.add_argument("--lr-decay", choices=("linear", "cosine"), default="cosine", help="shape of the decay from the peak to --lr-final-ratio")
     parser.add_argument("--beta", type=float, default=0.95)
     parser.add_argument("--role-reads", nargs="*", default=[], help="UsuiTrack reads to also log per role class, from lab_diagnostics.ROLE_READS")
@@ -1358,8 +1364,10 @@ def main() -> None:
         raise ValueError("lora_grad_clip_norm must be positive")
     if args.lr_warmup_steps < 0:
         raise ValueError("lr_warmup_steps must be non-negative")
-    if not 0 < args.lr_final_ratio <= 1:
-        raise ValueError("lr_final_ratio must be in (0, 1]")
+    if args.lr_decay_steps < 0:
+        raise ValueError("lr_decay_steps must be non-negative")
+    if not 0 <= args.lr_final_ratio <= 1:
+        raise ValueError("lr_final_ratio must be in [0, 1]")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
@@ -1422,7 +1430,7 @@ def main() -> None:
         f"warmup_steps={args.warmup_steps} max_steps={args.max_steps} param_scope={args.param_scope} "
         f"rank_fraction={args.rank_fraction} molegrad={args.molegrad} "
         f"lora_rank={args.lora_rank} lora_alpha={args.lora_alpha} lora_lr={args.lora_lr} lora_grad_clip_norm={args.lora_grad_clip_norm} "
-        f"lr_warmup_steps={args.lr_warmup_steps} lr_final_ratio={args.lr_final_ratio} lr_decay={args.lr_decay} "
+        f"lr_warmup_steps={args.lr_warmup_steps} lr_decay_steps={args.lr_decay_steps} lr_final_ratio={args.lr_final_ratio} lr_decay={args.lr_decay} "
         f"orthogonalization=aurora "
         f"activation_checkpointing={args.activation_checkpointing} torch_compile={'decoder_layer' if args.torch_compile else 'off'} attn_implementation={args.attn_implementation or 'default'} "
         f"batching={args.batching} loss_impl=cce release_matrix_grads={args.release_matrix_grads} trace_backward_memory={args.trace_backward_memory} "

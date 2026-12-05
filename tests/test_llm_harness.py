@@ -440,6 +440,14 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
             for whole, split in zip(stepped(1), stepped(2), strict=True):
                 torch.testing.assert_close(whole, split)
 
+    def test_wsd_schedule_warms_holds_and_decays(self):
+        p = torch.nn.Parameter(torch.zeros(2, 2))
+        opt = torch.optim.SGD([p], lr=1.0)
+        for step, expected in [(1, 0.01), (100, 1.0), (500, 1.0), (900, 1.0), (950, 0.5), (1000, 0.0)]:
+            scale = apply_lr_schedule(opt, [1.0], optimizer_step=step, warmup_steps=100, total_steps=1000, final_ratio=0.0, decay="linear", decay_steps=100)
+            self.assertAlmostEqual(scale, expected, places=6)
+            self.assertAlmostEqual(opt.param_groups[0]["lr"], expected, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

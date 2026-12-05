@@ -159,25 +159,28 @@ Anima's lives in ai-toolkit. Both measure this working tree, so they run
 whichever branch is checked out. **Always launch a training or calibration job
 in the background, never in the foreground.**
 
-### LFM3-1.7B — the lab harness
+### Olmicro-275M / 1.4B — the lab harness
 
 From the repo root on `lab`. `uv sync` installs the `lab` dependency group by
 default, on torch 2.14, the minor astral's `causal-conv1d` wheel is built for
-(`pyproject.toml`); LFM3 does not need that wheel. The harness defaults are the standard arm, on
-`LiquidAI/LFM3-1.7B-Base` pinned to revision `545fc8f`, with
-`expandable_segments` set, every matrix on the input side and Molegrad on
-(`--no-molegrad` forms `G`). Arms before 2026-11-15 tracked the residual-facing
-side under the geodesic turn, and the `G` path unless the log says
-`molegrad=True`. Spelled out:
+(`pyproject.toml`); Olmicro and LFM3 do not need that wheel (`flash-linear-attention`
+is in `lab`). The harness defaults are on `allenai/olmicro-275m-base` pinned to
+revision `04437a6` (`--model allenai/olmicro-1.4b-base --model-revision fa0993b`
+is the 1.7B replacement), with `expandable_segments` set, every matrix on the
+input side and Molegrad on (`--no-molegrad` forms `G`). Spelled out:
 
 ```bash
 uv run python experiments/llm_synth_smoke.py \
-  --max-steps 500 --batch-size 16 --eval-every 100 --wandb-log-every 25 \
-  --seed 1 --usuitrack-lr 4e-5 --beta 0.95 --lr-final-ratio 1 \
+  --max-steps 1000 --batch-size 16 --eval-every 100 --wandb-log-every 25 \
+  --seed 1 --usuitrack-lr 2e-4 --beta 0.95 \
+  --lr-warmup-steps 100 --lr-decay-steps 100 --lr-decay linear --lr-final-ratio 0.0 \
   --rank-fraction 0.05 --no-final-sample --wandb-run <name>
 ```
 
-About 3.9 s/step at bs16 (7.5 GB peak), so 500 steps take ~33 min and 1k
+At `0.53 s/step` (`2.26 GiB` peak), 1k steps on `olmicro-275m-base` take ~9.2 min.
+
+**LFM3-1.7B** (`--model LiquidAI/LFM3-1.7B-Base --model-revision 545fc8f`):
+about 3.9 s/step at bs16 (7.5 GB peak), so 500 steps take ~33 min and 1k
 steps over an hour: run 500, or 250 for a quick read, and 1k only when the
 question needs the late plateau. The lr is constant after warmup, so a
 shorter run is a prefix of a longer one at the same seed: compare at a shared
