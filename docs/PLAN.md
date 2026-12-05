@@ -116,10 +116,16 @@ against 4.09 s/step (FACTS, "UsuiTrack against a memory-matched LoRA"). Open:
 
 Can the frame's rank evolve faster, and is energy the right thing for it to
 follow? Question, gates, the paper behind it and the candidate reads:
-`docs/topics/subspace-evolution.md`. State (2026-11-15): a warm frame matches
-an exact Gram EMA's; every matrix takes the input side by default, a choice
-over a measured source cost in finetuning (ARCHIVE, "every matrix on the input
-side"). The twin, Newton-Schulz every step, is the release's tracker (SPEC step 4).
+`docs/topics/subspace-evolution.md`. State (2026-12-05): X2 answered on `elsa`
+12L (`Q` locks onto `W`'s MP upper edge while 82–96% of persistent `G_perp`
+sits in `W`'s bulk); fast `eigh`-free NS geodesic + `M^T M` counter-pull
+(dropping `Y`/`S`, ~1/3 less tracked state VRAM) beats `twin` on both `elsa` 12L
+and `olmicro-275m-base`, and coherent `Q_perp` rotation breaks past the
+`G^T G Q` ceiling on `elsa`. Open: closing the 6 audit shortcuts on the core
+tracker (speed-matched `mprot`, Molegrad `h_rms`, raw-`H` numerics/single-NS,
+noisy-batch `Y=0`, post-fix mechanism probe) and exploring the 4 next approaches
+(`Q_perp` Molegrad scouting, `G_t^T M_{t-1}` persistence aim, spectral relief,
+`M Q^T Q_+` shedding) — all tracked in `docs/topics/subspace-evolution.md`.
 
 - X1. Archetype or detail: where does the gradient's energy lie?
 - X2. Settled or starved: is there persistent gradient outside a settled frame?
