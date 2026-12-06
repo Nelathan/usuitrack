@@ -436,9 +436,17 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
 
         fake_module = types.ModuleType("cut_cross_entropy")
         fake_module.linear_cross_entropy = linear_cross_entropy
-        with mock.patch.dict(sys.modules, {"cut_cross_entropy": fake_module}):
-            for whole, split in zip(stepped(1), stepped(2), strict=True):
-                torch.testing.assert_close(whole, split)
+        previous = sys.modules.get("cut_cross_entropy")
+        sys.modules["cut_cross_entropy"] = fake_module
+        try:
+            whole_params, split_params = stepped(1), stepped(2)
+        finally:
+            if previous is None:
+                sys.modules.pop("cut_cross_entropy", None)
+            else:
+                sys.modules["cut_cross_entropy"] = previous
+        for whole, split in zip(whole_params, split_params, strict=True):
+            torch.testing.assert_close(whole, split)
 
     def test_wsd_schedule_warms_holds_and_decays(self):
         p = torch.nn.Parameter(torch.zeros(2, 2))

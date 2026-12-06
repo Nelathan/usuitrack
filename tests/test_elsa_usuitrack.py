@@ -6,7 +6,8 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from elsa import REVIVALS, Elsa
+elsa_mod = pytest.importorskip("elsa")
+REVIVALS, Elsa = elsa_mod.REVIVALS, elsa_mod.Elsa
 from usuitrack import Molegrad, UsuiTrack
 
 
