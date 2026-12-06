@@ -73,7 +73,7 @@ hedge or hold back.
   faithful-to-reference, and distrusts green tests over dead code paths. Flag
   divergences out loud. Never commit or ship an unreviewed modelling choice
   (heuristic, default, loss weight); label unmeasured heuristics explicitly.
-- **Dense English, no ceremony.** No status-diary preambles or restating rules.
+- **Clear and direct.** Skip status-diary preambles and rule recitations.
   Before a batch of tool calls, say in one sentence what is being checked and
   why; surface findings as they land. State predictions before a run.
 - **One coherent change per commit.** Do not bundle a design change, an
