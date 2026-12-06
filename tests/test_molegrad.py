@@ -7,8 +7,8 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from usuitrack import Molegrad, UsuiTrack, frame
-from usuitrack.molegrad import MoleLinear
+from usuitrack import GroupedLinear, Molegrad, StackedLinear, UsuiTrack, frame
+from usuitrack.molegrad import MoleGroupedLinear, MoleLinear, MoleStackedLinear
 
 IN, HIDDEN, BATCH, TOKENS = 160, 320, 4, 32
 
@@ -546,3 +546,319 @@ def test_molegrad_leaves_full_space_non_linears_on_autograd_and_refuses_tracked_
     opt_tracked = UsuiTrack([tracked_model.lin.weight, tracked_model.stack], lr=1e-2, rank_fraction=0.1)
     with pytest.raises(ValueError, match="not Linears"):
         Molegrad(tracked_model, opt_tracked)
+
+
+class _StackedBlock(torch.nn.Module):
+    def __init__(self, bias: bool = True):
+        super().__init__()
+        self.qkv = StackedLinear(3, IN, HIDDEN, bias=bias)
+        self.proj = StackedLinear(2, HIDDEN, IN, bias=False)
+
+    def forward(self, h):
+        def body(x):
+            q, k, v = self.qkv(x).unbind(-2)
+            mixed = torch.tanh(q + k * 0.5 - v * 0.25)
+            out = self.proj(mixed)
+            return out[..., 0, :] + out[..., 1, :]
+        return checkpoint(body, h, use_reentrant=False)
+
+
+def test_stacked_linear_matches_g_path_across_steps_sides_bias_and_accumulation():
+    """`StackedLinear` under `Molegrad` matches the ordinary `G` path across both
+    sides, bias, activation checkpointing, and micro-batch accumulation."""
+
+    def build():
+        torch.manual_seed(0)
+        model = _StackedBlock(bias=True)
+        groups = [
+            {"params": [model.qkv.weight], "side": "right"},
+            {"params": [model.proj.weight], "side": "left"},
+        ]
+        opt = UsuiTrack(groups, lr=1e-3, rank_fraction=0.1, diagnostics=True)
+        bias_opt = torch.optim.SGD([model.qkv.bias], lr=1e-3)
+        return model, opt, bias_opt
+
+    model, opt, bias_opt = build()
+    Molegrad(model, opt)
+    assert isinstance(model.qkv, MoleStackedLinear) and not model.qkv.weight.requires_grad
+    assert isinstance(model.proj, MoleStackedLinear) and not model.proj.weight.requires_grad
+    assert model.qkv.bias.requires_grad
+    twin, twin_opt, twin_bias_opt = build()
+
+    for step in range(4):
+        batches = [_batch(2 * step)] if step == 0 else [_batch(2 * step), _batch(2 * step + 1)]
+        for x, target in batches:
+            x_m = x.clone().requires_grad_()
+            x_t = x.clone().requires_grad_()
+            (model(x_m) * target).sum().backward()
+            (twin(x_t) * target).sum().backward()
+            torch.testing.assert_close(x_m.grad, x_t.grad, rtol=1e-4, atol=1e-4)
+        opt.step()
+        bias_opt.step()
+        bias_opt.zero_grad()
+        twin_opt.step()
+        twin_bias_opt.step()
+        twin_bias_opt.zero_grad()
+
+    for p, tp in ((model.qkv.weight, twin.qkv.weight), (model.proj.weight, twin.proj.weight), (model.qkv.bias, twin.qkv.bias)):
+        torch.testing.assert_close(p, tp, rtol=1e-4, atol=1e-4)
+    drained = opt.pop_diagnostics()
+    assert "relative_step" in drained and "grad_capture" not in drained
+    with torch.no_grad():
+        x, _ = _batch(99)
+        torch.testing.assert_close(model(x), twin(x))
+
+
+class _GroupedBlock(torch.nn.Module):
+    def __init__(self, experts: int = 4):
+        super().__init__()
+        self.up = GroupedLinear(experts, IN, HIDDEN)
+        self.down = GroupedLinear(experts, HIDDEN, IN)
+
+    def forward(self, h, offs):
+        return checkpoint(lambda x: self.down(torch.tanh(self.up(x, offs)), offs), h, use_reentrant=False)
+
+
+def test_grouped_linear_matches_g_path_across_steps_sides_empty_expert_and_accumulation():
+    """`GroupedLinear` under `Molegrad` matches the ordinary `G` path across both
+    sides, ragged unaligned offsets, an empty expert, checkpointing, and accumulation."""
+
+    def build():
+        torch.manual_seed(0)
+        model = _GroupedBlock(experts=4)
+        groups = [
+            {"params": [model.up.weight], "side": "right"},
+            {"params": [model.down.weight], "side": "left"},
+        ]
+        opt = UsuiTrack(groups, lr=1e-3, rank_fraction=0.1, diagnostics=True)
+        return model, opt
+
+    def moe_batch(seed):
+        g = torch.Generator().manual_seed(seed)
+        # Expert 2 gets 0 tokens; others are unaligned (13, 27, 0, 24 -> T=64).
+        counts = torch.tensor([13, 27, 0, 24], dtype=torch.int32)
+        offs = counts.cumsum(0, dtype=torch.int32)
+        return torch.randn(64, IN, generator=g), torch.randn(64, IN, generator=g), offs
+
+    model, opt = build()
+    Molegrad(model, opt)
+    assert isinstance(model.up, MoleGroupedLinear) and not model.up.weight.requires_grad
+    assert isinstance(model.down, MoleGroupedLinear) and not model.down.weight.requires_grad
+    twin, twin_opt = build()
+
+    for step in range(4):
+        batches = [moe_batch(2 * step)] if step == 0 else [moe_batch(2 * step), moe_batch(2 * step + 1)]
+        for x, target, offs in batches:
+            x_m = x.clone().requires_grad_()
+            x_t = x.clone().requires_grad_()
+            (model(x_m, offs) * target).sum().backward()
+            (twin(x_t, offs) * target).sum().backward()
+            torch.testing.assert_close(x_m.grad, x_t.grad, rtol=1e-4, atol=1e-4)
+        opt.step()
+        twin_opt.step()
+
+    for p, tp in ((model.up.weight, twin.up.weight), (model.down.weight, twin.down.weight)):
+        torch.testing.assert_close(p, tp, rtol=1e-4, atol=1e-4)
+    drained = opt.pop_diagnostics()
+    assert "relative_step" in drained and "grad_capture" not in drained
+    with torch.no_grad():
+        x, _, offs = moe_batch(99)
+        torch.testing.assert_close(model(x, offs), twin(x, offs))
+
+
+def test_custom_3d_functional_preserves_state_dict_and_matches_g_path():
+    """Pretrained-style raw 3D `nn.Parameter`s bound via `custom=` keep their exact
+    `state_dict` keys, support tracked + full-space parameters transparently, re-bind
+    on `load_state_dict`, and warn if `zero_grad` drops unconsumed leaves."""
+
+    class _RawModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv = torch.nn.Parameter(torch.randn(3, HIDDEN, IN) * 0.05)
+            self.experts = torch.nn.Parameter(torch.randn(4, IN, HIDDEN) * 0.05)
+            # Full-space 3D stack (min(32, 96) = 32 -> full at rank_fraction=0.1)
+            self.narrow = torch.nn.Parameter(torch.randn(2, 32, IN) * 0.05)
+
+    def build():
+        torch.manual_seed(0)
+        model = _RawModel()
+        opt = UsuiTrack(
+            [
+                {"params": [model.qkv, model.narrow], "side": "right"},
+                {"params": [model.experts], "side": "left"},
+            ],
+            lr=1e-3,
+            rank_fraction=0.1,
+        )
+        return model, opt
+
+    model, opt = build()
+    keys_before = list(model.state_dict().keys())
+    mole = Molegrad(model, opt, custom=[model.qkv, model.experts, model.narrow])
+    assert list(model.state_dict().keys()) == keys_before
+    assert not model.qkv.requires_grad and not model.experts.requires_grad
+    assert model.narrow.requires_grad  # full-space stays on autograd
+    twin, twin_opt = build()
+
+    offs = torch.tensor([16, 32, 48, 64], dtype=torch.int32)
+    for step in range(3):
+        g = torch.Generator().manual_seed(step)
+        x = torch.randn(2, 32, IN, generator=g)
+        target = torch.randn(64, IN, generator=g)
+
+        # Molegrad functional path
+        y_qkv = mole.stacked_linear(x, model.qkv).sum(dim=-2).reshape(64, HIDDEN)
+        y_exp = mole.grouped_linear(torch.tanh(y_qkv), model.experts, offs)
+        y_nar = mole.stacked_linear(x, model.narrow).sum()
+        ((y_exp * target).sum() + y_nar).backward()
+        opt.step()
+
+        # Plain autograd G path
+        ty_qkv = torch.nn.functional.linear(x, twin.qkv.reshape(-1, IN)).unflatten(-1, (3, HIDDEN)).sum(dim=-2).reshape(64, HIDDEN)
+        ty_exp = torch.nn.functional.grouped_mm(torch.tanh(ty_qkv), twin.experts.mT, offs=offs)
+        ty_nar = torch.nn.functional.linear(x, twin.narrow.reshape(-1, IN)).unflatten(-1, (2, 32)).sum()
+        ((ty_exp * target).sum() + ty_nar).backward()
+        twin_opt.step()
+
+    for p, tp in ((model.qkv, twin.qkv), (model.experts, twin.experts), (model.narrow, twin.narrow)):
+        torch.testing.assert_close(p, tp, rtol=1e-4, atol=1e-4)
+
+    # load_state_dict re-binds live frame/moment buffers
+    saved = copy.deepcopy(opt.state_dict())
+    opt.load_state_dict(saved)
+    assert mole._bindings[model.qkv].basis is opt.state[model.qkv]["frame"]
+    assert mole._bindings[model.experts].moment is opt.state[model.experts]["moment"]
+
+    # zero_grad warns on unconsumed custom 3D leaves
+    mole.stacked_linear(torch.randn(2, 4, IN), model.qkv).sum().backward()
+    with pytest.warns(UserWarning, match="dropped"):
+        opt.zero_grad()
+
+
+def test_full_space_stacked_and_grouped_linears_stay_on_autograd():
+    torch.manual_seed(0)
+    model = torch.nn.ModuleDict({
+        "stacked": StackedLinear(3, IN, 32, bias=False),
+        "grouped": GroupedLinear(4, 32, IN),
+    })
+    opt = UsuiTrack(model.parameters(), lr=1e-3, rank_fraction=0.1)
+    Molegrad(model, opt)
+    assert type(model["stacked"]) is StackedLinear and model["stacked"].weight.requires_grad
+    assert type(model["grouped"]) is GroupedLinear and model["grouped"].weight.requires_grad
+    offs = torch.tensor([4, 8, 12, 16], dtype=torch.int32)
+    h = model["stacked"](torch.randn(16, IN)).sum(dim=-2)
+    target = torch.randn(16, IN)
+    (model["grouped"](h, offs) * target).sum().backward()
+    opt.step()
+    assert set(opt.state[model["stacked"].weight]) == {"moment"}
+    assert set(opt.state[model["grouped"].weight]) == {"moment"}
+
+
+def test_3d_molegrad_refuses_bad_wiring():
+    class _SubStacked(StackedLinear):
+        def forward(self, x):
+            return super().forward(x) * 2
+
+    class _SubGrouped(GroupedLinear):
+        def forward(self, x, offs):
+            return super().forward(x, offs) * 2
+
+    # 1. StackedLinear.bias passed to UsuiTrack
+    s = StackedLinear(3, IN, HIDDEN, bias=True)
+    opt = UsuiTrack([s.weight, s.bias], lr=1e-3, rank_fraction=0.1)
+    with pytest.raises(ValueError, match="bias is not a linear map"):
+        Molegrad(s, opt)
+
+    # 2. Subclasses refused
+    for mod in (_SubStacked(3, IN, HIDDEN, bias=False), _SubGrouped(4, IN, HIDDEN)):
+        opt = UsuiTrack([mod.weight], lr=1e-3, rank_fraction=0.1)
+        with pytest.raises(ValueError, match="has its own forward"):
+            Molegrad(mod, opt)
+
+    # 3. Passing auto-wrapped module's weight in custom=
+    s_nobias = StackedLinear(3, IN, HIDDEN, bias=False)
+    opt = UsuiTrack([s_nobias.weight], lr=1e-3, rank_fraction=0.1)
+    with pytest.raises(ValueError, match="wrapped automatically"):
+        Molegrad(s_nobias, opt, custom=[s_nobias.weight])
+
+    # 4. Non-3D custom parameter
+    lin = torch.nn.Linear(IN, HIDDEN, bias=False)
+    opt = UsuiTrack([lin.weight], lr=1e-3, rank_fraction=0.1)
+    with pytest.raises(ValueError, match="3D stack"):
+        Molegrad(lin, opt, custom=[lin.weight])
+
+    # 5. Custom parameter not in optimizer
+    orphan = torch.nn.Parameter(torch.randn(2, HIDDEN, IN))
+    with pytest.raises(ValueError, match="not managed by the optimizer"):
+        Molegrad(lin, opt, custom=[orphan])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_3d_molegrad_compiles_fullgraph_on_cuda():
+    """Both module (`StackedLinear`, `GroupedLinear`) and functional (`custom=`)
+    3D Molegrad paths compile with `fullgraph=True` on CUDA bf16 and match `G`."""
+
+    class _CudaNet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv = StackedLinear(3, 128, 128, bias=False)
+            self.moe = GroupedLinear(4, 128, 128)
+            self.raw_qkv = torch.nn.Parameter(torch.randn(3, 128, 128) * 0.05)
+            self.raw_moe = torch.nn.Parameter(torch.randn(4, 128, 128) * 0.05)
+
+    def build():
+        torch.manual_seed(0)
+        net = _CudaNet().to("cuda", torch.bfloat16)
+        opt = UsuiTrack(net.parameters(), lr=1e-3, rank_fraction=0.1)
+        return net, opt
+
+    net, opt = build()
+    mole = Molegrad(net, opt, custom=[net.raw_qkv, net.raw_moe])
+    twin, twin_opt = build()
+
+    def run_mole(x, xm, offs, t_qkv, t_moe):
+        y1 = (net.qkv(x) * t_qkv).sum() + (net.moe(xm, offs) * t_moe).sum()
+        y2 = (mole.stacked_linear(x, net.raw_qkv) * t_qkv).sum() + (mole.grouped_linear(xm, net.raw_moe, offs) * t_moe).sum()
+        return y1 + y2
+
+    compiled = torch.compile(run_mole, fullgraph=True)
+    x = torch.randn(4, 16, 128, device="cuda", dtype=torch.bfloat16)
+    xm = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
+    t_qkv = torch.randn(4, 16, 3, 128, device="cuda", dtype=torch.bfloat16)
+    t_moe = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
+    offs = torch.tensor([16, 32, 48, 64], dtype=torch.int32, device="cuda")
+
+    for _ in range(2):
+        compiled(x, xm, offs, t_qkv, t_moe).backward()
+        opt.step()
+
+        ty1 = (twin.qkv(x) * t_qkv).sum() + (twin.moe(xm, offs) * t_moe).sum()
+        ty2 = (
+            (torch.nn.functional.linear(x, twin.raw_qkv.reshape(-1, 128)).unflatten(-1, (3, 128)) * t_qkv).sum()
+            + (torch.nn.functional.grouped_mm(xm, twin.raw_moe.mT, offs=offs) * t_moe).sum()
+        )
+        (ty1 + ty2).backward()
+        twin_opt.step()
+
+    for p, tp in zip(net.parameters(), twin.parameters(), strict=True):
+        # bf16 stochastic rounding draws differ only if RNG shifts; compare close in bf16 scale.
+        torch.testing.assert_close(p, tp, atol=2e-2, rtol=2e-2)
+
+
+def test_3d_molegrad_sanitizes_and_counts_nonfinite_per_slice():
+    torch.manual_seed(0)
+    layer = StackedLinear(3, IN, HIDDEN, bias=False)
+    opt = UsuiTrack([layer.weight], lr=1e-3, rank_fraction=0.1, diagnostics=True)
+    Molegrad(layer, opt)
+    x = torch.randn(2, 8, IN)
+    y = layer(x)
+    grad = torch.randn_like(y)
+    grad[..., 1, :] = float("nan")
+    y.backward(grad)
+    before = layer.weight.detach().clone()
+    opt.step()
+    assert torch.isfinite(layer.weight).all()
+    assert not torch.equal(layer.weight[0], before[0])
+    assert torch.equal(layer.weight[1], before[1])  # zeroed slice held still on step 1
+    assert not torch.equal(layer.weight[2], before[2])
+    assert opt.pop_diagnostics()["nonfinite_grads"] == 1.0
