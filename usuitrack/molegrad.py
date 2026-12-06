@@ -1,6 +1,6 @@
 """Weight gradients without `G`: each tracked Linear's backward returns `Z`,
-the diagonal aim from its input and output gradient, and a probe sketch of
-`G` (`docs/SPEC.md`, "Molegrad").
+the exact persistence aim `G^T M` from its input, output gradient, and held
+moment, and a probe sketch of `G` (`docs/SPEC.md`, "Molegrad").
 """
 
 from __future__ import annotations
@@ -46,20 +46,19 @@ class _Projected(torch.autograd.Function):
             basis = ctx.module.basis
         # The probes ride with the frame in one GEMM over each stream: [Q | P].
         # Tracked ranks are multiples of 32 and PROBES = 16, so [Q | P] is already 16-aligned.
+        # The persistence aim `G^T M` (right: `X^T (delta M)`, left: `delta^T (X M)`) is exact
+        # and linear in `G`, so micro-batches accumulate to the full batch's aim without `G`.
+        moment = ctx.module.moment
         if right:
             rank = basis.shape[-1]
             projected_x = stream @ torch.cat([basis, probes], dim=1)
             z_probed = delta.mT @ projected_x
             z, probed = z_probed[:, :rank], z_probed[:, rank:]
-            # ||delta_t||^2 without an fp32 copy of delta; zero past the last
-            # supervised token, so it also masks the rows G never sees.
-            weights = torch.linalg.vector_norm(delta, dim=-1, keepdim=True, dtype=torch.float32).square()
-            action = stream.mT @ (projected_x[:, :rank] * weights).to(stream.dtype)
+            action = stream.mT @ (delta @ moment)
         else:
             rank = basis.shape[-1]
-            projected_delta = delta @ basis
-            z = stream.mT @ projected_delta
-            action_probed = delta.mT @ torch.cat([projected_delta, stream @ probes], dim=1)
+            z = stream.mT @ (delta @ basis)
+            action_probed = delta.mT @ (stream @ torch.cat([moment, probes], dim=1))
             action, probed = action_probed[:, :rank], action_probed[:, rank:]
         return grad_x, None, grad_bias, fitted, None, None, None, None, z, action.float(), probed.float()
 
@@ -75,6 +74,8 @@ class MoleLinear(torch.nn.Linear):
 
     basis: Tensor
     """The held frame `[d, r]`."""
+    moment: Tensor
+    """The held moment `[other, r]`, read at backward for the persistence aim `G^T M`."""
     probes: Tensor
     test: Tensor | None
     """The range finder's draw while the basis waits for its fit, drawn outside any compiled region."""
@@ -190,7 +191,7 @@ class Molegrad:
             z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
             aim = None
             if param not in self._fitted:
-                aim = frame.aim(torch.nan_to_num(action, nan=0.0, posinf=0.0, neginf=0.0), module.basis)
+                aim = torch.nan_to_num(action, nan=0.0, posinf=0.0, neginf=0.0)
             self.optimizer._pending[param] = Prepared(z, torch.linalg.vector_norm(z, dtype=torch.float32), aim, raw_norm, probed=True)
             prepared = True
         if prepared:
@@ -205,6 +206,7 @@ class Molegrad:
         module.__class__ = MoleLinear
         module.right = right
         module.basis = torch.zeros(length, rank, dtype=weight.dtype, device=weight.device)
+        module.moment = torch.zeros(other, rank, dtype=weight.dtype, device=weight.device)
         module.probes = self._probe(weight.shape[1], weight.device, weight.dtype)
         module.z = _anchor((other, rank), weight.dtype, weight.device)
         module.action = _anchor((length, rank), torch.float32, weight.device)
@@ -224,8 +226,10 @@ class Molegrad:
         weight = module.weight
         held = self.optimizer.state[weight].get("frame")
         if held is not None:
-            module.basis, module.test = held, None
+            module.basis, module.moment, module.test = held, self.optimizer.state[weight]["moment"], None
             return
+        other = weight.shape[0] if module.right else weight.shape[1]
+        module.moment = torch.zeros(other, module.basis.shape[-1], dtype=weight.dtype, device=weight.device)
         module.test = frame.sketch(*module.basis.shape, module.basis.device)
         basis = torch.zeros_like(module.basis, requires_grad=True)
         basis.register_post_accumulate_grad_hook(lambda basis: self._store_fit(module, basis))
@@ -250,6 +254,7 @@ class Molegrad:
     def _store_fits(self) -> None:
         for weight, module in self._fitted.items():
             module.basis = self.optimizer._hold_frame(weight, module.basis)
+            module.moment = self.optimizer.state[weight]["moment"]
 
     def _probe(self, size: int, device: torch.device, dtype: torch.dtype) -> Tensor:
         key = (size, device, dtype)

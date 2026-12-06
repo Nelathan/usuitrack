@@ -34,28 +34,32 @@ def test_fitting_leaves_the_training_random_stream_alone():
     assert torch.equal(torch.rand(4), untouched)
 
 
-def test_the_aim_is_blind_to_the_gradients_scale():
-    """The action is quadratic in `G` and so is its Rayleigh quotient; the aim
-    divides one by the other, so a gradient of tiny entries (a matrix behind a
-    gate still near zero) aims like any other."""
+def test_follow_is_blind_to_the_aims_scale():
+    """The horizontal tangent is normalized before Newton-Schulz, so a gradient
+    of tiny entries (a matrix behind a gate still near zero) turns the frame
+    like any other."""
     torch.manual_seed(0)
     q = frame.fit(torch.randn(ROWS, COLS), RANK)
     gradient = torch.randn(ROWS, COLS)
-    _projected, aim = frame.project_and_aim(gradient, q)
-    _projected, tiny = frame.project_and_aim(1e-8 * gradient, q)
-    torch.testing.assert_close(tiny, aim, rtol=1e-4, atol=1e-5)
-    assert float((q * aim).sum()) / RANK == pytest.approx(1.0, rel=1e-5)
+    moment = torch.randn(ROWS, RANK)
+    _projected, aim = frame.project_and_aim(gradient, q, moment)
+    _projected, tiny = frame.project_and_aim(1e-12 * gradient, q, moment)
+    _projected, huge = frame.project_and_aim(1e12 * gradient, q, moment)
+    ref = frame.follow(q, aim).frame
+    torch.testing.assert_close(frame.follow(q, tiny).frame, ref, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(frame.follow(q, huge).frame, ref, rtol=1e-4, atol=1e-5)
 
 
 def test_a_fitted_frame_is_a_fixed_point_of_its_own_gradient():
     """A frame fitted on `G` is the leading eigenspace of `G^T G` where the
-    gradient determines one, so the aim lands inside it and the frame holds:
+    gradient determines one, so `G^T (G Q)` lands inside it and the frame holds:
     the tracker stops when the gradient's principal subspace stops moving."""
     torch.manual_seed(0)
     gradient = torch.randn(ROWS, RANK) @ torch.randn(RANK, COLS)
     q = frame.fit(gradient, RANK)
-    _projected, aim = frame.project_and_aim(gradient, q)
-    moved = frame.follow(q, 0.05 * aim)
+    projected, aim = frame.project_and_aim(gradient, q, gradient @ q)
+    assert projected.shape == (ROWS, RANK)
+    moved = frame.follow(q, aim)
     assert float((moved.frame - q @ (q.mT @ moved.frame)).norm()) < 1e-4
     torch.testing.assert_close(moved.frame, q, atol=1e-3, rtol=0)
 
@@ -107,20 +111,34 @@ def test_a_horizontal_move_carries_no_rotation_until_bf16_storage_adds_one():
 
 
 def test_the_frame_settles_on_a_held_gradients_leading_eigenspace():
-    """Followed under one gradient, from a random start, the frame converges to
-    the top `r` eigenspace of its Gram."""
+    """Followed under one gradient with the persistence aim `G^T M`, from a
+    random start, the frame converges to the top `r` eigenspace of its Gram."""
     torch.manual_seed(0)
     spectrum = torch.cat([torch.full((RANK,), 3.0), torch.linspace(1.0, 0.1, COLS - RANK)])
     basis = torch.linalg.qr(torch.randn(COLS, COLS))[0]
     gradient = torch.randn(ROWS, COLS) @ basis @ torch.diag(spectrum) @ basis.mT
     top = torch.linalg.eigh(gradient.mT @ gradient).eigenvectors[:, -RANK:]
     q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
-    frame_moment = torch.zeros_like(q)
-    for _ in range(300):
-        _projected, aim = frame.project_and_aim(gradient, q)
-        frame_moment = 0.95 * frame_moment + 0.05 * aim
-        q = frame.follow(q, frame_moment).frame
+    moment = torch.zeros(ROWS, RANK)
+    for _ in range(250):
+        projected, aim = frame.project_and_aim(gradient, q, moment)
+        moment = 0.9 * moment + 0.1 * projected / projected.norm()
+        moved = frame.follow(q, aim)
+        q = moved.frame
+        moment = moment @ moved.rotation
     assert float((top.mT @ q).norm().square()) / RANK > 0.99
+
+
+def test_follow_stays_orthonormal_over_many_bf16_and_rank_deficient_steps():
+    """The exact `r x r` Gram `G_T` corrects bf16 drift every step and keeps
+    zero planes of a rank-deficient aim orthonormal without leakage."""
+    torch.manual_seed(0)
+    q = torch.linalg.qr(torch.randn(COLS, RANK))[0].bfloat16()
+    for _ in range(50):
+        low_rank = torch.randn(COLS, 8) @ torch.randn(8, RANK)
+        q = frame.follow(q, low_rank).frame
+    err = (q.float().mT @ q.float() - torch.eye(RANK)).norm() / math.sqrt(RANK)
+    assert float(err) < 5e-3
 
 
 def test_rank_is_a_fraction_of_the_size_to_the_nearest_32_capped_at_256_or_the_full_space():

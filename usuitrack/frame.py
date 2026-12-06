@@ -14,7 +14,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from .polar import NEWTON_SCHULZ_COEFFICIENTS, newton_schulz
+from .polar import NEWTON_SCHULZ_COEFFICIENTS, gram_polynomial, newton_schulz
 
 SIDES = ("auto", "left", "right")
 # Ranks come in multiples of the r x r polar kernel's tile, which pads to it anyway (SPEC "Coordinates").
@@ -98,24 +98,12 @@ def draw(length: int, rank: int, generator: torch.Generator, dtype: torch.dtype)
     return torch.linalg.qr(gaussian).Q.to(dtype).contiguous()
 
 
-def project_and_aim(grad: Tensor, frame: Tensor) -> tuple[Tensor, Tensor]:
-    """The held-frame projection `Z = G Q`, and the aim built from it.
+def project_and_aim(grad: Tensor, frame: Tensor, moment: Tensor) -> tuple[Tensor, Tensor]:
+    """The held-frame projection `Z = G Q`, and the persistence aim `A = G^T M`
+    built from the previous step's moment (SPEC steps 3-4). `Z` keeps the
+    gradient's dtype; the aim is fp32."""
 
-    SPEC steps 3-4. `Z` keeps the gradient's dtype; the aim is fp32.
-    """
-
-    projected = grad @ frame
-    return projected, aim(grad.float().mT @ projected.float(), frame)
-
-
-def aim(action: Tensor, frame: Tensor) -> Tensor:
-    """The frame's action `A = G^T G Q` over its mean Rayleigh quotient, fp32:
-    `Q^T a` has mean diagonal 1, so the aim is blind to the gradient's scale
-    (SPEC step 4). The floor guards only an exactly zero gradient: the twin
-    reads the aim's size, so a larger one would stall a matrix of tiny entries."""
-
-    rayleigh = (frame.float() * action).sum(dim=(-2, -1), keepdim=True) / frame.shape[-1]
-    return action / rayleigh.clamp_min(1e-30)
+    return grad @ frame, grad.float().mT @ moment.float()
 
 
 def retract(frame: Tensor) -> Tensor:
@@ -139,21 +127,38 @@ class Moved(NamedTuple):
     stored, which the moment is carried by (SPEC step 6)."""
 
 
-def follow(stored: Tensor, frame_moment: Tensor) -> Moved:
-    """The frame as the polar factor of `Q + Y`, `Y` the moment of aims (SPEC step 4); per frame of a
+def follow(stored: Tensor, aim: Tensor, eta: float = 0.07) -> Moved:
+    """One Grassmann geodesic step of angle `eta` along the polar factor of
+    `aim`'s horizontal tangent `H = A - Q (Q^T A)` (SPEC step 4); per frame of a
     `[b, d, r]` stack too.
 
-    `Q` anchors the target: `T = Q + Y` has its singular values at or above one
-    while the symmetric part of `Q^T Y` is positive semidefinite, so no plane
-    collapses, and an aim inside the span holds the frame exactly. Newton-Schulz lands within a few percent of
-    orthonormal and the retraction, a sixth iteration on the same Gram, finishes it; there is no `eigh` and nothing
-    read back to the host.
+    `H` is normalized before Newton-Schulz so scale invariance holds even for
+    tiny gradients, and `U_H = polar(H)` is re-projected into `Q_perp` so any
+    residual amplified on a spiky or rank-deficient `H` never leaks back into
+    the span. The closing polar factor of `T = Q + tan(eta) U_H` runs on its
+    exact `r x r` Gram `G_T = Q^T Q + tan(eta)(Q^T U_H + U_H^T Q) + tan(eta)^2 U_H^T U_H`,
+    which corrects bf16 `Q` drift and holds zero planes of a rank-deficient `H`
+    at `Q`. There is no `eigh` and nothing read back to the host.
     """
 
     q = stored.float()
+    a = aim.float()
+    h = a - q @ (q.mT @ a)
+    a_norm = torch.linalg.vector_norm(a, dim=(-2, -1), keepdim=True)
+    h_norm = torch.linalg.vector_norm(h, dim=(-2, -1), keepdim=True)
+    u_h = newton_schulz(h / h_norm.clamp_min(1e-30), FOLLOW_SCHEDULE)
+    u_h = torch.where(h_norm > 1e-5 * a_norm.clamp_min(1e-30), u_h, torch.zeros_like(u_h))
+    u_h = u_h - q @ (q.mT @ u_h)
+
+    tan_eta = math.tan(eta)
+    g_q = q.mT @ q
+    g_u = u_h.mT @ u_h
+    g_qu = q.mT @ u_h
+    g_t = g_q + tan_eta * (g_qu + g_qu.mT) + (tan_eta * tan_eta) * g_u
+    c_t = gram_polynomial(g_t, FOLLOW_SCHEDULE)
     # Round-to-nearest, unlike the moment: the frame moves by a real angle
     # every update, so there is no sub-ulp step to lose, and stochastic
     # rounding measured sqrt(2) more in-span rotation.
-    new = newton_schulz(q + frame_moment, FOLLOW_SCHEDULE).to(stored.dtype)
+    new = (q @ c_t + u_h @ (tan_eta * c_t)).to(stored.dtype)
     rotation = retract(q.mT @ new.float())
     return Moved(new, rotation)

@@ -132,33 +132,39 @@ def test_under_accumulation_the_first_micro_batch_fits_the_frame():
         assert prepared.aim is None
 
 
-def test_projection_is_exact_and_the_action_comes_from_the_streams():
+def test_projection_and_persistence_aim_are_exact_from_the_streams():
     block, optimizer = _projected_step_two([_batch(1)])
-    # The ordinary gradient of the same weights on the same batch, and the streams.
-    twin = _Block()
-    twin.load_state_dict(block.state_dict())
-    inputs, target = _batch(1)
-    hidden = torch.tanh(twin.w1(inputs))
-    hidden.retain_grad()
-    (twin.w2(hidden) * target).sum().backward()
-    for module, twin_module, side in ((block.w1, twin.w1, "right"), (block.w2, twin.w2, "left")):
+    # The ordinary gradient of the same weights on the same batch, oriented to each frame's side.
+    grad_w1, grad_w2 = _gradients(block, _batch(1))
+    for module, grad in ((block.w1, grad_w1), (block.w2, grad_w2)):
         prepared = optimizer._pending[module.weight]
         basis = optimizer.state[module.weight]["frame"]
-        grad = frame.orient(twin_module.weight.grad, side)
-        torch.testing.assert_close(prepared.projected, grad @ basis)
+        moment = optimizer.state[module.weight]["moment"]
+        torch.testing.assert_close(prepared.projected, grad @ basis, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(prepared.aim, grad.float().mT @ moment.float(), rtol=1e-4, atol=1e-4)
         estimate_ratio = (prepared.raw_norm / grad.norm()).item()
         assert 0.5 < estimate_ratio < 1.5
-    # Input side: X^T diag(||delta_t||^2) X Q, with delta the gradient at w1's output.
-    x = inputs.reshape(-1, IN)
-    delta = (hidden.grad * (1 - hidden.detach().square())).reshape(-1, HIDDEN)
-    basis = optimizer.state[block.w1.weight]["frame"]
-    expected = frame.aim(x.mT @ (delta.norm(dim=1, keepdim=True).square() * (x @ basis)), basis)
-    torch.testing.assert_close(optimizer._pending[block.w1.weight].aim, expected)
-    # Output side: delta^T delta Q, with delta the gradient at w2's output.
-    delta = target.reshape(-1, IN)
-    basis = optimizer.state[block.w2.weight]["frame"]
-    expected = frame.aim(delta.mT @ (delta @ basis), basis)
-    torch.testing.assert_close(optimizer._pending[block.w2.weight].aim, expected)
+
+
+def test_molegrad_matches_the_g_path_across_steps_and_accumulation():
+    """Because `A = G^T M` is exact from the streams and linear in `G`, Molegrad
+    matches the ordinary `G` path across multiple steps and micro-batch accumulation."""
+
+    block, optimizer = _setup()
+    Molegrad(block, optimizer)
+    twin, twin_optimizer = _setup()
+    for step in range(4):
+        batches = [_batch(2 * step)] if step == 0 else [_batch(2 * step), _batch(2 * step + 1)]
+        for batch in batches:
+            _loss(block, batch).backward()
+            _loss(twin, batch).backward()
+        optimizer.step()
+        twin_optimizer.step()
+        twin_optimizer.zero_grad()
+    for module, twin_module in ((block.w1, twin.w1), (block.w2, twin.w2)):
+        torch.testing.assert_close(module.weight, twin_module.weight, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(optimizer.state[module.weight]["frame"], twin_optimizer.state[twin_module.weight]["frame"], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(optimizer.state[module.weight]["moment"], twin_optimizer.state[twin_module.weight]["moment"], rtol=1e-4, atol=1e-4)
 
 
 def test_micro_batches_accumulate_to_the_whole_batch():
@@ -392,9 +398,14 @@ def test_a_zero_initialized_output_trains_from_random_frames():
     torch.testing.assert_close(optimizer.state[first]["frame"], frame_before, atol=1e-5, rtol=0)
     assert last.abs().max() > 0
 
+    # First nonzero gradient moves `first` and populates its moment; the next step turns its frame.
     backward(model, 1)
     optimizer.step()
     assert not torch.equal(first, first_before)
+    torch.testing.assert_close(optimizer.state[first]["frame"], frame_before, atol=1e-5, rtol=0)
+
+    backward(model, 2)
+    optimizer.step()
     assert (optimizer.state[first]["frame"] - frame_before).abs().max() > 1e-3
 
 

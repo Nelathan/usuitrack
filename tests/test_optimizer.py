@@ -60,17 +60,16 @@ def test_frame_moves_every_step_after_the_one_that_fits_it():
     assert float(residual.norm() / math.sqrt(RANK)) > 1e-3
 
 
-def test_only_the_frame_its_moment_and_the_moment_are_kept():
-    """UsuiTrack keeps a frame, the frame's moment and a projected first moment. Nothing else."""
+def test_only_the_frame_and_the_moment_are_kept():
+    """UsuiTrack keeps a frame and a projected first moment. Nothing else."""
     torch.manual_seed(0)
     params, optimizer = _two_matrix_optimizer()
     _run(params, optimizer, 4)
 
     for param in params:
         state = optimizer.state[param]
-        assert set(state) == {"frame", "frame_moment", "frame_moment_span", "moment"}
-        assert tuple(state["frame"].shape) == tuple(state["frame_moment"].shape) == (COLS, RANK)
-        assert tuple(state["frame_moment_span"].shape) == (RANK, RANK)
+        assert set(state) == {"frame", "moment"}
+        assert tuple(state["frame"].shape) == (COLS, RANK)
         assert tuple(state["moment"].shape) == (ROWS, RANK)
 
 
@@ -249,61 +248,43 @@ def test_state_dict_resume_matches_uninterrupted_run():
     torch.testing.assert_close(first, second, rtol=0, atol=0)
 
 
-def _frame_moment(state: dict) -> Tensor:
-    """`Y`, as the optimizer holds it against its stored frame: `Q S + H`."""
-    return state["frame"].float() @ state["frame_moment_span"] + state["frame_moment"].float()
-
-
-def test_a_checkpoint_without_the_frame_moment_resumes_it_from_zero():
-    """README and SPEC promise it: the frame's moment starts at zero, as on the step after a fit."""
+def test_a_checkpoint_with_retired_frame_moment_loads_cleanly():
+    """Checkpoints saved by the earlier twin tracker carry `frame_moment` and
+    `frame_moment_span`; loading drops them cleanly and resumes from `frame` and `moment`."""
     torch.manual_seed(1)
     weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
     optimizer = UsuiTrack([weight], lr=0.01, rank_fraction=RANK_FRACTION)
     _run([weight], optimizer, 3)
     saved = copy.deepcopy(optimizer.state_dict())
     for state in saved["state"].values():
-        del state["frame_moment"], state["frame_moment_span"]
+        state["frame_moment"] = torch.randn_like(state["frame"])
+        state["frame_moment_span"] = torch.randn(RANK, RANK)
     resumed = torch.nn.Parameter(weight.detach().clone())
     fresh = UsuiTrack([resumed], lr=0.01, rank_fraction=RANK_FRACTION)
     fresh.load_state_dict(saved)
-    held = fresh.state[resumed]["frame"].clone()
-    resumed.grad = torch.randn_like(resumed)
-    _projected, aim = frame.project_and_aim(resumed.grad.clone(), held)
+    assert set(fresh.state[resumed]) == {"frame", "moment"}
+    grad = torch.randn_like(weight)
+    weight.grad, resumed.grad = grad.clone(), grad.clone()
+    optimizer.step()
     fresh.step()
-    torch.testing.assert_close(_frame_moment(fresh.state[resumed]), 0.05 * aim)
+    torch.testing.assert_close(resumed, weight, rtol=0, atol=0)
 
 
-def test_a_bf16_matrix_holds_its_frame_moments_span_in_fp32_through_a_load():
-    """Rounding `Y`'s large in-span part walks the frame (SPEC step 4), so it stays fp32,
-    also after a load, where torch casts state to the param's dtype."""
-    torch.manual_seed(1)
-    weight = torch.nn.Parameter(torch.randn(ROWS, COLS, dtype=torch.bfloat16))
-    optimizer = UsuiTrack([weight], lr=0.01, rank_fraction=RANK_FRACTION)
-    _run([weight], optimizer, 2)
-    assert optimizer.state[weight]["frame_moment_span"].dtype == torch.float32
-    resumed = torch.nn.Parameter(weight.detach().clone())
-    loaded = UsuiTrack([resumed], lr=0.01, rank_fraction=RANK_FRACTION)
-    loaded.load_state_dict(copy.deepcopy(optimizer.state_dict()))
-    assert torch.equal(loaded.state[resumed]["frame_moment_span"], optimizer.state[weight]["frame_moment_span"])
-    assert loaded.state[resumed]["frame_moment"].dtype == loaded.state[resumed]["frame"].dtype == torch.bfloat16
+def test_the_frame_follows_the_persistence_aim():
+    """Each step after the fit aims along `G^T M_{t-1}` and turns the frame by `TRACKER_ETA`."""
+    from usuitrack.optimizer import TRACKER_ETA
 
-
-def test_the_frame_moment_averages_aims_at_the_held_frame():
-    """`Y = 0.95 Y + 0.05 a`, `a` aimed at the frame held when the gradient arrived,
-    and the frame moves to `polar(Q + Y)`."""
     torch.manual_seed(1)
     weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
     optimizer = UsuiTrack([weight], lr=0.01, rank_fraction=RANK_FRACTION)
     _run([weight], optimizer, 1)
-    expected = None
     for _ in range(3):
         held = optimizer.state[weight]["frame"].clone()
+        prev_moment = optimizer.state[weight]["moment"].clone()
         weight.grad = torch.randn_like(weight)
-        _projected, aim = frame.project_and_aim(weight.grad.clone(), held)
-        expected = 0.05 * aim if expected is None else 0.95 * expected + 0.05 * aim
+        _projected, aim = frame.project_and_aim(weight.grad.clone(), held, prev_moment)
         optimizer.step()
-        torch.testing.assert_close(_frame_moment(optimizer.state[weight]), expected)
-        torch.testing.assert_close(optimizer.state[weight]["frame"], frame.follow(held, expected).frame)
+        torch.testing.assert_close(optimizer.state[weight]["frame"], frame.follow(held, aim, TRACKER_ETA).frame)
 
 
 def test_a_loaded_group_is_the_one_the_step_reads():

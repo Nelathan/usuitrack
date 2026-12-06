@@ -20,8 +20,8 @@ from .diagnostics import Diagnostics
 from .polar import unit_polar
 from .stochastic import round_into
 
-# The frame moment's memory: `Y = beta Y + (1 - beta) a` (SPEC step 4).
-TRACKER_BETA = 0.95
+# The frame's Grassmann geodesic angle per step, in radians (SPEC step 4).
+TRACKER_ETA = 0.07
 
 # How a param group sizes its write (SPEC step 8): against the weight's norm, or
 # by the matrix's shape alone.
@@ -48,7 +48,7 @@ class Prepared:
     projected_norm: Tensor
     """`||Z||_F`, fp32, of the sanitized `Z`: taken once, for the blend and the reads."""
     aim: Tensor | None
-    """The normalized action `[d, r]`, fp32; `None` on the step that fits the frame."""
+    """The persistence action `G^T M` `[d, r]`, fp32; `None` on the step that fits the frame."""
     raw_norm: Tensor
     """`||G||_F` before sanitizing, fp32: non-finite iff the gradient was."""
     probed: bool = False
@@ -60,7 +60,7 @@ class Block:
     """Same-shaped matrices of one group, in param order, stepped together (SPEC "Blocks").
 
     Each entry of a matrix's state (the moment and, unless in the full space, the
-    frame, the frame's moment and its span) is one `[b, ...]` buffer, allocated with the
+    frame) is one `[b, ...]` buffer, allocated with the
     first state, and a matrix's state holds views into it, so the step reads
     and writes the block's state in place, with no stacking copy."""
 
@@ -126,9 +126,8 @@ class UsuiTrack(Optimizer):
     as `k` independent `[m, n]` matrices) that are shared linear maps.
 
     Biases, norms, embeddings and other lookup tables go to a separate
-    optimizer (README, "Use"). Per matrix it keeps a frame `[d, r]`, a
-    moment `[other, r]` and the frame's moment, `[d, r]` in the parameter's
-    dtype plus its in-span part `[r, r]` in fp32; a matrix in its full space
+    optimizer (README, "Use"). Per matrix it keeps a frame `[d, r]` and a
+    moment `[other, r]` in the parameter's dtype; a matrix in its full space
     keeps its moment alone.
 
     `release_matrix_grads` consumes each matrix gradient in a backward hook
@@ -177,7 +176,6 @@ class UsuiTrack(Optimizer):
         self._pending: dict[Tensor, Prepared] = {}
         self._group_of: dict[Tensor, dict] = {}
         self._block_of: dict[Tensor, tuple[Block, int, int]] = {}
-        self._checkpoint: dict | None = None
         self._settings: list | None = None
         self._frame_generators: dict[torch.device, torch.Generator] = {}
         owner = weakref.ref(self)
@@ -266,8 +264,8 @@ class UsuiTrack(Optimizer):
                 block.params.extend((param, i) for i in range(count))
 
     def _hold_frame(self, param: Tensor, value: Tensor) -> Tensor:
-        """Store a matrix's first frame and bind its state; the frame's moment and the
-        moment start at zero. Returns the stored frame."""
+        """Store a matrix's first frame and bind its state; the moment starts at zero.
+        Returns the stored frame."""
 
         state = self._bind_state(param)
         state["frame"].copy_(value)
@@ -288,9 +286,6 @@ class UsuiTrack(Optimizer):
             block.buffers = {"moment": torch.zeros(total, other, block.rank, device=device, dtype=dtype)}
             if not block.full:
                 block.buffers["frame"] = torch.zeros(total, length, block.rank, device=device, dtype=dtype)
-                block.buffers["frame_moment"] = torch.zeros(total, length, block.rank, device=device, dtype=dtype)
-                # fp32: rounding `Y`'s large in-span part walks the frame (SPEC step 4).
-                block.buffers["frame_moment_span"] = torch.zeros(total, block.rank, block.rank, device=device, dtype=torch.float32)
         state = self.state[param]
         slot = start if param.ndim == 2 else slice(start, start + count)
         for name, buffer in block.buffers.items():
@@ -298,14 +293,11 @@ class UsuiTrack(Optimizer):
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
-        # torch casts loaded state to the param's dtype, then runs the load post hooks,
-        # Molegrad's among them; `_after_load` runs first and reads the fp32 entries from here.
         self._settings = [(group["step_rule"], group["frame_init"], group["norm_bounds"]) for group in self.param_groups]
-        self._checkpoint = state_dict
         try:
             super().load_state_dict(state_dict)
         finally:
-            self._checkpoint = self._settings = None
+            self._settings = None
 
     def _after_load(self, _optimizer: Optimizer) -> None:
         self._pending.clear()
@@ -318,30 +310,24 @@ class UsuiTrack(Optimizer):
             group["norm_bounds"] = bounds
         # torch rebuilds the group dicts, so re-point the index at the live ones.
         self._group_of = {param: group for group in self.param_groups for param in group["params"]}
-        # The loaded state is packed into fresh blocks. The span is fp32 (SPEC step 4), so it
-        # is taken again from the checkpoint, matched to params by order as torch matches them.
+        # The loaded state is packed into fresh blocks.
         self._block_of = {}
-        indices = [index for group in self._checkpoint["param_groups"] for index in group["params"]]
-        live = [param for group in self.param_groups for param in group["params"]]
-        for index, param in zip(indices, live, strict=True):
-            # `init_norm`, the reference of relative bounds, is no longer state.
-            self.state[param].pop("init_norm", None)
-            loaded = dict(self.state[param])
-            if "moment" not in loaded:
-                continue
-            saved = self._checkpoint["state"].get(index, {})
-            if "frame" in loaded and self._is_full(param, self._group_of[param]):
-                # Its moment is in the tracked frame's coordinates, not the full space's.
-                raise ValueError(f"UsuiTrack: the checkpoint tracks a frame for a {tuple(param.shape)} matrix that now steps in its full space; this optimizer is left half-loaded")
-            if "frame" in loaded:
-                self._hold_frame(param, loaded["frame"])
-            else:
-                self._bind_state(param)
-            for name in ("frame_moment", "moment"):
-                if name in loaded:
-                    self.state[param][name].copy_(loaded[name])
-            if "frame_moment_span" in saved:
-                self.state[param]["frame_moment_span"].copy_(saved["frame_moment_span"])
+        for group in self.param_groups:
+            for param in group["params"]:
+                # Retired state entries from earlier tracker designs are dropped cleanly on load.
+                for retired in ("init_norm", "frame_moment", "frame_moment_span"):
+                    self.state[param].pop(retired, None)
+                loaded = dict(self.state[param])
+                if "moment" not in loaded:
+                    continue
+                if "frame" in loaded and self._is_full(param, group):
+                    # Its moment is in the tracked frame's coordinates, not the full space's.
+                    raise ValueError(f"UsuiTrack: the checkpoint tracks a frame for a {tuple(param.shape)} matrix that now steps in its full space; this optimizer is left half-loaded")
+                if "frame" in loaded:
+                    self._hold_frame(param, loaded["frame"])
+                else:
+                    self._bind_state(param)
+                self.state[param]["moment"].copy_(loaded["moment"])
         # A param the checkpoint holds no state for gets its drawn frame back, so it does not fit one.
         for group in self.param_groups:
             for param in group["params"]:
@@ -395,7 +381,7 @@ class UsuiTrack(Optimizer):
             held = self._hold_frame(param, frame.fit(grad, rank))
             projected, aim = grad @ held, None
         else:
-            projected, aim = frame.project_and_aim(grad, state["frame"])
+            projected, aim = frame.project_and_aim(grad, state["frame"], state["moment"])
         self._pending[param] = Prepared(projected, torch.linalg.vector_norm(projected, dim=(-2, -1), dtype=torch.float32), aim, raw_norm)
         param.grad = None
 
@@ -439,7 +425,7 @@ class UsuiTrack(Optimizer):
         # The weights were lifted through the held frames; only now do they move.
         # Matrices whose frame was fitted this step have no aim and hold still.
         if prepared[0].aim is not None:
-            moved = self._follow(block, index, _batch([item.aim for item in prepared], 2))
+            moved = frame.follow(frames, _batch([item.aim for item in prepared], 2), TRACKER_ETA)
             if self.diagnostics is not None:
                 self.diagnostics.frame_move(owners, frames, moved)
             # SPEC step 6: the frame is stored, the moment follows its in-span
@@ -447,23 +433,6 @@ class UsuiTrack(Optimizer):
             block.put("frame", index, moved.frame)
             moment = moment @ moved.rotation
         block.put_rounded("moment", index, moment)
-
-    def _follow(self, block: Block, index: Tensor | None, aims: Tensor) -> frame.Moved:
-        """SPEC step 4: blend the aims into the frames' moment, commit it, and move each frame to `polar(Q + Y)`."""
-
-        frames = block.take("frame", index)
-        held = frames.float() @ block.take("frame_moment_span", index) + block.take("frame_moment", index).float()
-        frame_moment = ((1.0 - TRACKER_BETA) * aims).add_(held, alpha=TRACKER_BETA)
-        moved = frame.follow(frames, frame_moment)
-        # Held against the new frame as stored: `Y = Q S + H`, `S` in fp32. `H` is small
-        # where `Y`'s in-span part is large, so storing it rounds away only noise; each
-        # update moves `H` by `1 - beta_f` of an aim, far above a bf16 half-ulp, so
-        # round-to-nearest has no dead zone to lose a step in.
-        new = moved.frame.float()
-        span = new.mT @ frame_moment
-        block.put("frame_moment_span", index, span)
-        block.put("frame_moment", index, (frame_moment - new @ span).to(frames.dtype))
-        return moved
 
     def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float, full: bool) -> Tensor:
         """SPEC step 5: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit."""
