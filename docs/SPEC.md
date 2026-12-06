@@ -22,10 +22,11 @@ basis-tracking path; see the [README](../README.md) for results and usage.
 - **`ndim in (2, 3)` is a shape gate, not the precondition.** Lookup tables pass
   it and break the method, for reasons no numerical guard can see. See
   "Parameter eligibility".
-- **Frame motion must be able to anneal.** What the tracker owes is the ability
-  to settle -- motion that falls as the frame approaches its equilibrium. A
-  normalization that fixes the move's size whatever the frame's distance from
-  its target breaks that, however well it is conditioned.
+- **Energy is not persistence.** Same-batch gradient energy `G^T G` squares batch
+  noise (`E[G^T G] = E[G]^T E[G] + Cov(G)`) and pins the frame onto high-variance
+  chatter and sharp curvature walls. Crossing today's gradient with yesterday's
+  momentum `G_t^T M_{t-1}` cancels batch variance and actively repels bouncing
+  directions off the frame.
 - **Passing tests over a mechanism that never fires is not evidence.** Guards
   and code paths that no configuration reaches will pass every test they have.
 - **Exact implementation of a formula does not validate the formula's premise.**
@@ -45,7 +46,7 @@ Rank is not configured per matrix. One model-wide `rank_fraction` `c`
 (default `0.05`) sizes every matrix by its shape, `s = min(m,n)` its shorter side:
 
 $$r_c=\min\!\left(32\max\!\left(1,\ \operatorname{round}(c\sqrt{mn}/32)\right),\ 256\right),\qquad
-r=\begin{cases}s & 4r_c\ge s\\ r_c & \text{otherwise,}\end{cases}$$
+r=\begin{cases}s & 2r_c\ge s\\ r_c & \text{otherwise,}\end{cases}$$
 
 halves rounding up. The step of 32 is the polar kernel's tile (step 7), which pads an `r x r`
 matrix to it anyway up to `r = 96`, so a rank between steps would pay for planes it does not
@@ -61,11 +62,11 @@ per-role rank sized from measured live planes, with no measurement of its own
 share one rank.
 
 **The full space.** A matrix whose `r_c` reaches half its shorter side steps in all
-of it, `r = s`, oriented to the shorter side whatever `side` says. It has no frame: no fit, no aim and no frame moment (steps 2, 4 and 6 do not run), `Z = G_o` is
+of it, `r = s`, oriented to the shorter side whatever `side` says. It has no frame: no fit, no aim and no frame move (steps 2, 4 and 6 do not run), `Z = G_o` is
 the oriented gradient itself, the moment is `[max(m,n), s]`, and the step writes `O` oriented
 back, with no lift. Its state is bound at its first step, as a fit is. Steps 5, 7 and 8 run as
 for any matrix. Half the shorter side sits near the memory crossover where tracked state
-(`[max(m,n), r]` plus `2sr + r^2`) approaches full-space state (`[max(m,n), s]`), catches tiny
+(`[max(m,n), r]` plus `sr`) stays well below full-space state (`[max(m,n), s]`), catches tiny
 projections (`s <= 64` at `r = 32`), and avoids flipping wide MLPs onto full-weight moments and
 `O(s^3)` full-Gram polars (`FACTS.md` on `lab`, "V2 end-to-end `UsuiTrack.step()` benchmark").
 The ceiling of 256 keeps every side past 512 tracked. A tracked rank is under half of `s`, so
@@ -85,8 +86,7 @@ $$\Pi_Q(G)=G_oQ:[p,r],\qquad \Lambda_Q(Z)=\text{orient}^{-1}(ZQ^\top):[m,n].$$
 The moment lives in `[p,r]`, the frame in `[d,r]`; every formula below is the
 right case, and left is it on the transpose.
 
-`side="right"`, the default, tracks every matrix's input side, where Molegrad's
-aim is the diagonal aim from `X` and `delta` ("Molegrad"). On a residual
+`side="right"`, the default, tracks every matrix's input side. On a residual
 writer it gives up source in a finetune, 3-9e-3 on LFM3 (`FACTS.md` on `lab`,
 "Residual writers on the input side"). `side="auto"` tracks the shorter side, `right`
 for `m >= n`: a shape guess, not an architectural one (see the trap above). A
@@ -105,8 +105,8 @@ accuracy, it corrupts the tracked frame for every step after it.
 raw gradient G
   -> sanitize
   -> range-finder initialization on the first gradient, or a random frame
-  -> held-frame projected gradient Z
-  -> Rayleigh-normalized covariance action, the aim a
+  -> held-frame projected gradient Z = G_o Q
+  -> persistence aim A = G_o^T M_{t-1}
   -> release full gradient; retain rank-sized pending work
   -> unit Frobenius norm Z/||Z||_F
   -> projected EMA M of the unit gradient
@@ -115,7 +115,7 @@ raw gradient G
   -> unit scale 1/sqrt(r)
   -> lift through the held frame Q, scaled by ||W||_F
   -> parameter update
-  -> frame moment Y of the aims; frame to polar(Q + Y)
+  -> Grassmann geodesic step of angle eta along polar(H), H = A - Q(Q^T A)
   -> rotate M by the stored-frame overlap; commit it once
 ```
 
@@ -130,12 +130,12 @@ Frobenius norm, taken before the replacement, is measured for telemetry and
 applied to nothing.
 
 **There is no gradient clipping, because no consumer can see the magnitude.**
-The frame's aim is exactly invariant to a uniform rescale (step 4: the action and
-its Rayleigh quotient are both quadratic in `G` and divide). The update normalizes each
-step's projected gradient to unit Frobenius norm *before* the average (step 5),
-so a per-step rescale -- which is exactly what a clip is -- cannot reach the
-moment either. A blip batch contributes one unit of weight like every other
-step. Pinned by `test_the_update_is_invariant_to_gradient_scale`.
+The frame's tangent is normalized by its Frobenius norm before Newton-Schulz
+(step 4), so rescaling `G` by any positive scalar cannot change the frame move.
+The update normalizes each step's projected gradient to unit Frobenius norm
+*before* the average (step 5), so a per-step rescale -- which is exactly what a
+clip is -- cannot reach the moment either. A blip batch contributes one unit of
+weight like every other step. Pinned by `test_the_update_is_invariant_to_gradient_scale`.
 
 ### 2. Initialize the frame
 
@@ -179,75 +179,84 @@ Using the held frame before the current frame move,
 
 $$Z_t=\Pi_{Q_t}(G_t).$$
 
-### 4. Track with the frame's moment
+### 4. Track with the persistence aim and a Grassmann geodesic
 
 A matrix in its full space has no frame to move and skips this step and step 6.
-On every step after the fit, reuse the held-frame projection to form the
-covariance action and normalize it by the frame's mean Rayleigh quotient:
+On every step after the fit, form the cross-step persistence aim from the
+current gradient and the previous step's held moment `M_{t-1}: [p, r]`:
 
-$$A=G_o^\top Z,\qquad a=\frac{A}{\operatorname{mean}\operatorname{diag}(Q^\top A)}.$$
+$$A_t = G_o^\top M_{t-1}\in\mathbb R^{d\times r}.$$
 
-The denominator is floored at `1e-30`, which guards only an exactly zero
-gradient. `A` and its Rayleigh quotient are both quadratic in `G`, so the aim is
-blind to the gradient's scale, and `Q^T a` has mean diagonal one. The frame
-keeps a moment of its aims, `Y:[d,r]`, starting at zero, and moves to the polar
-factor of the held frame plus that moment:
+Take its exact Grassmann horizontal part -- the component strictly orthogonal
+to the held frame `Q` -- normalize it, and take its polar factor:
 
-$$Y_t=\beta_f Y_{t-1}+(1-\beta_f)\,a_t,\qquad \beta_f=0.95,\qquad
-Q_+=\operatorname{polar}(Q+Y_t).$$
+$$H_t = A_t - Q(Q^\top A_t),\qquad
+U_H = \operatorname{polar}\!\left(\frac{H_t}{\|H_t\|_F}\right),\qquad
+U_H \leftarrow U_H - Q(Q^\top U_H),$$
 
-**The held frame is the anchor.** For an aim taken at the held frame,
-`Q^T a = Q^T A / mu` is symmetric positive semidefinite (`Z^T Z` on the `G`
-path, `(XQ)^T D (XQ)` for Molegrad's diagonal aim, `D` the diagonal of
-`||delta_t||^2`). `Y` averages aims taken at
-the frames of the last `~1/(1 - beta_f)` updates and is not transported, so its
-in-span part is that only approximately, as close as the frame stayed over the
-window. Where it holds, `T = Q + Y` has its singular values at or above one, and
-no plane collapses, whatever the aim leaves empty. A moment inside the span,
-`Y = QS`, gives `T = Q(I + S)` and `polar(T) = Q`: a frame on the gradient's
-leading eigenspace holds, so on a persistent gradient the tracker settles as
-the frame arrives. On a white stream it does not: the EMA of independent aims
-keeps a horizontal part of about `sqrt((1 - beta_f)/(1 + beta_f))` of one aim's,
-and the frame walks at that floor. Motion comes from the moment's horizontal part, measured
-against an anchor of one plus the energy the frame already holds, so a frame
-that holds much of the gradient moves little.
+zeroing `U_H` whenever `||H_t||_F <= 1e-5 ||A_t||_F` (which guards both a zero
+aim on a first random-init step and fp32 roundoff when `A_t` lies wholly inside
+`Q`). Then step the frame by angle `eta = 0.07` radians along the Grassmann
+geodesic from `Q` toward `U_H`:
 
-**`beta_f` sets the trade between lag and noise.** The frame is in effect the
-polar factor of the aims of the last `~1/(1 - beta_f)` updates. In replay on
-LFM3's recorded gradients, input side under the diagonal aim, it captures as much of the
-next batch as a constant 0.02 rad geodesic turn does, within `6e-3`, while
-moving `0.007-0.010` per step against that turn's `0.020` (`FACTS.md` on `lab`,
-"In replay under the diagonal aim, the twin's polar from Newton-Schulz reads as
-`eigh`'s").
+$$Q_+ = \operatorname{polar}\!\left(Q + \tan(\eta)\,U_H\right).$$
 
-**The polar factor is Newton-Schulz, then one retraction.** Step 7's
-Newton-Schulz on `T` lands within a few percent of orthonormal, and one
-near-identity step finishes it: with `S = Q_raw^T Q_raw` and the converged
-steady-state coefficient triple from Amsel, Persson, Musco, and Gower, ["The
-Polar Express"](https://arxiv.org/abs/2505.16932) (2025),
+**Why `G_t^T M_{t-1}` works (causal mechanism).** A tracker aimed at same-batch
+gradient energy `G_t^T G_t Q` asks *"where is the gradient largest right now?"*
+Because the same batch appears twice, its expectation is
+`E[G_t^T G_t] Q = (E[G]^T E[G] + Cov(G)) Q`: batch noise squares into a
+permanent positive bias that never averages out, and sharp valley walls where
+updates bounce back and forth carry huge gradient energy despite making little
+net progress. The frame locks onto those high-variance walls while quieter,
+consistent directions in `Q_perp` are starved.
 
-$$Q_+=Q_{raw}(aI+bS+cS^2),$$
+Crossing today's gradient with yesterday's moment asks a different question:
+*"where does today's gradient agree with the recent persistent trend?"* Two
+causal effects follow immediately:
 
-`1.2-1.6e-4` off orthonormal in replay on LFM3's gradients under either aim,
-and the same frame as the exact polar factor to three digits (same FACTS
-entry). A top plane holding ~30x the mean in-span energy leaves it `2e-2` off;
-the next move re-polarizes `Q + Y`, so the error does not accumulate. The retraction runs as one
-more iteration of step 7's loop on the same Gram. No
-eigendecomposition runs and nothing is read back to the host.
+1. **Zero variance bias.** Because `M_{t-1}` depends only on previous batches,
+   it is independent of batch `t`'s noise, so
+   `E[G_t^T M_{t-1}] = E[G]^T E[M_{t-1}]`. High-variance chatter with zero mean
+   gradient cancels in expectation instead of occupying slots in `Q`.
+2. **Signed repulsion off bouncing walls.** Because `G_t^T M_{t-1}` is signed
+   (not positive semidefinite like `G^T G`), any sharp direction that starts
+   overshooting flips sign (`<Z_t, M_{t-1}> < 0`) and actively *pushes* `Q` off
+   that wall into calmer, persistent bulk directions. The frame continuously
+   sweeps the weight matrix's bulk instead of locking onto its top-`r` edge,
+   and tolerates higher learning rates with less bouncing at peak `lr`.
+
+A side effect is exactness across implementations: `A_t = G_o^T M_{t-1}` is
+linear in `G_o`, so micro-batches accumulate to the full batch's aim without
+forming `G`, and Molegrad computes the exact same aim from activations and
+output gradients ("Molegrad").
+
+**No frame-moment state.** `M_{t-1}` is already an EMA over `~1/(1 - beta)`
+steps, so the aim carries momentum denoising without storing a separate frame
+moment (`Y`) or its in-span fp32 buffer (`S`). A tracked matrix holds only
+`frame` and `moment`.
+
+**Exact `r x r` Gram polar and re-projection.** Both polar maps run
+`FOLLOW_SCHEDULE`: step 7's five Newton-Schulz iterations plus one converged
+Polar Express retraction step (`(1.875, -1.25, 0.375)`, Amsel et al. 2025,
+["The Polar Express"](https://arxiv.org/abs/2505.16932)) on the `r x r` Gram.
+Re-projecting `U_H <- U_H - Q(Q^T U_H)` kills any small residual amplified by
+Newton-Schulz on an ill-conditioned or rank-deficient `H`. The closing polar
+factor of `T = Q + tan(eta) U_H` is evaluated from its exact `r x r` Gram:
+
+$$G_T = Q^\top Q + \tan(\eta)\,(Q^\top U_H + U_H^\top Q) + \tan^2(\eta)\,U_H^\top U_H,
+\qquad Q_+ = Q\,C_T + U_H\,(\tan(\eta)\,C_T),$$
+
+with `C_T = gram_polynomial(G_T, FOLLOW_SCHEDULE)`. Including `Q^T Q` and
+`Q^T U_H` corrects bf16 drift in `Q` on every step, and including `U_H^T U_H`
+handles rank-deficient tangents (such as AdaLN or narrow vocab layers): any
+plane where `U_H` is zero has eigenvalue `1` in `G_T` and holds still at `Q`.
+No eigendecomposition runs and nothing is read back to the host.
 
 The frame is stored round-to-nearest; stochastic rounding measured `sqrt(2)`
-more in-span rotation. `Y` is held against the stored frame, `Y = QS + H`, with
-`S = Q^T Y` `[r,r]` in fp32 and `H` `[d,r]` in the parameter's dtype, split again
-after each move. `Y`'s columns are large along the planes the frame holds and
-its horizontal part, the signal, is small: a bf16 `Y` rounded whole, unbiased but
-noisy at a fraction of an ulp of its large part every step, walks the frame,
-which on LFM3 cost `6e-2` in training loss by step 50 (`FACTS.md` on `lab`, "The
-frame moment's in-span part needs fp32"). Held as `QS + H`, the large part is
-exact in `S`, on the frame the anchor uses, and `H` rounds only its own small
-size. A load takes `S` back from the checkpoint in fp32, where torch would cast
-it to the parameter's dtype. `Y` is not carried by the frame's in-span rotation.
-A matrix with no gradient on a step is
-skipped: its frame, both moments and its weight hold.
+more in-span rotation. On a first step from a zero moment (`frame_init="random"`
+or upstream of a zero-initialized output), `A_t = 0` holds the frame still while
+step 5 populates `M_t`, and the frame moves from the next nonzero step on. A
+matrix with no gradient on a step is skipped: its frame, moment and weight hold.
 
 ### 5. Accumulate momentum
 
@@ -308,11 +317,11 @@ contraction that re-projecting a fixed ambient vector would apply, and
 transport is right to discard it. So the stored coordinates and the moment's
 singular spectrum carry through the move unchanged.
 
-The overlap is symmetric, and `R_s = I`, when the frame moves along a
-horizontal `Y` alone, since then `Q^T Q_+ = (I + Y^T Y)^{-1/2}`. Two things turn
-the columns inside their span: the moment's in-span part, where it is not
-symmetric, and rounding the new frame into bf16, which moves the subspace not at
-all while scrambling the coordinates one-for-one. `R_s` takes both.
+The overlap is symmetric, and `R_s = I`, for a pure horizontal geodesic move in
+fp32, since then `Q^T Q_+ = C_T` is symmetric positive definite. Rounding the
+new frame into bf16 breaks that symmetry and twists coordinates inside the span;
+`R_s` corrects that bf16 twist (skipping it on `olmicro-275m` cost `+0.0030`
+target and `+0.0048` source).
 
 The correction is why the moment is committed last. This step's projected
 gradient is measured in `Q_t`, blends into a moment in `Q_t`, and the parameter
@@ -506,7 +515,7 @@ the moment is rotated and committed after the frame moves (step 6), so it is
 written only in `step()`. Phase two runs in `step()`, one block at a time
 (below), so no fp32 moment outlives its block: it blends the unit `Z_t` into `M_t`,
 applies the balanced polar map, lifts `O_t` through `Q_t`, updates `W`, then
-blends the aim into `Y`, moves the frame to `Q_{t+}` and commits the moment.
+moves the frame along the Grassmann geodesic to `Q_{t+}` and commits the moment.
 
 Without `release_matrix_grads`, both phases run in `step()`, on whatever
 gradient has accumulated, so gradient accumulation works. With it, the
@@ -575,22 +584,17 @@ what phase one would have read from `G`:
 | | right | left |
 |---|---|---|
 | `Z` (step 3), exact | `delta^T (X Q)` | `X^T (delta Q)` |
-| the aim, replacing step 4's `A` | the token diagonal, `X^T (||delta_t||^2 * X Q)` | `delta` alone, `delta^T (delta Q)` |
+| `A` (step 4), exact | `X^T (delta M)` | `delta^T (X M)` |
 | `G P`, 16 Gaussian probes | `delta^T (X P)` | `delta^T (X P)` |
 
-**The diagonal aim.** Step 4 aims at `G`'s own Gram, `G^T G = X^T (delta
-delta^T) X` on the right; its cross-token terms need `G`, and the token
-diagonal does not. Each token's row of `X` weighted by `||delta_t||^2` keeps
-that diagonal, which is the selection the loss makes between tokens: rows past
-the last supervised token have `delta_t = 0`, so it is also the mask. On the
-left the aim is `delta^T delta Q`, which captures as much as `G`'s Gram; it is
-`delta` unweighted, not the token diagonal of `G G^T`, which would weight each
-row by `||x_t||^2`. That weighting tracks the same frame (`FACTS.md` on `lab`,
-"The left aim's row weighting changes nothing"), so the left side does without
-`X`'s row norms. On
-LFM3 the two aims tie on loss through 1k steps (`FACTS.md` on `lab`, "S2 ties
-`G` through 1k steps"); the `G` path keeps step 4's, since `G` alone does not
-separate `X` from `delta`. Either is the action step 4 normalizes into its aim.
+**Exact aim and exact accumulation.** Because `G = delta^T X`, `G^T M = X^T (delta M)`
+on the right and `(G^T)^T M = delta^T (X M)` on the left: Molegrad computes the
+exact persistence aim of step 4, including all cross-token terms, without
+forming `G` and with no diagonal approximation. On the left, `X M` and `X P`
+share one GEMM over `X`, `[M | P]`, just as `[Q | P]` does on the right. All
+three leaves are linear in `G` (token sums against the held `Q`, `M`, `P`), so
+micro-batches accumulate to the full batch's `Z` and `A` exactly, matching the
+`G` path across steps.
 
 `||G||_F^2` is estimated as `||G P||_F^2 / 16`, unbiased; across a model's
 matrices it reads `||G||` to within 1%, but 4-11% apart per matrix and step
@@ -678,14 +682,13 @@ tensor (`docs/FACTS.md` on `lab`, "The fused fallback").
 | matrix state | right shape | left shape | dtype |
 |---|---|---|---|
 | `frame` | `[n,r]` | `[m,r]` | parameter dtype |
-| `frame_moment` | `[n,r]` | `[m,r]` | parameter dtype |
-| `frame_moment_span` | `[r,r]` | `[r,r]` | fp32 |
 | `moment` | `[m,r]` | `[n,r]` | parameter dtype |
 
 A matrix in its full space keeps only `moment`, `[max(m,n), s]`. That is the whole
-per-matrix state;
-each entry is a view into its block's buffer (Blocks), and a load packs a checkpoint
-into fresh blocks. A checkpoint without the frame moment starts it at zero. Projections and
+per-matrix state; no fp32 frame-moment buffers are kept.
+Each entry is a view into its block's buffer (Blocks), and a load packs a checkpoint
+into fresh blocks (dropping retired `frame_moment` / `frame_moment_span` entries
+cleanly if present). Projections and
 aims are transient pending work. Fallback parameters retain AdamW's fp32 first moment, second
 moment, and step tensor in their separate optimizer.
 
@@ -726,17 +729,19 @@ These choices define the current design; they are redesignable.
 
 1. **One-sided projection:** retains a rank-limited update without a square core
    or second basis.
-2. **The input side by default, overridable:** one rule for every matrix, the
-   side Molegrad's diagonal aim lives on; a param group sets `side` where the
-   architecture knows better.
+2. **The input side by default, overridable:** one rule for every matrix; a
+   param group sets `side` where the architecture knows better.
 3. **Side-Gram range-finder initialization:** fits the one-sided target's
    leading eigenspace in fp32 from the sanitized gradient, with no
    eigendecomposition to fail on a nearly rank-one Gram.
-4. **The frame as the polar factor of a moment of aims:** the frame follows
-   the normalized covariance action through `Y` and `polar(Q + Y)` every step,
-   anchored by itself, with no second basis and no host sync.
+4. **Persistence aim with a Grassmann geodesic:** the frame turns by `eta = 0.07`
+   rad along `polar(H)` of the cross-step persistence aim `A_t = G_o^T M_{t-1}`,
+   canceling `Cov(G)` variance bias, repelling overshooting walls, requiring no
+   `eigh`, no host sync, and no frame-moment buffers, and matching Molegrad
+   exactly.
 5. **Moving-frame momentum:** the overlap's rotation carries the projected
-   moment's coordinates, and its spectrum, through the frame's move.
+   moment's coordinates, and its spectrum, through the frame's move (and
+   corrects bf16 rounding twist).
 6. **No second moment on the full gradient:** the aim and the moment both
    read the sanitized gradient directly. A frame on the leading eigenspace of
    `G^T G` holds its aim inside its span, so the tracker
@@ -764,8 +769,8 @@ These choices define the current design; they are redesignable.
 |---|---|
 | gauge change `Q -> QH` with matching coordinate change | same ambient update |
 | transpose problem and swap left/right | transposed projected and ambient update |
-| the frame moment lies inside the current subspace, symmetric | zero frame motion |
-| the frame moment leaves `k` directions outside the span | at most `k` planes move |
+| the persistence aim lies inside the current subspace | zero frame motion |
+| the persistence aim leaves `k` directions outside the span | at most `k` planes move |
 | full rank | projection/lift loses no component; balancing can still alter direction |
 | any shape, rank or weight scale, every step agreeing, trust rule | `||U||_F / ||W||_F = 1`, so the relative step is `alpha` |
 | gradient rescaling away from epsilon floors | aim, moment and update unchanged |

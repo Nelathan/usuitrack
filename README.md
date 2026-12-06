@@ -38,11 +38,8 @@ cost in source. LoRA steps faster; its adapters cost activation memory instead.
 One seed and two LoRA learning rates: this is a measured comparison, not a
 sweep. The UsuiTrack rows predate ranks in steps of 32, which move LFM3's
 matrices by 15 planes at most (51 to 64 and 177 to 192, 102 and 198 to 96 and
-192), about 2% less state by shape arithmetic, unmeasured in a run. They also
-predate the twin tracker, whose frame moment adds about
-29% to the matrix state on LFM3's native sides, 431 against 334 MiB (`FACTS.md`
-on `lab`, "The frame moment's in-span part needs fp32"); these rows are not
-rerun.
+192), about 2% less state by shape arithmetic, unmeasured in a run; the current
+tracker keeps only `frame` and `moment`, matching that state layout.
 
 ## Install
 
@@ -288,7 +285,8 @@ generic-PyTorch integration surface is not yet fully swept:
 - Not tested under `autocast`/`GradScaler`, `torch.compile` of the optimizer
   step, or exotic tensor subclasses.
 - Checkpoints from before this release's state layout (`frame`, `moment`) do not
-  load; one without `frame_moment` loads and starts it at zero.
+  load; checkpoints carrying retired `frame_moment` / `frame_moment_span`
+  entries drop them on load.
 - Minimum PyTorch version (`2.1`) is inferred from the API surface used
   (`register_post_accumulate_grad_hook`), not empirically swept across
   versions.
