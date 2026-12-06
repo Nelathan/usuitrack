@@ -58,9 +58,9 @@ def _write_pass(pointers, rows, cols, alpha, sigma, seed, partials, M, N, R,
         tl.store(partials + tile * 3 + 2, tl.sum(lift * lift))
 
 
-def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Tensor, frames: Tensor | None, decay: float,
+def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Tensor, frames: Tensor | None,
                 lr: float, fixed_scale: float | None, bounds: tuple) -> Tensor:
-    """Writes `W <- decay W - scale lift(O)` into each of `params`, its norm clamped into `bounds`, and
+    """Writes `W <- W - scale lift(O)` into each of `params`, its norm clamped into `bounds`, and
     rounded once; returns each member's scale, `[b]`. `frames` `None` is the full space, `O` itself oriented back."""
 
     if not all(param.is_contiguous() for param in params):
@@ -86,12 +86,12 @@ def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Te
             _write_pass[grid](pointers, rows, cols, partials, partials, partials, partials, **shape, **kind, WRITE=False, LIFT=bounded)
             weight_sq, cross, lift_sq = partials.sum(dim=1).unbind(-1)
         scale = lr * weight_sq.sqrt() if fixed_scale is None else torch.full((count,), fixed_scale, device=direction.device)
-        alpha = torch.full_like(scale, decay)
+        alpha = torch.ones_like(scale)
         sigma = scale
         if bounded:
-            # ||a W - s L||^2 from the partials: the clamp's factor without a pass over the result.
+            # ||W - s L||^2 from the partials: the clamp's factor without a pass over the result.
             # A zero write has no direction to lift along and stays zero.
-            norm = (decay * decay * weight_sq - 2.0 * decay * scale * cross + scale * scale * lift_sq).clamp_min(0.0).sqrt()
+            norm = (weight_sq - 2.0 * scale * cross + scale * scale * lift_sq).clamp_min(0.0).sqrt()
             factor = norm.clamp(*bounds) / norm.clamp_min(1e-12)
             alpha, sigma = alpha * factor, sigma * factor
         seed = torch.randint(0, 2**31 - 1, (1,), device=direction.device, dtype=torch.int32)

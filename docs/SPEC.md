@@ -437,19 +437,17 @@ same single rounding; `None` opens a side. A write inside the bounds is unchange
 write has no direction and stays zero; a floor lifts the first nonzero one, so a
 zero-initialized matrix under the fixed rule is bounded from its first step.
 `low == high` pins the norm: under the trust rule `lr` is then the relative step at every
-step, and weight decay only rescales the step by `1/(1 - lr lambda)`. A ceiling alone lets
-the norm move below it, so decay acts until the floor, if any, holds it. The bounds are
+step. A ceiling alone lets the norm move below it until the floor, if any, holds it. The bounds are
 configuration, not state: a load keeps the configured ones. The diagnostics read the update
 before the clamp.
 
-Weight decay, the lift and the rounding are the same under both rules, and a
+The lift and the rounding are the same under both rules, and a
 param group chooses its own, so one optimizer can hold both. `relative_step`
 stays `||dW||/||W||` under either.
 
-With decoupled weight decay `lambda` (default `0`), and `U_t` sized from the
-weight before the decay,
+There is no weight decay on matrices (`norm_bounds` controls weight scale directly):
 
-$$W_t=(1-\alpha\lambda)W_{t-1}-\alpha U_t.$$
+$$W_t=W_{t-1}-\alpha U_t.$$
 
 Matrix parameters retain no full-size second moment, and no full-size first moment
 outside the full space, where the moment is the matrix's size.
@@ -459,13 +457,12 @@ back once: stochastically for bf16, to nearest for fp16, exactly for fp32. A
 LoRA-scale `alpha` puts `alpha * U` well under a bf16 ulp -- measured at ~1/76
 ulp on a 2B DiT at a relative step below `2e-5` -- and round-to-nearest then
 discards every step. `U` is never cast to `W`'s dtype on the way in; a single
-rounding happens at the write, with weight decay folded into the same
-accumulator so it is not rounded twice. See `usuitrack/stochastic.py`.
+rounding happens at the write. See `usuitrack/stochastic.py`.
 
 **The write on CUDA** is one Triton kernel in two passes per block (`usuitrack/write.py`); off
 CUDA the same maths runs in eager PyTorch, and a test holds the two together. The measure pass
 reads `W` for `||W||^2`, and under norm bounds also `<W, L>` and `||L||^2`, so the clamp's factor
-comes from `||aW - sL||^2 = a^2||W||^2 - 2as<W, L> + s^2||L||^2` with no pass over the result;
+comes from `||W - sL||^2 = ||W||^2 - 2s<W, L> + s^2||L||^2` with no pass over the result;
 the write pass reads and writes `W` once, through a table of the members' addresses. Both form
 the lift `L` from the rank-sized factors in registers, in TF32, whose error does not show
 above stochastic rounding's (`docs/FACTS.md` on `lab`, "The CUDA write takes"). The rounding bits come from philox under a seed drawn from torch's CUDA generator per
@@ -651,8 +648,7 @@ tensor (`docs/FACTS.md` on `lab`, "The fused fallback").
 A matrix in its full space keeps only `moment`, `[max(m,n), s]`. That is the whole
 per-matrix state; no fp32 frame-moment buffers are kept.
 Each entry is a view into its block's buffer (Blocks), and a load packs a checkpoint
-into fresh blocks (dropping retired `frame_moment` / `frame_moment_span` entries
-cleanly if present). Projections and
+into fresh blocks. Projections and
 aims are transient pending work. Fallback parameters retain AdamW's fp32 first moment, second
 moment, and step tensor in their separate optimizer.
 

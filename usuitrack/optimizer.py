@@ -149,7 +149,6 @@ class UsuiTrack(Optimizer):
         params: Iterable[Tensor] | Iterable[dict],
         lr: float = 4e-5,
         beta: float = 0.95,
-        weight_decay: float = 0.0,
         rank_fraction: float = 0.05,
         side: str = "right",
         release_matrix_grads: bool = False,
@@ -159,8 +158,6 @@ class UsuiTrack(Optimizer):
             raise ValueError(f"lr must be positive, got {lr}")
         if not 0 <= beta < 1:
             raise ValueError(f"beta must be in [0, 1), got {beta}")
-        if weight_decay < 0:
-            raise ValueError(f"weight_decay must be non-negative, got {weight_decay}")
         if rank_fraction <= 0:
             raise ValueError(f"rank_fraction must be positive, got {rank_fraction}")
         self.release_matrix_grads = release_matrix_grads
@@ -168,7 +165,7 @@ class UsuiTrack(Optimizer):
         self._pending: dict[Tensor, Prepared] = {}
         self._group_of: dict[Tensor, dict] = {}
         self._block_of: dict[Tensor, tuple[Block, int, int]] = {}
-        self._settings: list | None = None
+        self._bounds: list | None = None
         self._frame_generators: dict[torch.device, torch.Generator] = {}
         owner = weakref.ref(self)
 
@@ -178,7 +175,7 @@ class UsuiTrack(Optimizer):
                 optimizer._prepare(param)
 
         self._release_hook = release
-        defaults = dict(lr=lr, beta=beta, weight_decay=weight_decay, rank_fraction=rank_fraction, side=side, step_rule="trust", norm_bounds=(None, None))
+        defaults = dict(lr=lr, beta=beta, rank_fraction=rank_fraction, side=side, step_rule="trust", norm_bounds=(None, None))
         super().__init__(params, defaults)
         self.register_load_state_dict_post_hook(self._after_load, prepend=True)
 
@@ -283,20 +280,16 @@ class UsuiTrack(Optimizer):
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
-        self._settings = [(group["step_rule"], group["norm_bounds"]) for group in self.param_groups]
+        self._bounds = [group["norm_bounds"] for group in self.param_groups]
         try:
             super().load_state_dict(state_dict)
         finally:
-            self._settings = None
+            self._bounds = None
 
     def _after_load(self, _optimizer: Optimizer) -> None:
         self._pending.clear()
-        # A checkpoint from before `step_rule` carries groups without it; retired `frame_init` is dropped.
-        # The bounds are always the configured ones: a checkpoint from before they were absolute holds
-        # multiples of a matrix's first norm under the same key.
-        for group, (rule, bounds) in zip(self.param_groups, self._settings, strict=True):
-            group.setdefault("step_rule", rule)
-            group.pop("frame_init", None)
+        # `norm_bounds` is configuration, not state: keep the configured bounds on load.
+        for group, bounds in zip(self.param_groups, self._bounds, strict=True):
             group["norm_bounds"] = bounds
         # torch rebuilds the group dicts, so re-point the index at the live ones.
         self._group_of = {param: group for group in self.param_groups for param in group["params"]}
@@ -304,9 +297,6 @@ class UsuiTrack(Optimizer):
         self._block_of = {}
         for group in self.param_groups:
             for param in group["params"]:
-                # Retired state entries from earlier tracker designs are dropped cleanly on load.
-                for retired in ("init_norm", "frame_moment", "frame_moment_span"):
-                    self.state[param].pop(retired, None)
                 loaded = dict(self.state[param])
                 if "moment" not in loaded:
                     continue
@@ -321,7 +311,7 @@ class UsuiTrack(Optimizer):
         # A tracked param the checkpoint holds no state for gets a fresh random frame.
         for group in self.param_groups:
             for param in group["params"]:
-                if "frame" not in self.state[param] and not self._is_full(param, group):
+                if not param.is_meta and "frame" not in self.state[param] and not self._is_full(param, group):
                     self._hold_frame(param, self._draw_frame(param, group))
 
     def zero_grad(self, set_to_none: bool = True) -> None:
@@ -438,12 +428,11 @@ class UsuiTrack(Optimizer):
         return moment
 
     def _write_weights(self, group: dict, block: Block, params: list[Tensor], owners: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
-        """SPEC step 8: `W -= lr size lift(O)` for each member, decay folded in, rounded once
+        """SPEC step 8: `W -= lr size lift(O)` for each member, norm-clamped and rounded once
         (`O` itself, oriented back, in the full space, `frames` `None`);
         on CUDA by the Triton write (`write.py`), elsewhere in eager PyTorch."""
 
         lr = group["lr"]
-        decay = 1.0 - lr * group["weight_decay"]
         fixed_scale = None
         if group["step_rule"] == "fixed":
             # Muon's aspect factor on the stored [out, in] shape, times the polar factor's norm.
@@ -453,15 +442,15 @@ class UsuiTrack(Optimizer):
         if params[0].is_cuda:
             from .write import write_block
 
-            scale = write_block(params, block.pointer_table(params), block.side, direction, frames, decay, lr, fixed_scale, bounds)
+            scale = write_block(params, block.pointer_table(params), block.side, direction, frames, lr, fixed_scale, bounds)
         else:
-            scale = _write_eager(block.side, params, direction, frames, decay, lr, fixed_scale, bounds)
+            scale = _write_eager(block.side, params, direction, frames, lr, fixed_scale, bounds)
         if self.diagnostics is not None:
             # The lift is an isometry, so `||U|| = ||O|| lr size` without a pass over `W`.
             self.diagnostics.update(owners, torch.linalg.vector_norm(direction, dim=(-2, -1)) * scale)
 
 
-def _write_eager(side: str, params: list[Tensor], direction: Tensor, frames: Tensor | None, decay: float, lr: float,
+def _write_eager(side: str, params: list[Tensor], direction: Tensor, frames: Tensor | None, lr: float,
                  fixed_scale: float | None, bounds: tuple) -> Tensor:
     """`write_block`'s maths without its kernel: the members are stacked, written, rounded and copied back."""
 
@@ -472,7 +461,7 @@ def _write_eager(side: str, params: list[Tensor], direction: Tensor, frames: Ten
         scale = lr * torch.linalg.vector_norm(weights, dim=(-2, -1), dtype=torch.float32)
     else:
         scale = torch.full((len(params),), fixed_scale, device=weights.device)
-    written = weights.float() * decay - scale[:, None, None] * lift
+    written = weights.float() - scale[:, None, None] * lift
     if bounds != (None, None):
         # A zero write has no direction to lift along and stays zero.
         norm = torch.linalg.vector_norm(written, dim=(-2, -1), keepdim=True)

@@ -279,28 +279,6 @@ def test_state_dict_resume_matches_uninterrupted_run():
     torch.testing.assert_close(first, second, rtol=0, atol=0)
 
 
-def test_a_checkpoint_with_retired_frame_moment_loads_cleanly():
-    """Checkpoints saved by the earlier twin tracker carry `frame_moment` and
-    `frame_moment_span`; loading drops them cleanly and resumes from `frame` and `moment`."""
-    torch.manual_seed(1)
-    weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
-    optimizer = UsuiTrack([weight], lr=0.01, rank_fraction=RANK_FRACTION)
-    _run([weight], optimizer, 3)
-    saved = copy.deepcopy(optimizer.state_dict())
-    for state in saved["state"].values():
-        state["frame_moment"] = torch.randn_like(state["frame"])
-        state["frame_moment_span"] = torch.randn(RANK, RANK)
-    resumed = torch.nn.Parameter(weight.detach().clone())
-    fresh = UsuiTrack([resumed], lr=0.01, rank_fraction=RANK_FRACTION)
-    fresh.load_state_dict(saved)
-    assert set(fresh.state[resumed]) == {"frame", "moment"}
-    grad = torch.randn_like(weight)
-    weight.grad, resumed.grad = grad.clone(), grad.clone()
-    optimizer.step()
-    fresh.step()
-    torch.testing.assert_close(resumed, weight, rtol=0, atol=0)
-
-
 def test_the_frame_follows_the_persistence_aim():
     """Each step after the fit aims along `G^T M_{t-1}` and turns the frame by `TRACKER_ETA`."""
     from usuitrack.optimizer import TRACKER_ETA
@@ -545,17 +523,17 @@ def test_the_cuda_write_lands_where_the_eager_write_lands(side, bounds, fixed, f
     start = torch.randn(count, rows, cols, device="cuda") * 0.02
     frames = None if full else torch.linalg.qr(torch.randn(count, length, rank, device="cuda"))[0].bfloat16()
     direction = unit_polar(torch.randn(count, other, rank, device="cuda"))
-    lr, decay = 2e-2, 1.0 - 2e-2 * 0.1
+    lr = 2e-2
     fixed_scale = lr * math.sqrt(rows / cols * rank) if fixed else None
     for dtype in (torch.float32, torch.bfloat16):
         params = [weight.to(dtype) for weight in start]
         before = torch.stack(params).float()
         expected = list(before.clone().unbind(0))
         block = Block([(p, None) for p in expected], side, rank, full)
-        _write_eager(side, expected, direction, frames, decay, lr, fixed_scale, bounds)
+        _write_eager(side, expected, direction, frames, lr, fixed_scale, bounds)
         expected = torch.stack(expected)
         step = expected - before
-        write_block(params, block.pointer_table(params), side, direction, frames, decay, lr, fixed_scale, bounds)
+        write_block(params, block.pointer_table(params), side, direction, frames, lr, fixed_scale, bounds)
         written = torch.stack(params).float()
         if dtype is torch.float32:
             assert torch.linalg.vector_norm(written - expected) < 1e-3 * torch.linalg.vector_norm(step)
@@ -582,10 +560,10 @@ def test_the_cuda_write_lands_a_sub_ulp_step_in_expectation():
     direction = unit_polar(torch.randn(count, rows, rank, device="cuda"))
     before = start.float()
     expected = list(before.clone().unbind(0))
-    _write_eager("right", expected, direction, frames, 1.0, 1e-5, None, (None, None))
+    _write_eager("right", expected, direction, frames, 1e-5, None, (None, None))
     step = torch.stack(expected) - before
     params = [weight.clone() for weight in start]
-    write_block(params, Block([(p, None) for p in params], "right", rank, False).pointer_table(params), "right", direction, frames, 1.0, 1e-5, None, (None, None))
+    write_block(params, Block([(p, None) for p in params], "right", rank, False).pointer_table(params), "right", direction, frames, 1e-5, None, (None, None))
     moved = torch.stack(params).float() - before
     # bf16's spacing at each entry, from its fp32 bits (bf16 is their top half).
     magnitude = before.abs()
@@ -860,19 +838,10 @@ def test_an_unknown_step_rule_is_refused():
 
 
 def test_the_step_rule_survives_a_checkpoint_round_trip():
-    """A saved rule is the loaded one; a checkpoint from before the key keeps the configured one."""
-
     saved_from = UsuiTrack([{"params": [torch.nn.Parameter(torch.randn(ROWS, COLS))], "step_rule": "fixed"}], rank_fraction=RANK_FRACTION)
     restored = UsuiTrack([{"params": [torch.nn.Parameter(torch.randn(ROWS, COLS))]}], rank_fraction=RANK_FRACTION)
     restored.load_state_dict(saved_from.state_dict())
     assert restored.param_groups[0]["step_rule"] == "fixed"
-
-    older = saved_from.state_dict()
-    for group in older["param_groups"]:
-        del group["step_rule"]
-    configured = UsuiTrack([{"params": [torch.nn.Parameter(torch.randn(ROWS, COLS))], "step_rule": "fixed"}], rank_fraction=RANK_FRACTION)
-    configured.load_state_dict(older)
-    assert configured.param_groups[0]["step_rule"] == "fixed"
 
 
 def test_relative_step_stays_the_change_over_the_weight_under_the_fixed_rule():
@@ -901,22 +870,22 @@ def test_equal_bounds_pin_the_norm_and_the_step_stays_relative():
     assert (weight.detach() - before).norm().item() / pin == pytest.approx(lr, rel=0.15)
 
 
-def test_a_ceiling_caps_growth_and_a_floor_holds_against_decay():
+def test_a_ceiling_caps_growth_and_a_floor_holds_against_shrinkage():
     torch.manual_seed(0)
     gradients = [torch.randn(ROWS, COLS) for _ in range(30)]
-    for multiples, decay in (((None, 1.1), 0.0), ((0.9, None), 5.0)):
+    for multiples, shrink in (((None, 1.1), False), ((0.9, None), True)):
         weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
         start = weight.detach().norm().item()
         bounds = tuple(None if multiple is None else multiple * start for multiple in multiples)
-        optimizer = UsuiTrack([{"params": [weight], "norm_bounds": bounds}], lr=0.05, weight_decay=decay, rank_fraction=RANK_FRACTION)
+        optimizer = UsuiTrack([{"params": [weight], "norm_bounds": bounds}], lr=0.05, rank_fraction=RANK_FRACTION)
         for gradient in gradients:
-            weight.grad = gradient.clone()
+            weight.grad = weight.detach().clone() if shrink else gradient.clone()
             optimizer.step()
         low, high = bounds
         if high is not None:
             assert weight.detach().norm().item() == pytest.approx(high, rel=1e-5)  # unbounded, these steps grow it past 1.1x
         if low is not None:
-            assert weight.detach().norm().item() == pytest.approx(low, rel=1e-5)  # unbounded, this decay shrinks it below 0.9x
+            assert weight.detach().norm().item() == pytest.approx(low, rel=1e-5)  # unbounded, aligned steps shrink it below 0.9x
 
 
 def test_bounds_that_do_not_bind_leave_the_write_unchanged():
@@ -961,7 +930,7 @@ def test_the_cuda_write_leaves_a_zero_write_at_zero_under_a_floor():
     direction = torch.zeros(1, rows, rank, device="cuda")
     for dtype in (torch.float32, torch.bfloat16):
         params = [torch.zeros(rows, cols, device="cuda", dtype=dtype)]
-        write_block(params, Block([(p, None) for p in params], "right", rank, False).pointer_table(params), "right", direction, frames, 1.0, 1e-2, 1e-2, (0.5, 2.0))
+        write_block(params, Block([(p, None) for p in params], "right", rank, False).pointer_table(params), "right", direction, frames, 1e-2, 1e-2, (0.5, 2.0))
         assert torch.equal(params[0], torch.zeros_like(params[0]))
 
 
@@ -969,9 +938,8 @@ def test_trust_groups_build_on_the_meta_device():
     UsuiTrack([torch.nn.Parameter(torch.empty(ROWS, COLS, device="meta"))], rank_fraction=RANK_FRACTION)
 
 
-def test_a_load_takes_the_configured_bounds_and_drops_a_first_norm():
-    """A checkpoint from before the bounds were absolute holds multiples of `init_norm`;
-    the configured bounds replace them, and `init_norm` leaves the state."""
+def test_a_load_keeps_the_configured_bounds():
+    """`norm_bounds` is configuration, not state: a load keeps the configured ones."""
 
     torch.manual_seed(0)
     weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
@@ -980,12 +948,10 @@ def test_a_load_takes_the_configured_bounds_and_drops_a_first_norm():
     optimizer.step()
     checkpoint = optimizer.state_dict()
     checkpoint["param_groups"][0]["norm_bounds"] = (1.0, 1.0)
-    checkpoint["state"][0]["init_norm"] = torch.tensor(weight.detach().norm().item())
     restored_weight = torch.nn.Parameter(weight.detach().clone())
     restored = UsuiTrack([{"params": [restored_weight], "norm_bounds": (None, 3.0)}], rank_fraction=RANK_FRACTION)
     restored.load_state_dict(checkpoint)
     assert restored.param_groups[0]["norm_bounds"] == (None, 3.0)
-    assert "init_norm" not in restored.state[restored_weight]
     restored_weight.grad = torch.randn(ROWS, COLS)
     restored.step()
     assert restored_weight.detach().norm().item() == pytest.approx(3.0, rel=1e-5)
