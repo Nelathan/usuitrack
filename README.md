@@ -69,9 +69,9 @@ the reasoning.
 Rank is not configured per matrix: `rank_fraction` (default `0.05`) sizes each
 matrix at `rank_fraction * sqrt(m * n)` rounded to the nearest multiple of 32 (at
 least 32), capped at 256, so a 1024x1024 projection runs at 64 and a 4608x1024
-MLP matrix at 96. A matrix whose rank would reach a quarter of its smaller side
-steps in its full space instead, with no frame: a 2048x68 patch embedding steps
-in all 68 planes. The tracked
+MLP matrix at 96. A matrix whose rank would reach half its smaller side
+steps in its full space instead, with no frame: a 2048x64 projection steps
+in all 64 planes. The tracked
 side defaults to `side="right"`, the input side of every matrix; a param group
 can set `side="left"`, or `"auto"` for the shorter side.
 
@@ -107,11 +107,12 @@ once:
 matrix_opt = UsuiTrack(matrix_params, lr=1e-4, release_matrix_grads=True)
 ```
 
-This takes one backward per `step()`: a second gradient before `step()` raises,
-so accumulate with it off. Since the matrix gradients are gone by the time
-`backward()` returns, a trainer's gradient clipping and logged gradient norm see
-only the fallback parameters. `docs/SPEC.md`, "Two-phase execution", has the
-contract.
+Because both the projected gradient `Z` and the persistence aim `A` are linear
+in `G`, multiple micro-batch backwards accumulate directly into the rank-sized
+pending work identically to summing `G`. Since the matrix gradients are gone by
+the time `backward()` returns, a trainer's gradient clipping and logged gradient
+norm see only the fallback parameters. `docs/SPEC.md`, "Two-phase execution",
+has the contract.
 
 With activation checkpointing, the weight-gradient GEMMs are a quarter of the
 linear layers' matmul FLOPs. `Molegrad` skips them: each tracked `Linear`'s
@@ -141,10 +142,11 @@ integration, and a full-finetune run through Unsloth's `FastModel` loader
 (no LoRA, no quantization: UsuiTrack drives the full weights directly).
 
 There is no gradient clipping, and nothing to configure: every consumer of the
-gradient is insensitive to its magnitude. The basis tracker divides one
-quadratic in `G` by another, and the update normalizes each step's gradient to
-unit norm before it enters the moment, so a bad batch contributes one unit of
-weight like any other step. Non-finite entries are still zeroed.
+gradient is insensitive to its magnitude. The basis tracker normalizes its
+horizontal tangent by Frobenius norm before orthogonalizing it, and the update
+normalizes each step's projected gradient to unit norm before it enters the
+moment, so a bad batch contributes one unit of weight like any other step.
+Non-finite entries are still zeroed.
 
 ### Diagnostics
 
@@ -162,10 +164,9 @@ if step % 25 == 0:
 
 Each value is the mean since the last call (`nonfinite_grads` is a count), so call it on your logging cadence:
 it is the one device-to-host transfer. `usuitrack.diagnostics.READS` says how to
-read each key. The one that tells you the most about a new setup is
-`grad_capture`: how much of the gradient does the frame hold? Under
-`grad_capture` (`||G Q|| / ||G||`) is reported on single-backward `G`-path runs
-and omitted under Molegrad, where `G` is never formed.
+read each key. `grad_capture` (`||G_o Q|| / ||G||`) is reported on
+single-backward `G`-path runs and omitted under `Molegrad` (where `G` is never
+formed) or accumulated `release_matrix_grads`.
 
 UsuiTrack is built for full-parameter training; LoRA is the comparison point
 above, not a mode of operation.
@@ -234,13 +235,18 @@ reasons. [`docs/LEGEND.md`](docs/LEGEND.md) is a long-form narrative account
 of the same mechanism, written for intuition rather than reference. The two
 are meant to be read together and are checked against each other.
 
-In short: each matrix keeps a small orthonormal basis (`r` columns, sized by `rank_fraction`) and a
-projected first moment in that basis. The basis keeps a moment of its own: each
-step's covariance action `G^T G Q`, over its mean Rayleigh quotient, is averaged
-into `Y`, and the basis becomes the polar factor of `Q + Y`, by Newton-Schulz and
-one retraction, with no eigendecomposition and nothing read back to the host.
-The held basis anchors it, so no direction collapses, and a basis on the
-gradient's leading eigenspace holds still. Momentum transports through basis
+In short: each tracked matrix keeps only a small orthonormal basis (`r` columns,
+sized by `rank_fraction`, initialized randomly when its group is added) and a
+projected first moment `M` in that basis. To move the basis without locking onto
+high-variance batch chatter or sharp curvature walls, each step crosses today's
+gradient with yesterday's moment (`A_t = G_o^T M_{t-1}`). Because `M_{t-1}` is
+independent of batch `t`'s noise, zero-mean variance cancels in expectation and
+overshooting walls flip sign and push the frame off them into persistent bulk
+directions. Taking the Grassmann horizontal component `H = A - Q(Q^T A)` and
+stepping along `polar(H)` by `eta = 0.07` radians (closed by a single `r x r`
+Gram retraction, with no eigendecomposition, no frame-moment buffers, and
+nothing read back to the host) sweeps the subspace smoothly while keeping
+Molegrad and micro-batch accumulation exact. Momentum transports through basis
 motion by the in-span rotation between old and new basis, instead of being
 re-projected and losing energy. Direction comes from two steps kept apart:
 a leverage-balancing row rescale
@@ -273,13 +279,10 @@ This is an early release. The core algorithm is measured (see above); the
 generic-PyTorch integration surface is not yet fully swept:
 
 - Tested on a single GPU. No DDP, FSDP, or other distributed testing.
-- Gradient accumulation works without `release_matrix_grads`, not with it;
-  under `Molegrad` it works and holds no gradient.
 - Not tested under `autocast`/`GradScaler`, `torch.compile` of the optimizer
   step, or exotic tensor subclasses.
-- Checkpoints from before this release's state layout (`frame`, `moment`) do not
-  load; checkpoints carrying retired `frame_moment` / `frame_moment_span`
-  entries drop them on load.
+- Checkpoints from before this release's two-tensor state layout (`frame`,
+  `moment`) do not load.
 - Minimum PyTorch version (`2.1`) is inferred from the API surface used
   (`register_post_accumulate_grad_hook`), not empirically swept across
   versions.

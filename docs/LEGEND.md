@@ -269,14 +269,14 @@ that arrive on time.
 No component is heroic alone. The build works because the parts agree:
 
 ```text
-raw clip              protects every later memory
-factored variance     reads traction cheaply
-random range finder   finds the first line
-moment of aims        reads every contact patch, follows the bend
+unit projection       protects the moment from any single burst
+random frame          starts clean without forming G
+persistence aim       crosses today's gradient with yesterday's moment
+Grassmann slide       turns the frame off bouncing walls into the bulk
 rotation transport    keeps speed through the slide
 projected EMA         holds the line
 Aurora + NS           distributes force across it
-Muon scale            matches force to the full chassis
+trust / fixed scale   matches force to the chassis
 ```
 
 Change one meaning and the analogies stop fitting. That is useful. A metaphor that
