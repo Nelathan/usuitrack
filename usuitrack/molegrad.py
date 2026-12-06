@@ -20,7 +20,7 @@ PROBES = 16
 
 class _Projected(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor, weight: Tensor, bias: Tensor | None, basis: Tensor, probes: Tensor, test: Tensor | None, module: MoleLinear, fit: bool, z: Tensor, action: Tensor, probed: Tensor) -> Tensor:
+    def forward(ctx, x: Tensor, weight: Tensor, bias: Tensor | None, basis: Tensor, probes: Tensor | None, test: Tensor | None, module: MoleLinear, fit: bool, z: Tensor, action: Tensor, probed: Tensor | None) -> Tensor:
         # The held frame is read at backward, not saved here: a frame that moves between
         # this forward and its backward is the one `Z` must be taken in. `basis` is an
         # input only so a frame waiting for its fit receives it as its gradient.
@@ -44,23 +44,31 @@ class _Projected(torch.autograd.Function):
             basis = fitted = frame.range_find(gradient, test)
         else:
             basis = ctx.module.basis
-        # The probes ride with the frame in one GEMM over each stream: [Q | P].
-        # Tracked ranks are multiples of 32 and PROBES = 16, so [Q | P] is already 16-aligned.
+        # When diagnostics are on, probes ride with the frame/moment in one GEMM: [Q | P] or [M | P].
+        # Tracked ranks are multiples of 32 and PROBES = 16, so the cat stays 16-aligned.
+        # When diagnostics are off, probes are omitted to avoid the extra copy and columns.
         # The persistence aim `G^T M` (right: `X^T (delta M)`, left: `delta^T (X M)`) is exact
         # and linear in `G`, so micro-batches accumulate to the full batch's aim without `G`.
         moment = ctx.module.moment
-        if right:
+        if probes is not None:
             rank = basis.shape[-1]
-            projected_x = stream @ torch.cat([basis, probes], dim=1)
-            z_probed = delta.mT @ projected_x
-            z, probed = z_probed[:, :rank], z_probed[:, rank:]
+            if right:
+                projected_x = stream @ torch.cat([basis, probes], dim=1)
+                z_probed = delta.mT @ projected_x
+                z, probed = z_probed[:, :rank], z_probed[:, rank:]
+                action = stream.mT @ (delta @ moment)
+            else:
+                z = stream.mT @ (delta @ basis)
+                action_probed = delta.mT @ (stream @ torch.cat([moment, probes], dim=1))
+                action, probed = action_probed[:, :rank], action_probed[:, rank:]
+            return grad_x, None, grad_bias, fitted, None, None, None, None, z, action.float(), probed.float()
+        if right:
+            z = delta.mT @ (stream @ basis)
             action = stream.mT @ (delta @ moment)
         else:
-            rank = basis.shape[-1]
             z = stream.mT @ (delta @ basis)
-            action_probed = delta.mT @ (stream @ torch.cat([moment, probes], dim=1))
-            action, probed = action_probed[:, :rank], action_probed[:, rank:]
-        return grad_x, None, grad_bias, fitted, None, None, None, None, z, action.float(), probed.float()
+            action = delta.mT @ (stream @ moment)
+        return grad_x, None, grad_bias, fitted, None, None, None, None, z, action.float(), None
 
 
 def _anchor(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> Tensor:
@@ -76,13 +84,13 @@ class MoleLinear(torch.nn.Linear):
     """The held frame `[d, r]`."""
     moment: Tensor
     """The held moment `[other, r]`, read at backward for the persistence aim `G^T M`."""
-    probes: Tensor
+    probes: Tensor | None
     test: Tensor | None
     """The range finder's draw while the basis waits for its fit, drawn outside any compiled region."""
     right: bool
     z: Tensor
     action: Tensor
-    probed: Tensor
+    probed: Tensor | None
 
     def forward(self, x: Tensor) -> Tensor:
         if not torch.is_grad_enabled():
@@ -99,6 +107,7 @@ class Molegrad:
 
     def __init__(self, model: torch.nn.Module, optimizer: UsuiTrack) -> None:
         self.optimizer = optimizer
+        self._use_probes = optimizer.diagnostics is not None
         groups = {param: group for group in optimizer.param_groups for param in group["params"]}
         self._projected: list[MoleLinear] = []
         self._fitted: dict[Tensor, MoleLinear] = {}
@@ -164,7 +173,9 @@ class Molegrad:
         dropped = 0
         for module in self._projected:
             dropped += module.z.grad is not None
-            module.z.grad = module.action.grad = module.probed.grad = None
+            module.z.grad = module.action.grad = None
+            if module.probed is not None:
+                module.probed.grad = None
         self._fitted.clear()
         return dropped
 
@@ -182,21 +193,32 @@ class Molegrad:
             param = module.weight
             if param in self.optimizer._pending:
                 raise RuntimeError("Molegrad: a matrix was prepared twice before step()")
-            z, action, probed = module.z.grad, module.action.grad, module.probed.grad
-            module.z.grad = module.action.grad = module.probed.grad = None
-            # `z` and the probes come from the same `X` and `delta`, so a non-finite
-            # stream reaches the estimate too, and the estimate is the test.
-            estimate = probed.square().sum(dim=0).mean().sqrt()
-            raw_norm = torch.where(torch.isfinite(estimate), estimate, torch.nan)
-            z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
+            z, action = module.z.grad, module.action.grad
+            module.z.grad = module.action.grad = None
+            if module.probed is not None:
+                probed = module.probed.grad
+                module.probed.grad = None
+                # `z` and the probes come from the same `X` and `delta`, so a non-finite
+                # stream reaches the estimate too, and the estimate is the test.
+                estimate = probed.square().sum(dim=0).mean().sqrt()
+                raw_norm = torch.where(torch.isfinite(estimate), estimate, torch.nan)
+                z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
+                projected_norm = torch.linalg.vector_norm(z, dtype=torch.float32)
+                has_probes = True
+            else:
+                raw_norm = torch.linalg.vector_norm(z, dtype=torch.float32)
+                z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
+                projected_norm = torch.where(torch.isfinite(raw_norm), raw_norm, torch.linalg.vector_norm(z, dtype=torch.float32))
+                has_probes = False
             aim = None
             if param not in self._fitted:
                 aim = torch.nan_to_num(action, nan=0.0, posinf=0.0, neginf=0.0)
-            self.optimizer._pending[param] = Prepared(z, torch.linalg.vector_norm(z, dtype=torch.float32), aim, raw_norm, probed=True)
+            self.optimizer._pending[param] = Prepared(z, projected_norm, aim, raw_norm, probed=has_probes)
             prepared = True
         if prepared:
             self._fitted.clear()
-            self._draw()
+            if self._use_probes:
+                self._draw()
 
     def _project(self, module: torch.nn.Linear, group: dict) -> None:
         weight = module.weight
@@ -207,10 +229,10 @@ class Molegrad:
         module.right = right
         module.basis = torch.zeros(length, rank, dtype=weight.dtype, device=weight.device)
         module.moment = torch.zeros(other, rank, dtype=weight.dtype, device=weight.device)
-        module.probes = self._probe(weight.shape[1], weight.device, weight.dtype)
+        module.probes = self._probe(weight.shape[1], weight.device, weight.dtype) if self._use_probes else None
         module.z = _anchor((other, rank), weight.dtype, weight.device)
         module.action = _anchor((length, rank), torch.float32, weight.device)
-        module.probed = _anchor((weight.shape[0], PROBES), torch.float32, weight.device)
+        module.probed = _anchor((weight.shape[0], PROBES), torch.float32, weight.device) if self._use_probes else None
         weight.requires_grad_(False)
         self._projected.append(module)
         self._bind_module(module)

@@ -23,11 +23,11 @@ class _Block(torch.nn.Module):
         return checkpoint(lambda h: self.w2(torch.tanh(self.w1(h))), h, use_reentrant=False)
 
 
-def _setup(seed=0):
+def _setup(seed=0, diagnostics=False):
     torch.manual_seed(seed)
     block = _Block()
     groups = [{"params": [block.w1.weight], "side": "right"}, {"params": [block.w2.weight], "side": "left"}]
-    optimizer = UsuiTrack(groups, lr=1e-3, rank_fraction=0.1)
+    optimizer = UsuiTrack(groups, lr=1e-3, rank_fraction=0.1, diagnostics=diagnostics)
     return block, optimizer
 
 
@@ -41,10 +41,10 @@ def _loss(block, batch):
     return (block(inputs) * target).sum()
 
 
-def _projected_step_two(batches):
+def _projected_step_two(batches, diagnostics=True):
     """Step one, which fits the frames; then the leaves of step two's backwards."""
 
-    block, optimizer = _setup()
+    block, optimizer = _setup(diagnostics=diagnostics)
     molegrad = Molegrad(block, optimizer)
     _loss(block, _batch(0)).backward()
     optimizer.step()
@@ -302,11 +302,41 @@ def test_a_non_finite_first_gradient_fits_a_finite_frame():
 def test_matrices_of_two_dtypes_train_together():
     # fp32 first: the bf16 matrix must not inherit its probes.
     model = torch.nn.ModuleDict({"fp32": torch.nn.Linear(IN, HIDDEN, bias=False), "bf16": torch.nn.Linear(IN, HIDDEN, bias=False).bfloat16()})
-    optimizer = UsuiTrack(model.parameters(), rank_fraction=0.1)
+    optimizer = UsuiTrack(model.parameters(), rank_fraction=0.1, diagnostics=True)
     Molegrad(model, optimizer)
     inputs = _batch(0)[0]
     (model["bf16"](inputs.bfloat16()).float().sum() + model["fp32"](inputs).sum()).backward()
     optimizer.step()
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_molegrad_skips_probes_when_diagnostics_are_off(compiled):
+    """With diagnostics off, Molegrad skips the 16-probe sketch and cat, still matches
+    the G path across steps, and still flags non-finite streams via `raw_norm`."""
+    block, optimizer = _setup(diagnostics=False)
+    mole = Molegrad(block, optimizer)
+    assert block.w1.probes is None and block.w1.probed is None
+    assert block.w2.probes is None and block.w2.probed is None
+    run = torch.compile(block, fullgraph=True) if compiled else block
+    twin, twin_optimizer = _setup(diagnostics=False)
+    for step in range(3):
+        batch = _batch(step)
+        (run(batch[0]) * batch[1]).sum().backward()
+        _loss(twin, batch).backward()
+        optimizer.step()
+        twin_optimizer.step()
+        twin_optimizer.zero_grad()
+    for module, twin_module in ((block.w1, twin.w1), (block.w2, twin.w2)):
+        torch.testing.assert_close(module.weight, twin_module.weight, rtol=1e-4, atol=1e-4)
+    # A non-finite stream still produces a non-finite `raw_norm` before sanitizing.
+    inputs, target = _batch(9)
+    target = target.clone()
+    target[0, 0, 0] = torch.nan
+    (run(inputs) * target).sum().backward()
+    mole.prepare()
+    assert all(not torch.isfinite(optimizer._pending[m.weight].raw_norm) for m in (block.w1, block.w2))
+    optimizer.step()
+    assert all(torch.isfinite(m.weight).all() for m in (block.w1, block.w2))
 
 
 def test_training_runs_with_molegrad():
