@@ -56,26 +56,19 @@ bounds the frame's `r x r` work.
 
 The rank sets the subspace, not the step: the step is sized against the
 weight's own norm (step 8), so `rank_fraction` decides which directions a matrix
-moves in and, where the moment fills its rank, never how far (step 7). On LFM the rule matches or beats a
-per-role rank sized from measured live planes, with no measurement of its own
-(`FACTS.md` on `lab`, "Rank is a fraction of the matrix's size"). Matrices of one shape
-share one rank.
+moves in and, where the moment fills its rank, never how far (step 7). Matrices
+of one shape share one rank.
 
 **The full space.** A matrix whose `r_c` reaches half its shorter side steps in all
-of it, `r = s`, oriented to the shorter side whatever `side` says. It has no frame: no fit, no aim and no frame move (steps 2, 4 and 6 do not run), `Z = G_o` is
-the oriented gradient itself, the moment is `[max(m,n), s]`, and the step writes `O` oriented
-back, with no lift. Its state is bound at its first step, as a fit is. Steps 5, 7 and 8 run as
-for any matrix. Half the shorter side sits near the memory crossover where tracked state
-(`[max(m,n), r]` plus `sr`) stays well below full-space state (`[max(m,n), s]`), catches tiny
-projections (`s <= 64` at `r = 32`), and avoids flipping wide MLPs onto full-weight moments and
-`O(s^3)` full-Gram polars (`FACTS.md` on `lab`, "V2 end-to-end `UsuiTrack.step()` benchmark").
-The ceiling of 256 keeps every side past 512 tracked. A tracked rank is under half of `s`, so
-the frame always has room to move in.
-
-Olmicro's `(8, 640)` gate projections ask for 32 planes at `c = 0.05`, past half of 8, and step
-in their 8. At `0.1` the ceiling binds on LFM3's MLP matrices, which ask for 397.
-The default is the smaller: on LFM3 `0.1` buys capture and no loss under
-either aim (`ARCHIVE.md` on `lab`, "a live aim does not make a larger rank pay").
+of it, `r = s`, oriented to the shorter side whatever `side` says. It has no frame:
+steps 2, 4 and 6 do not run, `Z = G_o` is the oriented gradient itself, the moment
+is `[max(m,n), s]`, and the step writes `O` oriented back, with no lift. Steps 5,
+7 and 8 run as for any matrix. Half the shorter side sits near the memory crossover
+where tracked state (`[max(m,n), r]` plus `sr`) stays well below full-space state
+(`[max(m,n), s]`), catches tiny projections (`s <= 64` at `r = 32`), and avoids
+flipping wide MLPs onto full-weight moments and `O(s^3)` full-Gram polars. The
+ceiling of 256 keeps every side past 512 tracked. A tracked rank is under half of
+`s`, so the frame always has room to move in.
 
 `Q:[d,r]`, `Q^T Q = I`, is a frame on one side of the matrix, `d = n` for
 `right` and `d = m` for `left`. Orient the gradient so that side is its columns,
@@ -86,13 +79,11 @@ $$\Pi_Q(G)=G_oQ:[p,r],\qquad \Lambda_Q(Z)=\text{orient}^{-1}(ZQ^\top):[m,n].$$
 The moment lives in `[p,r]`, the frame in `[d,r]`; every formula below is the
 right case, and left is it on the transpose.
 
-`side="right"`, the default, tracks every matrix's input side. On a residual
-writer it gives up source in a finetune, 3-9e-3 on LFM3 (`FACTS.md` on `lab`,
-"Residual writers on the input side"). `side="auto"` tracks the shorter side, `right`
-for `m >= n`: a shape guess, not an architectural one (see the trap above). A
-param group can set any of the three; tracking the residual stream on every
-weight is one such assignment, measured on LFM and Anima
-(`docs/notes/2026-10-28-side-residual-facing-against-auto.md` on `lab`).
+`side="right"`, the default, tracks every matrix's input side. `side="auto"`
+tracks the shorter side (`right` for `m >= n`), a shape heuristic rather than an
+architectural choice (see the trap above). Any param group can set `"right"`,
+`"left"`, or `"auto"` independently (for example, to track the residual-facing
+axis on output projections during fine-tuning).
 
 Every Gram, aim and frame computation upcasts fp16/bf16 inputs to
 fp32 first. The basis is the one piece of state everything else is built
@@ -232,11 +223,11 @@ including `U_H^T U_H` handles rank-deficient tangents (such as AdaLN or narrow
 vocab layers): any plane where `U_H` is zero has eigenvalue `1` in `G_T` and
 holds still at `Q`. No eigendecomposition runs and nothing is read back to the host.
 
-The frame is stored round-to-nearest; stochastic rounding measured `sqrt(2)`
-more in-span rotation. On a first step from a zero moment (`M_0 = 0`, or
-upstream of a zero-initialized output), `A_t = 0` holds the frame still while
-step 5 populates `M_t`, and the frame moves from the next nonzero step on. A
-matrix with no gradient on a step is skipped: its frame, moment and weight hold.
+The frame is stored round-to-nearest; stochastic rounding adds in-span rotation
+drift. On a first step from a zero moment (`M_0 = 0`, or upstream of a
+zero-initialized output), `A_t = 0` holds the frame still while step 5 populates
+`M_t`, and the frame moves from the next nonzero step on. A matrix with no
+gradient on a step is skipped: its frame, moment and weight hold.
 
 ### 5. Accumulate momentum
 
@@ -259,21 +250,13 @@ overall size, so no one batch owns the memory by being large -- a clip's job,
 without a threshold -- and `||M||` stays a persistence read on a constant-norm
 stream (`moment_persistence`, a lab read). The step's size does not follow it (step 8).
 
-**What the moment is for.** Late in an LFM run at bs16 the stream is white --
-`moment_persistence` within `1e-3` of zero -- so there the moment is a variance
-reducer, not a persistence extractor: it buys `sqrt((1+beta)/(1-beta))` in
-signal fraction, 6.2x at `beta = 0.95`, and pays in staleness as the mean
-drifts under the moving parameters. Early in a run it is not white: the
-dominant planes persist while the loss falls fast, and the moment holds them.
-Source damage grows with `beta`: forgetting follows memory length and travel.
-`0.95` holds target against `0.98` under a decaying `lr` on LFM and forgets
-less; `docs/FACTS.md` on `lab` carries the arms. The staleness half is set by
-how far the parameters move, so `beta` and the schedule are read together.
-
-The moment is no substitute for batch. A batch averages its samples at one
-parameter point; the moment averages gradients taken at points the parameters
-have since left. At equal samples the larger batch wins, and raising `beta` to
-match a smaller batch's sample memory makes it worse, not better.
+**What the moment is for.** On a noisy gradient stream the EMA acts as a
+variance reducer — buying `sqrt((1+beta)/(1-beta))` in signal-to-noise ratio
+(6.2x at `beta = 0.95`) — at the cost of staleness as parameters move. It is no
+substitute for batch size: a batch averages samples at one parameter point,
+while the moment averages gradients from parameter points the run has already
+left. Raising `beta` widens staleness and forgetting when travel is large, so
+`beta` and the `lr` schedule are chosen together.
 
 ### 6. Transport momentum through frame motion
 
@@ -300,8 +283,7 @@ singular spectrum carry through the move unchanged.
 The overlap is symmetric, and `R_s = I`, for a pure horizontal geodesic move in
 fp32, since then `Q^T Q_+ = C_T` is symmetric positive definite. Rounding the
 new frame into bf16 breaks that symmetry and twists coordinates inside the span;
-`R_s` corrects that bf16 twist (skipping it on `olmicro-275m` cost `+0.0030`
-target and `+0.0048` source).
+`R_s` corrects that bf16 twist.
 
 The correction is why the moment is committed last. This step's projected
 gradient is measured in `Q_t`, blends into a moment in `Q_t`, and the parameter
@@ -359,12 +341,11 @@ k    a         b         c
 Every iterate is `X_0 C_k` with `C_k` a polynomial in the short-side Gram `G = X_0^T X_0`
 (the tall orientation), so the schedule runs on `G`: with `M = C^T G C`, the iterate's Gram, and
 `P = aI + bM + cM^2`, an iteration is `C <- PC`, `M <- P^2 M`, every factor commuting. `G` and the
-closing `X_0 C` are the only passes over `d r^2`, against two per iteration on `X`. On CUDA, up to
+closing `X_0 C` are the only passes over `d r^2`, against two per iteration on `X`, and both run in
+exact IEEE fp32 so TF32 rounding cannot push small Gram eigenvalues negative. On CUDA, up to
 `r = 96`, the `r x r` iterations are one Triton program per matrix (`usuitrack/gram.py`), its
 products in tf32x3; above that and off CUDA, batched GEMMs run the same loop, and a test holds the
-two together. The Gram squares `X`'s condition number; LFM3's moments keep their smallest singular
-value at `5e-3` of the largest or more, and the route reads as the iteration on `X` to three digits
-(`docs/FACTS.md` on `lab`, "One polar step cannot follow `Q+Y`").
+two together.
 
 The result `O_t` is an approximate leverage-balanced polar direction, not an
 exact SVD polar factor: at five iterations its orthogonality residual is ~1e-2.
@@ -393,10 +374,9 @@ The learning rate is the relative change per step -- one unit in every module,
 whatever its shape, rank or size: LAMB's trust ratio (You et al. 2019, arXiv
 1904.00962), taken against a unit direction rather than the update's own norm.
 The moment decides where each module steps and never how far, so `lr` reads
-directly as `relative_step`, and LoRA-scale learning rates (`1e-5` to `2e-4`)
-are in the right range. A run that should slow down gets that from the
-trainer's `lr` schedule, which the optimizer does not own; a linear decay to a fifth of the peak beat a constant `lr` on LFM
-(`docs/FACTS.md` on `lab`).
+directly as `relative_step`, and LoRA-scale learning rates (`1e-5` to `4e-4`)
+are in the right range. The optimizer has no schedule of its own; the caller's
+`lr` scheduler drives warmup and decay.
 
 **Why the weight's norm and not its shape.** A scale read from shape -- Muon's
 `sqrt(max(1, m/n))`, or the polar factor's own `sqrt(r)` -- fixes the update's
@@ -454,30 +434,26 @@ outside the full space, where the moment is the matrix's size.
 
 **Rounding.** `W`, the lift and the update are accumulated in fp32 and written
 back once: stochastically for bf16, to nearest for fp16, exactly for fp32. A
-LoRA-scale `alpha` puts `alpha * U` well under a bf16 ulp -- measured at ~1/76
-ulp on a 2B DiT at a relative step below `2e-5` -- and round-to-nearest then
-discards every step. `U` is never cast to `W`'s dtype on the way in; a single
-rounding happens at the write. See `usuitrack/stochastic.py`.
+small relative `alpha` puts `alpha * U` well below a bf16 ulp, where
+round-to-nearest discards every step. `U` is never cast to `W`'s dtype on the
+way in; a single rounding happens at the write. See `usuitrack/stochastic.py`.
 
 **The write on CUDA** is one Triton kernel in two passes per block (`usuitrack/write.py`); off
 CUDA the same maths runs in eager PyTorch, and a test holds the two together. The measure pass
 reads `W` for `||W||^2`, and under norm bounds also `<W, L>` and `||L||^2`, so the clamp's factor
 comes from `||W - sL||^2 = ||W||^2 - 2s<W, L> + s^2||L||^2` with no pass over the result;
 the write pass reads and writes `W` once, through a table of the members' addresses. Both form
-the lift `L` from the rank-sized factors in registers, in TF32, whose error does not show
-above stochastic rounding's (`docs/FACTS.md` on `lab`, "The CUDA write takes"). The rounding bits come from philox under a seed drawn from torch's CUDA generator per
-block, so a seeded run reproduces, with draws other than the eager path's.
+the lift `L` from the rank-sized factors in registers, in TF32, whose error sits well below
+stochastic rounding's. The rounding bits come from philox under a seed drawn from torch's CUDA
+generator per block, so a seeded run reproduces, with draws other than the eager path's.
 
 Stochastic rounding keeps the expectation and pays in variance. A coordinate
 whose update `u` is below its ulp moves by a whole ulp with probability
 `|u| / ulp`, so after `N` steps the weights sit a random walk of variance
-`N |u| ulp` per coordinate away from the path the updates describe. The walk
-grows as `sqrt(N)` and the path at most as `N`, but at a small step the walk
-wins for a long time: at Anima's `relative_step` of `3.7e-6` it is
-several times the fp32 travel after 350 steps, and ~90% of matrix coordinates do
-not move at all in a 50-step window. **Distance from base weights on a bf16 model is
-therefore a read of the walk, not of learning**, until the update approaches a
-ulp. `docs/FACTS.md` on `lab` carries the measurement.
+`N |u| ulp` per coordinate away from the fp32 trajectory. The walk grows as
+`sqrt(N)` and coherent travel at most as `N`, so at small `relative_step`
+**distance from base weights on a bf16 model reads the rounding walk, not
+learning**, until the update approaches a ulp.
 
 ## Two-phase execution
 
@@ -522,9 +498,9 @@ taken in param order, a block closing once its members' batched work would pass
 launches a grid row per member, and that axis holds 65535). A member's work is about four fp32 copies of
 its moment and frame, plus, off CUDA, its share of the eager write -- the stacked
 weight and four fp32 temporaries at the write's peak, 18 bytes an entry for bf16;
-the CUDA write holds none. A group forms its blocks at its first frame, from its
-side and `rank_fraction` then, and a block allocates its buffers whole at its first
-frame, so a member that never trains holds zeroed state.
+the CUDA write holds none. A group forms its blocks and allocates its block buffers when the group is added
+(deferred past meta-device construction, and rebuilt on checkpoint load), so a
+member that never trains holds zeroed state.
 
 A block holds each state entry (Persistent state) as one `[b, ...]` buffer, and each
 member's state is a view into it, so phase two runs as batched calls on the buffers
@@ -532,13 +508,7 @@ themselves: a step's launch count follows its blocks, not its matrices. The weig
 belong to the model: the CUDA write reaches them through their addresses, and the
 eager write stacks them and copies them back in one call, a block of one in place.
 A step that reaches only some members gathers their state and scatters it back; the
-others keep their weights and state. A block steps the members that fitted their
-frame this step apart from those that aim, since only the second move their frame.
-
-Under Molegrad a fit made in the backward waits in the module's own tensor and enters
-its block at `prepare()`: the block's frames share one buffer, and so one autograd
-version counter, which a write during the backward would bump under another member's
-saved frame.
+others keep their weights and state.
 
 A block steps each member as that member's own optimizer would; the batched kernels
 sum in another order, so fp32 results agree to about `1e-5` relative, not bitwise.
@@ -603,11 +573,10 @@ going non-finite thousands of steps in.
 **Lookup tables.** `nn.Embedding` weights, and any matrix whose rows are
 independent per-token vectors. There is no shared map, and the gradient is
 row-sparse: most rows go untouched for thousands of steps, while the basis only
-ever sees the rows a batch lights up. Observed on a 32128x1024 vocabulary table: non-finite mid-run
-with a finite gradient and a healthy loss, while the updates it did receive were
-~3e-7 per element against weights of order 1e-2..1e2 -- below bf16 resolution,
-so it carried the risk without training. Muon-lineage optimizers exclude
-embedding tables for the same reason.
+ever sees the rows a batch lights up. In practice this drives sparse vocabulary
+tables non-finite mid-run even with finite gradients, while delivering updates
+below bf16 resolution. Muon-lineage optimizers exclude embedding tables for the
+same reason.
 
 AdaLN/FiLM modulation linears are shared linear maps and are eligible, though
 their output scales another layer's. Their input is one conditioning vector per
@@ -635,8 +604,8 @@ rounded once, instead of rounding on every in-place bf16 op. Sparse gradients
 raise. On CUDA its step is one Triton launch per device and dtype (`usuitrack/adamw.py`):
 each program updates a block of one tensor, reached through tables of addresses, the weight's and
 both moments' rounding bits from philox as in the weight write. The eager loop, the same fp32 maths rounded
-once, runs off CUDA and for a non-contiguous or fp64 tensor, and a test holds the two together. A fallback of many small tensors costs a launch, not a dozen per
-tensor (`docs/FACTS.md` on `lab`, "The fused fallback").
+once, runs off CUDA and for a non-contiguous or fp64 tensor, and a test holds the two together. A fallback
+of many small tensors costs one launch instead of a dozen per tensor.
 
 ## Persistent state
 
@@ -710,10 +679,7 @@ These choices define the current design; they are redesignable.
    averages unit-norm projected gradients, so a batch's spectrum weights the
    average while its overall size never reaches it, and every consumer is
    scale-invariant. That retires the clip. The polar map runs once, on the
-   moment, so the step is the expected gradient's direction at unit size. On
-   LFM under the same decaying lr it ties averaging polar factors with a
-   cautious mask on target (`FACTS.md`): the order is chosen for the estimate
-   it makes, not for loss.
+   moment, so the step is the expected gradient's direction at unit size.
 8. **Balanced polar direction, step relative to the weight:** direction belongs
    to projected geometry; size belongs to the weight it lands on, so `lr` is one
    relative unit across the fleet, and only the schedule changes it (see

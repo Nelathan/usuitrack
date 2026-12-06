@@ -29,15 +29,13 @@ clamps the norm into absolute bounds the caller states per group (SPEC step 8), 
 a target norm is a bound; nanodit pretrains under a ceiling. Open still: the fixed
 rule's lr against the trust rule's, and which norm per role to state.
 
-### N2. Rising weight norms, and weight decay
+### N2. Rising weight norms
 
-Weight norms rise over runs; the whole model's norm rises linearly and only
-+0.01% over 1k LFM3 steps (FACTS, "S2 ties `G` through 1k steps"), which says
-nothing per role. A step at a fixed
-fraction of `||W||` compounds when it correlates with `W`, so the rise may be
-N1's issue seen from the other end. Weight decay is not the remedy for a
-Muon-type step (user, 2026-10-30), though `weight_decay` is in the release. How
-to settle: `||W||` per role over a standard LFM arm first (cheap, a lab read).
+Weight norms rise over runs; a step at a fixed fraction of `||W||` compounds
+when it correlates with `W`, so the rise may be N1's issue seen from the other
+end. Weight decay is not the remedy for a Muon-type step (`UsuiTrack` dropped
+`weight_decay` in favor of `norm_bounds`). How to settle: measure `||W||` per
+role over a standard Olmicro/LFM arm first (cheap, a lab read).
 
 ### N3. A per-matrix angular rate, as a generalization of the trust step
 
@@ -58,7 +56,7 @@ default; nothing is planned until an `f` with a reason behind it is written down
 Built as `Molegrad` in the package (SPEC, "Molegrad") and the harness default:
 exact `Z` and exact persistence aim `G_o^T M_{t-1}` from `X`, `delta`, and held `M`
 (matching the `G` path across steps and micro-batch accumulation; random frames
-and no probes, cutting `molegrad.py` to 168 lines). Closed: S1 (accumulation under
+and no probes, cutting `molegrad.py` to 183 lines). Closed: S1 (accumulation under
 `release_matrix_grads`, `ARCHIVE.md`). Open:
 
 - Anima's batch under molegrad. Accumulation without offloading beats
