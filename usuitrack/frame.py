@@ -14,7 +14,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from .polar import NEWTON_SCHULZ_COEFFICIENTS, gram_polynomial, newton_schulz
+from .polar import NEWTON_SCHULZ_COEFFICIENTS, ieee_fp32, newton_schulz
 
 SIDES = ("auto", "left", "right")
 # Ranks come in multiples of the r x r polar kernel's tile, which pads to it anyway (SPEC "Coordinates").
@@ -106,17 +106,24 @@ def project_and_aim(grad: Tensor, frame: Tensor, moment: Tensor) -> tuple[Tensor
     return grad @ frame, grad.float().mT @ moment.float()
 
 
-def retract(frame: Tensor) -> Tensor:
-    """One Polar Express step toward the nearest orthonormal frame, per frame of
-    a stack; exact enough only for a frame already within small principal angles of one."""
+def _retract_gram(gram: Tensor) -> Tensor:
+    """One Polar Express retraction factor `C` for a near-identity Gram `G = T^T T`,
+    so `T @ C` lands on the Stiefel manifold with `O((||G - I|| / 2)^3)` error."""
 
-    gram = frame.mT @ frame
     a, b, c = RETRACTION_COEFFICIENTS
     correction = c * gram
     correction.diagonal(dim1=-2, dim2=-1).add_(b)
     correction = correction @ gram
     correction.diagonal(dim1=-2, dim2=-1).add_(a)
-    return frame @ correction
+    return correction
+
+
+def retract(frame: Tensor) -> Tensor:
+    """One Polar Express step toward the nearest orthonormal frame, per frame of
+    a stack; exact enough only for a frame already within small principal angles of one."""
+
+    with ieee_fp32():
+        return frame @ _retract_gram(frame.mT @ frame)
 
 
 class Moved(NamedTuple):
@@ -135,10 +142,11 @@ def follow(stored: Tensor, aim: Tensor, eta: float = 0.07) -> Moved:
     `H` is normalized before Newton-Schulz so scale invariance holds even for
     tiny gradients, and `U_H = polar(H)` is re-projected into `Q_perp` so any
     residual amplified on a spiky or rank-deficient `H` never leaks back into
-    the span. The closing polar factor of `T = Q + tan(eta) U_H` runs on its
-    exact `r x r` Gram `G_T = Q^T Q + tan(eta)(Q^T U_H + U_H^T Q) + tan(eta)^2 U_H^T U_H`,
-    which corrects bf16 `Q` drift and holds zero planes of a rank-deficient `H`
-    at `Q`. There is no `eigh` and nothing read back to the host.
+    the span. Since `T = Q + tan(eta) U_H` has `G_T = T^T T` within `tan(eta)^2`
+    of identity (~`1.005` at `eta = 0.07`), one Polar Express retraction on the
+    exact `r x r` Gram `G_T` restores orthonormality to `< 1e-7` in fp32, corrects
+    bf16 `Q` drift, and holds zero planes of a rank-deficient `H` at `Q`.
+    There is no `eigh` and nothing read back to the host.
     """
 
     q = stored.float()
@@ -151,11 +159,12 @@ def follow(stored: Tensor, aim: Tensor, eta: float = 0.07) -> Moved:
     u_h = u_h - q @ (q.mT @ u_h)
 
     tan_eta = math.tan(eta)
-    g_q = q.mT @ q
-    g_u = u_h.mT @ u_h
-    g_qu = q.mT @ u_h
-    g_t = g_q + tan_eta * (g_qu + g_qu.mT) + (tan_eta * tan_eta) * g_u
-    c_t = gram_polynomial(g_t, FOLLOW_SCHEDULE)
+    with ieee_fp32():
+        g_q = q.mT @ q
+        g_u = u_h.mT @ u_h
+        g_qu = q.mT @ u_h
+        g_t = g_q + tan_eta * (g_qu + g_qu.mT) + (tan_eta * tan_eta) * g_u
+        c_t = _retract_gram(g_t)
     # Round-to-nearest, unlike the moment: the frame moves by a real angle
     # every update, so there is no sub-ulp step to lose, and stochastic
     # rounding measured sqrt(2) more in-span rotation.
