@@ -247,8 +247,7 @@ expected gradient; a polar map ahead of the average would hand every noise
 plane of every batch full length, and the average of polar factors is not the
 polar factor of the average. The normalization takes out only the batch's
 overall size, so no one batch owns the memory by being large -- a clip's job,
-without a threshold -- and `||M||` stays a persistence read on a constant-norm
-stream (`moment_persistence`, a lab read). The step's size does not follow it (step 8).
+without a threshold. The step's size does not follow `||M||` (step 8).
 
 **What the moment is for.** On a noisy gradient stream the EMA acts as a
 variance reducer — buying `sqrt((1+beta)/(1-beta))` in signal-to-noise ratio
@@ -658,14 +657,14 @@ non-finite gradients are counted from the raw norm.
 |---|---|
 | `relative_step` | `sqrt(sum ||alpha U||^2) / sqrt(sum ||W||^2)` over every matrix of the step, against the weights after it, before rounding. `lr` whenever every matrix stepped under the trust rule and every moment fills its rank (step 8); below it by the rank the moments leave empty. A `fixed` group contributes its shape-sized step over its own `||W||`, so the read is `lr` only by coincidence there. The update is read before a norm bound's clamp (step 8) |
 | `grad_capture` | `||G_o Q|| / ||G||` on tracked matrices when full `G` is available (single-backward `G` path; omitted under Molegrad, full-space matrices, and accumulated `release_matrix_grads`): the share of the gradient's magnitude the frame catches |
-| `grad_moment_cosine` | this step's unit projected gradient against the moment *before* the blend, so the reading is not self-referential. Positive: the step under-travels and the gradient keeps its direction; negative: it overshoots |
+| `grad_moment_cosine` | this step's unit projected gradient against the moment *before* the blend, so the reading is not self-referential. A spectrum balance across channels set by `lr * sharpness` against the momentum kernel's edge-of-stability ceiling `2(1 + beta)/(1 - beta)` (bubbleforce): positive when descent along flat directions dominates, negative when sharp channels oscillate across valleys (normal edge-of-stability dynamics, not a stability failure — flat directions still descend while curvature adapts to `lr`, and a late anneal clears the oscillation floor). Higher `lr` or lower `beta` shifts it more negative |
 | `projected_grad_norm` | `||G_o Q||`. The step is blind to it; bursts mark outlier batches the fallback optimizer is not blind to |
 | `nonfinite_grads` | matrix gradients whose raw norm was non-finite and were sanitized. |
 
 `usuitrack.diagnostics.READS` carries a one-line reading guide per key. A
 subclass adds reads by overriding the event methods, which run once per block
 step with the members' tensors stacked on the leading dimension; the lab's
-`experiments/lab_diagnostics.py` is one, with frame-motion, persistence and
+`experiments/lab_diagnostics.py` is one, with snapshot frame-motion and
 per-role reads.
 
 ## Decisions and reasons

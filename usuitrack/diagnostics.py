@@ -34,9 +34,12 @@ READS = {
         "is not materialized as a whole). Only tracked matrices report it; a non-finite gradient counts as zero."
     ),
     "grad_moment_cosine": (
-        "Cosine of this step's projected gradient against the moment before it. Positive: "
-        "steps under-travel and the gradient keeps its direction. Near zero: critically damped. "
-        "Negative: overshoot. Noisy; read its trend against lr."
+        "Cosine of this step's unit projected gradient against the moment before the blend. "
+        "A spectrum balance of lr * sharpness against the momentum kernel's stability ceiling "
+        "2(1 + beta)/(1 - beta): positive when flat-direction descent dominates, negative when "
+        "sharp channels oscillate at the edge of stability (normal learning still proceeds on "
+        "flat directions while curvature adapts; negative is not a stability failure). Higher lr "
+        "or lower beta shifts it more negative."
     ),
     "projected_grad_norm": (
         "||G Q||, per matrix. The step ignores gradient magnitude, so bursts do not reach "

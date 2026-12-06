@@ -36,20 +36,15 @@ def test_every_lab_read_is_published_and_describes_itself():
     assert 0.0 <= drained["transport_curve"] < 1.0
 
 
-def test_moment_persistence_reads_zero_on_an_independent_stream_and_one_on_a_held_one():
-    """The read subtracts the incomplete-cancellation floor, or it never reaches zero."""
-
-    def persistence(repeat: bool) -> float:
-        torch.manual_seed(0)
-        params, optimizer = _optimizer(LabDiagnostics(), [torch.nn.Parameter(torch.randn(ROWS, COLS))])
-        held = torch.randn(ROWS, COLS) if repeat else None
-        _run(params, optimizer, 150, held)
-        optimizer.pop_diagnostics()
-        _run(params, optimizer, 50, held)
-        return optimizer.pop_diagnostics()["moment_persistence"]
-
-    assert abs(persistence(repeat=False)) < 0.05
-    assert persistence(repeat=True) > 0.9
+def test_default_lab_diagnostics_skips_frame_motion_work():
+    torch.manual_seed(0)
+    diagnostics = LabDiagnostics()
+    params, optimizer = _optimizer(diagnostics)
+    _run(params, optimizer, 4)
+    drained = optimizer.pop_diagnostics()
+    assert not diagnostics._sampled
+    assert "transport_lag" not in drained
+    assert "transport_curve" not in drained
 
 
 def test_role_reads_partition_the_fleet_only_when_asked_for():
@@ -75,7 +70,7 @@ def test_frame_motion_is_sampled_across_param_groups():
     torch.manual_seed(0)
     left = [torch.nn.Parameter(torch.randn(COLS, ROWS)) for _ in range(2)]
     right = [torch.nn.Parameter(torch.randn(ROWS, COLS)) for _ in range(2)]
-    diagnostics = LabDiagnostics(sample=4)
+    diagnostics = LabDiagnostics(sample=4, snapshot_interval=2)
     optimizer = UsuiTrack(
         [{"params": left, "side": "left"}, {"params": right, "side": "right"}],
         lr=1e-3,

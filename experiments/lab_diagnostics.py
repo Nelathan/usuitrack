@@ -1,10 +1,11 @@
-"""Lab reads on top of the release's: frame motion, persistence,
-and per-role breakouts. For debugging the tracker, not for reading a run cold.
+"""Lab reads on top of the release's: snapshot frame-motion (`transport_lag`,
+`transport_curve`) and per-role breakouts. For debugging the tracker, not for
+reading a run cold.
 
-Install with `optimizer.diagnostics = LabDiagnostics(...)`. Frame-motion reads
-are taken on a fixed sample of matrices, so their cost does not grow with the
-model; snapshot reads (`snapshot_interval > 0`) keep one `[d, r]` frame per
-sampled matrix outside optimizer state, so they never enter a checkpoint.
+Install with `optimizer.diagnostics = LabDiagnostics(...)`. Snapshot reads
+(`snapshot_interval > 0`) keep one `[d, r]` frame per sampled matrix outside
+optimizer state, so they never enter a checkpoint; with `snapshot_interval = 0`,
+`frame_move` does nothing.
 """
 
 from __future__ import annotations
@@ -18,19 +19,12 @@ from usuitrack.diagnostics import READS, Diagnostics
 from usuitrack.frame import Moved
 
 LAB_READS = {
-    "moment_persistence": (
-        "Coherent share of the moment once the incomplete-cancellation floor of an independent "
-        "stream, w^2 = (1-beta)/(1+beta), is removed: 0 white, 1 a held direction. Lags, and a "
-        "large lr drains it."
-    ),
-    "transport_speed": "Chordal distance per plane a sampled frame moved in one update.",
-    "transport_correction": "||skew(R_s)|| / sqrt(r): the in-span rotation the moment is turned by this step.",
     "transport_lag": "Net distance per plane a sampled frame covered over the snapshot window.",
     "transport_curve": "1 - lag / path over the window: 0 straight drift, toward 1 churn in place.",
 }
 
 # Reads sampled once per matrix, which is what a role can split.
-ROLE_READS = ("grad_capture", "grad_moment_cosine", "moment_persistence", "projected_grad_norm", "nonfinite_grads")
+ROLE_READS = ("grad_capture", "grad_moment_cosine", "projected_grad_norm", "nonfinite_grads")
 
 ALL_READS = {**READS, **LAB_READS}
 
@@ -76,18 +70,11 @@ class LabDiagnostics(Diagnostics):
             self._indices[key] = torch.tensor(members, device=device)
         return self._indices[key]
 
-    def moment(self, params: list[Tensor], unit_grad: Tensor, before: Tensor, after: Tensor, beta: float) -> None:
-        super().moment(params, unit_grad, before, after, beta)
-        if beta > 0.0:
-            floor = (1.0 - beta) / (1.0 + beta)
-            norm = torch.linalg.vector_norm(after, dim=(-2, -1))
-            self.add_each("moment_persistence", (norm.square() - floor) / (1.0 - floor), params)
-
     def frame_move(self, params: list[Tensor], before: Tensor, moved: Moved) -> None:
         super().frame_move(params, before, moved)
-        rotation = moved.rotation
-        root = math.sqrt(rotation.shape[-1])
-        self.add_each("transport_correction", torch.linalg.vector_norm(rotation - rotation.mT, dim=(-2, -1)) / (2.0 * root), params)
+        if self.snapshot_interval <= 0:
+            return
+        root = math.sqrt(moved.frame.shape[-1])
 
         # Key each slice by (param, occurrence_in_block) so slices of a tracked 3D stack stay distinct.
         seen: dict[Tensor, int] = {}
@@ -106,13 +93,9 @@ class LabDiagnostics(Diagnostics):
         if not members:
             return
         index = self._index(members, before.device)
-        sampled = [params[member] for member in members]
         sampled_keys = [keys[member] for member in members]
         start, end = before[index].float(), moved.frame[index].float()
         speeds = torch.linalg.vector_norm(end - start @ (start.mT @ end), dim=(-2, -1)) / root
-        self.add_each("transport_speed", speeds, sampled)
-        if self.snapshot_interval <= 0:
-            return
         for key, speed, current in zip(sampled_keys, speeds.unbind(0), end.unbind(0), strict=True):
             path = self._paths.get(key)
             self._paths[key] = speed if path is None else path + speed
