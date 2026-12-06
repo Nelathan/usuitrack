@@ -235,22 +235,26 @@ steps, so the aim carries momentum denoising without storing a separate frame
 moment (`Y`) or its in-span fp32 buffer (`S`). A tracked matrix holds only
 `frame` and `moment`.
 
-**Exact `r x r` Gram polar and re-projection.** Both polar maps run
-`FOLLOW_SCHEDULE`: step 7's five Newton-Schulz iterations plus one converged
+**Exact `r x r` Gram retraction and re-projection.** The tangent polar `U_H = polar(H)`
+runs `FOLLOW_SCHEDULE`: step 7's five Newton-Schulz iterations plus one converged
 Polar Express retraction step (`(1.875, -1.25, 0.375)`, Amsel et al. 2025,
-["The Polar Express"](https://arxiv.org/abs/2505.16932)) on the `r x r` Gram.
-Re-projecting `U_H <- U_H - Q(Q^T U_H)` kills any small residual amplified by
-Newton-Schulz on an ill-conditioned or rank-deficient `H`. The closing polar
-factor of `T = Q + tan(eta) U_H` is evaluated from its exact `r x r` Gram:
+["The Polar Express"](https://arxiv.org/abs/2505.16932)) on the `r x r` Gram, with
+the Gram and closing product evaluated in exact IEEE fp32 (bypassing 10-bit TF32,
+whose rounding can push small eigenvalues of an ill-conditioned `H` negative and
+blow up the quintic polynomial). Re-projecting `U_H <- U_H - Q(Q^T U_H)` kills
+any small residual amplified by Newton-Schulz on a spiky or rank-deficient `H`.
+Because `T = Q + tan(eta) U_H` has `G_T = T^T T` within `tan^2(eta)` of identity
+(`~1.005` at `eta = 0.07`), one Polar Express retraction on the exact IEEE-fp32
+`r x r` Gram closes the move to `< 1e-7` in fp32 without a second Newton-Schulz pass:
 
 $$G_T = Q^\top Q + \tan(\eta)\,(Q^\top U_H + U_H^\top Q) + \tan^2(\eta)\,U_H^\top U_H,
-\qquad Q_+ = Q\,C_T + U_H\,(\tan(\eta)\,C_T),$$
+\qquad C_T = 1.875 I - 1.25 G_T + 0.375 G_T^2,
+\qquad Q_+ = Q\,C_T + U_H\,(\tan(\eta)\,C_T).$$
 
-with `C_T = gram_polynomial(G_T, FOLLOW_SCHEDULE)`. Including `Q^T Q` and
-`Q^T U_H` corrects bf16 drift in `Q` on every step, and including `U_H^T U_H`
-handles rank-deficient tangents (such as AdaLN or narrow vocab layers): any
-plane where `U_H` is zero has eigenvalue `1` in `G_T` and holds still at `Q`.
-No eigendecomposition runs and nothing is read back to the host.
+Including `Q^T Q` and `Q^T U_H` corrects bf16 drift in `Q` on every step, and
+including `U_H^T U_H` handles rank-deficient tangents (such as AdaLN or narrow
+vocab layers): any plane where `U_H` is zero has eigenvalue `1` in `G_T` and
+holds still at `Q`. No eigendecomposition runs and nothing is read back to the host.
 
 The frame is stored round-to-nearest; stochastic rounding measured `sqrt(2)`
 more in-span rotation. On a first step from a zero moment (`frame_init="random"`
@@ -596,14 +600,15 @@ three leaves are linear in `G` (token sums against the held `Q`, `M`, `P`), so
 micro-batches accumulate to the full batch's `Z` and `A` exactly, matching the
 `G` path across steps.
 
-`||G||_F^2` is estimated as `||G P||_F^2 / 16`, unbiased; across a model's
-matrices it reads `||G||` to within 1%, but 4-11% apart per matrix and step
-(`FACTS.md` on `lab`, "Training without `dW`"). Capture over it is published
-as `grad_capture_probe`, never as `grad_capture`: it can read above 1.
+`||G||_F^2` is estimated as `||G P||_F^2 / 16` only when `optimizer.diagnostics`
+is active; when diagnostics are off, the 16-probe sketch and concatenation are
+skipped and `raw_norm` is read from `Z` before sanitizing (preserving non-finite
+stream detection at no extra backward GEMM cost). When active, the probe estimate
+reads `||G||` to within 1% across a model's matrices (4-11% apart per matrix and
+step, `FACTS.md` on `lab`, "Training without `dW`"), and capture over it is
+published as `grad_capture_probe`, never as `grad_capture`: it can read above 1.
 Like step 1's norm it is telemetry and the non-finite flag, and applied to
-nothing. `Z` and the probes are read from the same `X` and `delta`, so a
-non-finite stream reaches the estimate too, and the estimate alone is the flag.
-All three leaves are token sums, so micro-batches accumulate exactly.
+nothing. All leaves are token sums, so micro-batches accumulate exactly.
 
 A matrix with no frame fits it in its first backward, formed and freed inside
 the backward; under accumulation that is the first micro-batch's gradient, not
@@ -743,10 +748,9 @@ These choices define the current design; they are redesignable.
    moment's coordinates, and its spectrum, through the frame's move (and
    corrects bf16 rounding twist).
 6. **No second moment on the full gradient:** the aim and the moment both
-   read the sanitized gradient directly. A frame on the leading eigenspace of
-   `G^T G` holds its aim inside its span, so the tracker
-   converges when the gradient's principal subspace stops moving; any two-sided
-   rescale is a congruence rather than a similarity and destroys that property.
+   read the sanitized gradient directly, preserving exact linearity in `G` (so
+   Molegrad matches the `G` path and micro-batches accumulate identically) and
+   gauge equivariance (`Q -> Q H`) without an ambient-sized second-moment buffer.
 7. **Average first, orthogonalize once, and no gradient clip:** the moment
    averages unit-norm projected gradients, so a batch's spectrum weights the
    average while its overall size never reaches it, and every consumer is
