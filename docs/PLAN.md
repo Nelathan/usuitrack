@@ -51,15 +51,17 @@ default; nothing is planned until an `f` with a reason behind it is written down
 
 ---
 
-## Group R. The first frame and `eigh`
+## Group R. The first frame and `range_finder`
 
-### R1. Range finder against eigh for a finetune's first frame
+### R1. Retire `range_finder` in favor of `random` init everywhere?
 
-The first frame is a range finder with one power step, not the exact top-`r`
-eigenspace of the first Gram (SPEC step 2). On a flat spectrum it is approximate.
-Open: how much `grad_capture` it gives up over the first steps of an LFM or Anima
-finetune, where the first gradient carries the subspace. How to settle: a
-first-steps read on the LFM lane against the eigh fit of `lab` at `be3f298`.
+Under the persistence aim `G_t^T M_{t-1}`, `frame_init="random"` beat `range_finder`
+on `elsa` pretraining (`.0173` vs `.0175`) and tied it within noise on `olmicro-275m`
+finetuning (`9gd2z9v7`: `2.2239` target, `2.1884` p50, `3.1967` source vs `retract1`
+`2.2235 / 2.1963 / 3.1920`; ahead by `-0.0039` at step 200; FACTS "Post-persistence
+component audit"). Retiring `range_finder` removes ~60 lines of autograd fit-hook
+machinery from `molegrad.py` and the one step where Molegrad still forms full `G`.
+Pending user decision (and an Anima/zero-warmup check if desired).
 
 ---
 
@@ -67,44 +69,27 @@ first-steps read on the LFM lane against the eigh fit of `lab` at `be3f298`.
 
 ### S1. Accumulation under `release_matrix_grads`
 
-Release frees each gradient in its hook, so it takes one backward per step; a
-model whose weights plus gradients do not fit needs both release and
-accumulation. Projecting per micro-batch is rank-sized, but the frame's aim is
-quadratic in `G` (`A = G^T G Q`), so summed per-micro-batch aims are not the
-summed gradient's aim. The in-optimizer fold that did this was removed
-(`ARCHIVE.md`, "accumulation is removed"); its open questions (B1-B4 there) are
-this one's prior.
+Release frees each gradient in its hook, so it currently takes one backward per step.
+Because both `Z = G_o Q` and the persistence aim `A = G_o^T M_{t-1}` are now **linear
+in `G`** (the old quadratic `G^T G Q` aim is gone), micro-batch accumulation under
+`release_matrix_grads` is mathematically exact by simply summing `Z` and `A` into
+`_pending` (as `Molegrad` already does). Open: whether to wire that sum into `_prepare`
+for non-Linear users on the `G` path.
 
 ### S2. Weight gradients without `G` (molegrad)
 
-The goal (user, 2026-10-30): a FLOP win under checkpointing, not a VRAM win.
-Built as `Molegrad` in the package (SPEC, "Molegrad"), beside the `G` path,
-and the harness default since 2026-11-15: `Z` exact and the diagonal aim from `X` and `delta`,
-~0.1 of `dW`'s FLOPs at rank 0.05; design notes in
-`docs/PROJECTED_ACTIVATION_2.md`. On LFM3 it ties `G` through 1k steps at 3.66
-against 4.09 s/step (FACTS, "UsuiTrack against a memory-matched LoRA"). Open:
+Built as `Molegrad` in the package (SPEC, "Molegrad") and the harness default:
+exact `Z` and exact persistence aim `G_o^T M_{t-1}` from `X`, `delta`, and held `M`
+(matching the `G` path across steps and micro-batch accumulation; probes skipped when
+`diagnostics=False` for `+9–13%` faster linear backward). Open:
 
 - Anima's batch under molegrad. Accumulation without offloading beats
   offloading: bs8 x 2 is 8% faster, bs4 x 4 3.5% faster at 2.1 GiB less peak
-  (FACTS, "Accumulation beats offloading on Anima"). The next run takes
-  bs4 x 4 (user, 2026-11-01) and the new `lr` schedule alone; `beta 0.9` is
-  considered for after it (user).
-  Open: whether bs4 x 4's headroom buys a larger batch, and whether
-  the nesting goes from `anima.py` for the `G` path too (it fits unnested at
-  rank 0.05). Batch is the noise lever: `beta` only buys staleness, lower `lr`
-  is the other lever (user, 2026-10-31); for scale, lodestone trains Chroma at
-  bs64.
-- The early lead: target under `G` at all ten evals, 1.4e-3 at step 100, above
-  the LFM3 null pair (FACTS, "Run-to-run noise"); repeated with other rounding
-  draws at the same seed, 1.3e-3 at step 100 and under at all ten. A second
-  seed of both arms says whether the diagonal aim buys it.
-- The next saving is Group V's (`docs/topics/fast-step.md`): on CUDA the
-  weight write is a Triton kernel, and the CUDA graph is dropped (user).
-- Accumulation works under molegrad (FACTS, "S2 accumulates"), 6e-4 from the
-  unsplit step, holding no gradient: S1's answer for a user who opts in. S1
-  stays open for the `G` path.
+  (FACTS, "Accumulation beats offloading on Anima"). Open: whether bs4 x 4's
+  headroom buys a larger batch, and whether the nesting goes from `anima.py`
+  for the `G` path too.
 - **Tracked 3D stacks (e.g. MoE experts `[E, out, in]`) under Molegrad:** `UsuiTrack`
-  now accepts contiguous 3D `[k, m, n]` stacks, and `Molegrad` leaves full-space
+  accepts contiguous 3D `[k, m, n]` stacks, and `Molegrad` leaves full-space
   3D stacks (e.g. grouped convs) on autograd while refusing tracked 3D stacks.
   Large MoE expert stacks are where skipping `G` saves the most wall-time; open:
   a clean forward/backward interface (`StackedLinear` or batched/grouped matmul
@@ -148,7 +133,11 @@ The step is launch-bound on small, deep models. Decisions, chapters, baselines a
 FACTS "Blocks take nanodit's `step()` from 140 to about 62 ms") and 6 (the CUDA write); chapter 5's graph
 is dropped; chapter 4, the write in the last backward, is next, its seam shaped around tiny-dit's loop.
 
-- V1. Clip instead of normalize `Z`, and clip to what? (topic, "Open nuance")
+- V1. Clip instead of normalize `Z`? Measured under persistence aim (2026-12-06, FACTS
+  "Post-persistence component audit"): `z_raw` slightly trailed `Z / ||Z||_F` on `elsa`
+  after step 200 (`.0180` vs `.0177`) and on `olmicro-275m` tied target (`2.2231` vs `2.2235`)
+  at `+0.010` worse source (`3.2020` vs `3.1920`) with no burst protection; `z_softclip`
+  also trailed (`.0182`) and adds state. Ready to close in favor of `Z / ||Z||_F`.
 - **V2. Rank/full-space/kernel-cap rules (`RANK_CAP`, `FULL_SHARE`, `KERNEL_RANK`):**
   End-to-end `UsuiTrack.step()` benchmarked across `olmicro-275m`, `olmicro-1.4b`, and `nanodit-d768x24`
   (FACTS, "V2 end-to-end `UsuiTrack.step()` benchmark"). Settled: `FULL_SHARE = 2` (full at `r >= s/2`,

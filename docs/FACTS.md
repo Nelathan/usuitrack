@@ -2047,6 +2047,42 @@ everywhere, its launches. GPU kernel time (profiler, `outputs/tools/gram_eager_g
   - `lr=8e-4` (`av4yrt96`, `2.2518` target / `3.3185` source) cleanly brackets `4e-4`.
   - **Shipped code (`a80593d`, unmodified `llm_synth_smoke.py`, `TRACKER_ETA=0.07`, Molegrad ON):** matrix optimizer state dropped **`59.9 -> 42.3 MiB`** (`-29.4%`, total `42.9` vs `60.5 MiB`, peak CUDA `2.24 GiB`), step time `0.536–0.537 s/step`, `corr = 0.00034`. At `lr=4e-4`: seed 1 **`2.2311`** (mild late-plateau wiggle `@900 2.2525`) and seed 2 **`2.2235`** (mean **`2.2273`**, `-0.0134` vs `twin` `2e-4` `2.2407` and `-0.0162` vs `twin` `4e-4` `2.2435`; source `3.201–3.206` vs `twin 4e-4` `3.2414`). At `lr=2e-4`, `persist_pure` (`f3abayu3`) beat `twin` on both target (`2.2354` vs `2.2407`) and source (`3.1511` vs `3.1676`). Under Molegrad, single-NS `r x r` numerics hold across all 80 tracked bf16 matrices (`max||U_H'U_H-I|| <= 0.0087`, `max||Q'U_H|| <= 5.5e-4`, `max||Qn-I|| <= 0.0023`).
 
+### Post-persistence component audit: tracker polar, `G_T` retract, `Z` norm, Aurora, `rand_init`, TF32 Gram & probes (2026-12-06)
+
+**`elsa` 12L pretraining (`r=32`, `lr=3e-2`, `1k` steps, `bs=256`, `seed=1`, `a_elsa_audit.log`):**
+
+| arm | @200 | @400 | @600 | @800 | @1000 | `b12` | `pr12` | `spd` | `max o_err` | `gt_cond` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `shipped` (`polar(H)` + 6-step `G_T`) | 0.0684 | 0.0426 | 0.0364 | 0.0329 | **0.0169** | 0.832 | 19.0 | 0.0679 | 2.1e-5 | 1.005 |
+| `retract1` (`polar(H)` + 1-step `retract(G_T)`) | 0.0685 | 0.0434 | 0.0364 | 0.0339 | **0.0177** | 0.828 | 19.1 | 0.0679 | **2.6e-6** | 1.005 |
+| `ns2_retract1` (2-step NS on `H`) | 0.0699 | 0.0462 | 0.0380 | 0.0347 | 0.0189 | 0.818 | 19.7 | 0.0435 | 2.8e-6 | 1.008 |
+| `nopolar_frob` (`eta=0.035 / 0.07 / 0.14`) | .0742/.0725/.0813 | .0475/.0535/.0522 | .0390/.0421/.0444 | .0353/.0374/.0403 | .0197/.0204/.0199 | .784–.815 | 20.6–21.8 | .035–.125 | 2.6e-6–4.1e-4 | 1.04–1.62 |
+| `nopolar_col` (`eta=0.05 / 0.07`) | .0738/.0758 | .0470/.0523 | .0392/.0424 | .0352/.0373 | .0186/.0196 | .795/.811 | 20.4/21.0 | .049/.068 | 2.6e-6/3.3e-6 | 1.07/1.14 |
+| `z_raw` (unnormalized `Z`) | 0.0675 | 0.0457 | 0.0387 | 0.0352 | 0.0180 | 0.820 | 19.7 | 0.0680 | 2.7e-6 | 1.005 |
+| `z_softclip` (`Z / max(||Z||, ema)`) | 0.0687 | 0.0439 | 0.0375 | 0.0340 | 0.0182 | 0.835 | 19.0 | 0.0678 | 2.7e-6 | 1.005 |
+| `no_aurora` (plain `newton_schulz`) | 0.0798 | 0.0482 | 0.0419 | 0.0374 | 0.0189 | 0.847 | 17.4 | 0.0677 | 2.7e-6 | 1.005 |
+| `rand_init` (`frame_init="random"`) | 0.0665 | 0.0446 | 0.0393 | 0.0340 | 0.0184 | 0.825 | 20.1 | 0.0680 | 2.0e-6 | 1.005 |
+
+- **Why `polar(H)` is essential:** Even under `G_t^T M_{t-1}`, `H = (I - QQ^T) G^T M` has effective rank **`2.19–3.01 / 32`** (`top1 / ||H|| = 0.725–0.806`, median `cond = 273–5009`, `10^7` at step 10). Dropping polar or cutting it to 2 steps starves the other ~30 planes (`+0.0017`–`+0.0035` final, `+0.005`–`+0.011` on plateau).
+- **Why Aurora row-balance stays:** Dropping it costs `+0.0113` at step 200 (`.0798` vs `.0685`) and `+0.0012` final (`.0189`).
+
+**`olmicro-275m-base` 1k WSD validation (`lr=4e-4`, `c=0.05`, `beta=0.95`, Molegrad ON):**
+
+| arm | seed | wandb | @100 | @200 | @400 | @600 | @800 | @900 | **final target** | target p50 | **source** | `corr` |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| shipped (`a80593d`, 6-step `G_T`) | 1 | `dup0biox` | 2.3924 | — | — | — | — | 2.2525 | 2.2311 | 2.1961 | 3.2064 | 0.00034 |
+| shipped (`a80593d`, 6-step `G_T`) | 2 | `eml0o81o` | 2.3930 | — | — | — | — | 2.2408 | 2.2235 | — | 3.2009 | 0.00034 |
+| **`retract1` (1-step `G_T`)** | 1 | `zonpa8jm` | 2.3923 | 2.3413 | 2.2842 | 2.2653 | 2.2432 | 2.2400 | **2.2235** | 2.1963 | **3.1920** | 0.00034 |
+| **`retract1` (1-step `G_T`)** | 2 | `olmicro-275m-a-retract1-s2` | — | — | 2.2840 | — | — | — | **2.2228** | 2.1935 | **3.2007** | 0.00034 |
+| **`rand_init + retract1 + ieee`** | 1 | `9gd2z9v7` | 2.3954 | **2.3374** | 2.2842 | 2.2657 | 2.2447 | 2.2414 | **2.2239** | **2.1884** | **3.1967** | 0.00034 |
+| `z_raw + retract1` | 1 | `z6sfiqq5` | 2.3961 | 2.3363 | 2.2827 | 2.2644 | 2.2430 | 2.2396 | 2.2231 | 2.1952 | 3.2020 | 0.00034 |
+
+- **1-step `retract(G_T)`:** Improves 2-seed mean from `2.2273 / 3.2037` to **`2.2231 / 3.1964`** (`-0.0042` target, `-0.0073` source, seed spread `0.0076 -> 0.0006`), `8x` more orthonormal in fp32 (`2.6e-6` vs `2.1e-5`), and `+3.1%`–`+6.9%` faster on `r >= 64` blocks (`olmicro-275m` MLP `3.09 -> 2.88 ms`, `nanodit` MLP `4.73 -> 4.51 ms`, `olmicro-1.4b` MLP `15.33 -> 14.86 ms`).
+- **TF32 Gram precision bug (`polar.newton_schulz`, fixed in `3a037be`):** On step 1 of `rand_init` (`olmicro-275m`, `allow_tf32=True`, block `(10, 5120, 96)` with `sv_h = [0.9996, 0.0177, ..., 3.1e-4]`), 10-bit TF32 on `tall.mT @ tall` drove `g_min = -1.035e-5`. The quintic schedule amplified that negative eigenvalue super-exponentially (`||C||_2 = 14,777` vs IEEE `942`), exploding `sv_max(U_H)` to **`16.34`** (`uh_frob = 17.9`). Running `tall.mT @ tall`, `gram_polynomial`, and `tall @ c` under `ieee_fp32()` dropped `g_min` to `-5.1e-8` and `sv_max` to **`1.024`** at `~0.5–1.0 ms/step` total overhead (`0.02 + 0.16 + 0.31 ms` for `x.mT @ x` across `olmicro-275m`).
+- **`frame_init="random"` on finetuning:** With IEEE fp32 Grams, `rand_init` (`9gd2z9v7`) beats `range_finder` at steps 200–300 (`2.3374` vs `2.3413`) and ties final target within noise (`2.2239` vs `2.2235`, p50 `2.1884` vs `2.1963`, source `3.1967`). Strong candidate to retire `range_finder` + ~60 lines of `Molegrad` fit hooks (pending user decision).
+- **`Z / ||Z||_F` (PLAN V1):** `z_raw` (`z6sfiqq5`) ties target (`2.2231` vs `2.2235`) at `+0.010` worse source (`3.2020` vs `3.1920`), trailed on `elsa` after step 200 (`.0180` vs `.0177`), and drops burst immunity; `Z / ||Z||_F` stays.
+- **Molegrad `PROBES = 16` cost (microbench, `T=4096`):** Skipping probes + `torch.cat` when `diagnostics=False` (`bbc2e69`) speeds up linear backward by **`+9.1%`** on `olmicro-275m` attn (`0.090 -> 0.082 ms`), **`+10.2%`** on `olmicro-275m` MLP (`0.309 -> 0.278 ms`), **`+12.6%`** on `nanodit` attn (`0.136 -> 0.118 ms`), **`+3.4%`** on `nanodit` MLP, and **`+2.6%`** on `olmicro-1.4b` attn.
+
 ### V2 end-to-end `UsuiTrack.step()` benchmark: `FULL_SHARE` and `KERNEL_RANK` (2026-12-05)
 
 Real `UsuiTrack.step()` wall time (CUDA-synced median of 12–15 steps after warmup, Molegrad-equivalent `_pending` leaves for tracked matrices and `.grad` for full-space matrices, `side="right"`), persistent state MiB, across `olmicro-275m` (96 mats), `olmicro-1.4b` (192 mats), and `nanodit-d768x24` (149 mats).
