@@ -1209,6 +1209,22 @@ parked E5: the cap's trigger was `eigh` on an empty residual, and nothing in the
 tracker runs `eigh` now; its reason, a complement with energy for the frame to
 move into, is the quarter's: a tracked rank is under `s/4`.
 
+## DECIDED -- the full space at half (`FULL_SHARE = 2`) and `KERNEL_RANK = 96`
+
+PLAN V2, 2026-12-05 (user, commit `49338e4`). Full space moves from `r >= s/4` to `r >= s/2` (`FULL_SHARE = 2`) and the single-CTA Triton Gram polar kernel is capped at `KERNEL_RANK = 96` (cuBLAS batched GEMM from `r = 128` up). End-to-end `UsuiTrack.step()` benchmarks across `olmicro-275m`, `olmicro-1.4b`, and `nanodit-d768x24` showed `FULL_SHARE = 4` flipping wide MLPs onto full-weight moments and `O(s^3)` full-Gram polars (2.2x slower and 1.76x more state on `olmicro-275m c=0.10`, 7.3x slower on `olmicro-1.4b` MLPs; FACTS, "V2 end-to-end `UsuiTrack.step()` benchmark"). Withdraws "the full space at a quarter" above.
+
+## CLOSED -- persistence aim `G_t^T M_{t-1}` and Grassmann geodesic replace the energy aim and twin
+
+PLAN X1, X2, X3, 2026-12-06 (shipped in `a80593d`, SPEC step 4 & "Molegrad"). Same-batch energy tracking (`G_t^T G_t Q`) has expectation `(E[G]^T E[G] + Cov(G)) Q`: batch variance squares into a permanent bias, and sharp valley walls where updates bounce back and forth carry huge gradient energy despite little net progress. On `elsa` 12L pretraining (`r=32`), `twin` locked onto `W`'s Marchenko-Pastur upper edge (`k = 32–37`, `in_Q = 0.85–0.89`, `drift -> 0.04`) while 82–96% of persistent `G_perp` (`cos(G_perp) = 0.52 -> 0.17`, top-8 overlap `0.58–0.62`) sat in `W`'s bulk (FACTS, "X2: Residual persistence, MP edge lock, NS geodesic & moment counter-pull").
+
+Replacing `G^T G Q` with the cross-step persistence aim `A_t = G_o^T M_{t-1}` and stepping `Q` by a fixed Grassmann geodesic angle `TRACKER_ETA = 0.07` rad along `polar(H)` (`H = A_t - Q(Q^T A_t)`, `U_H` re-projected into `Q_perp`, exact `r x r` Gram `G_T` polar, `R_s = retract(Q^T Q_+)` retained for bf16 rounding):
+- **Cancels `Cov(G)` variance bias** (`E[G_t^T M_{t-1}] = E[G]^T E[M_{t-1}]`) and **repels bouncing walls** (signed `<Z_t, M_{t-1}> < 0` steers `Q` off sharp walls into calm persistent bulk directions).
+- **Eliminates `frame_moment` (`Y`) and `frame_moment_span` (`S`)**: `-29.4%` less matrix state VRAM (`42.3` vs `59.9 MiB` on `olmicro-275m`), zero `eigh`, zero power-law or `mprot` knobs (`alpha=0` beat `alpha=1` at every eval on `olmicro-275m` once `M_{t-1}` sat inside `A`).
+- **Makes Molegrad exact and micro-batch accumulation exact**: `X^T (delta M_{t-1})` (right) and `delta^T (X M_{t-1})` (left) compute the exact `G^T M_{t-1}` without forming `G` or taking a token-diagonal approximation, and are linear in `G`.
+- **Measured wins:** On `elsa` 12L (`r=32`), expanded `W`'s MP upper edge from `34/37` to `54/59`, beat `r=96` across steps 200–800, and finished at `.0173–.0175` vs `twin` `.0205`. On `olmicro-275m-base` (1k WSD, Molegrad ON), beat `twin` at `lr=2e-4` on both target (`2.2354` vs `2.2407`) and source (`3.1511` vs `3.1676`) at lower `grad_capture_probe` (`0.624` vs `0.770`), and unlocked 2x LR headroom: at `lr=4e-4` (where `twin` regressed to `2.2435` target / `3.2414` source), the shipped code hit `2.2311` (s1) / `2.2235` (s2) target (`2.2273` mean, `-0.0134` vs `twin 2e-4`) and `3.201–3.206` source.
+
+Withdraws: "the energy aim is the right target", "the aim does not ignore persistence; there is no persistence to ignore", "frames track from the streams: `X` weighted by `delta`'s token norms, and `delta`", "Molegrad's left aim stays `delta` alone", and "the twin" as active tracker design.
+
 ## PARKED at release -- the PLAN of 2026-10-28, verbatim
 
 Open, not closed: these were the live questions when the release was cut, moved

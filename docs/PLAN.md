@@ -116,32 +116,28 @@ against 4.09 s/step (FACTS, "UsuiTrack against a memory-matched LoRA"). Open:
 
 Can the frame's rank evolve faster, and is energy the right thing for it to
 follow? Question, gates, the paper behind it and the candidate reads:
-`docs/topics/subspace-evolution.md`. State (2026-12-05): all 6 Track 1 audit
-shortcuts closed (exact Grassmann `H`, exact `r x r` `G_T`, speed-matched
-`mprot`, Molegrad `h_rms`, noisy-batch check, post-fix probes). Breakthrough on
-X1/X2/X3: the cross-step persistence aim `A = G_t^T M_{t-1}` (exact under
-Molegrad as `X^T (delta M_{t-1})`, linear in `G` so micro-batch accumulation is
-exact, drops `Y`/`S` buffers for ~1/3 less tracked state VRAM) breaks `W`'s MP
-edge lock on `elsa` (`edge k: 34/37 -> 54/59`; `blend80` `.0169`, `pure`
-`lr=3e-2` `.0173` vs `twin` `.0205`) and on `olmicro-275m-base` beats `twin` at
-`lr=2e-4` (`2.2354` vs `2.2407` target, `3.1511` vs `3.1676` source) and opens
-2x LR headroom (`2.2260` at `lr=4e-4` vs `twin` `2.2435`). Open before landing
-in `usuitrack/` (awaiting user review): `persist_pure` vs `blend80`, whether
-`mprot` (`alpha=1`) is still needed with `G_t^T M_{t-1}`, 2nd seed / noisy-batch
-/ `pow05` checks under `G_t^T M_{t-1}`, and `olmicro` `lr > 4e-4` upper bracket.
+`docs/topics/subspace-evolution.md`. State (2026-12-06): **X1, X2, and X3
+closed** (`ARCHIVE.md`, "persistence aim `G_t^T M_{t-1}` and Grassmann geodesic
+replace the energy aim and twin"; shipped in `a80593d`). `G_t^T M_{t-1}`
+cancels `Cov(G)` variance bias, repels overshooting walls, drops `Y`/`S`
+buffers (`-29.4%` matrix state on `olmicro-275m`), makes Molegrad exact
+(`X^T (delta M_{t-1})`) and linear in `G`, beats `twin` on both `elsa` 12L and
+`olmicro-275m-base`, and unlocks 2x LR headroom (`2.2273` 2-seed mean at `4e-4`
+vs `twin` `2.2407`).
 
-- X1. Archetype or detail: where does the gradient's energy lie?
-- X2. Settled or starved: is there persistent gradient outside a settled frame?
-- X3. Is energy the right admission rule?
-- X4. Does aggregate-then-polar reach the paper's wall?
-- X5. Narrow matrices and empty planes (user, 2026-11-16). The full space is built at a quarter of `s`
-  (SPEC "Coordinates"; ARCHIVE, "the full space at a quarter"). Open: which module gets how much step
-  (user). A moment filling `k` of `s` planes steps at `sqrt(k/s)` of `lr` (FACTS, "`relative_step` under
-  `lr` on Anima is AdaLN's empty planes"); a matrix that cannot fill its space has a low-rank gradient
-  and should step less (user). The read: per-module realized step and polar norm on nanodit, which
-  modules fall short of norm 1, with `ada` (4608x768, full at `c = 0.1`) full against tracked. Parked candidate: the unit sized by the
-  polar's own norm in place of `1/sqrt(r)`; it changes only matrices with empty planes (AdaLN about
-  1.5x), and AdaLN's shrink is wanted (user: its gradient is per image, not per token).
+- X4. Does aggregate-then-polar (now with persistence-aimed frame tracking) reach
+  the attention lock-in wall? Needs pretraining on tiny-dit.
+- X5. Narrow matrices and empty planes (user, 2026-11-16). Full space now sits
+  at half of `s` (`FULL_SHARE = 2`; ARCHIVE, "the full space at half"). Open:
+  which module gets how much step (user). A moment filling `k` of `s` planes
+  steps at `sqrt(k/s)` of `lr` (FACTS, "`relative_step` under `lr` on Anima is
+  AdaLN's empty planes"); a matrix that cannot fill its space has a low-rank
+  gradient and should step less (user). The read: per-module realized step and
+  polar norm on nanodit, which modules fall short of norm 1, with `ada`
+  (4608x768) full against tracked. Parked candidate: the unit sized by the
+  polar's own norm in place of `1/sqrt(r)`; it changes only matrices with empty
+  planes (AdaLN about 1.5x), and AdaLN's shrink is wanted (user: its gradient
+  is per image, not per token).
 
 ---
 
