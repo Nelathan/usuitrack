@@ -42,3 +42,27 @@ def test_the_cuda_kernel_lands_where_the_eager_loop_lands(rank, schedule):
         gram = x.mT @ x
         expected = polar.gram_polynomial(gram, schedule)
         torch.testing.assert_close(polar.gram_polynomial(gram.cuda(), schedule).cpu(), expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="TF32 matmul runs on CUDA")
+def test_newton_schulz_matches_ieee_fp32_even_when_tf32_is_enabled():
+    """With global TF32 enabled, `newton_schulz` must still run its Gram and closing
+    product in IEEE fp32: 10-bit TF32 Gram rounding drives small eigenvalues negative
+    on ill-conditioned matrices and gets amplified super-exponentially by the quintic
+    schedule."""
+    torch.manual_seed(0)
+    u1 = torch.randn(4, 5120, 1, device="cuda")
+    w = torch.randn(4, 1, 96, device="cuda")
+    x = u1 @ w + 3e-4 * torch.randn(4, 5120, 96, device="cuda")
+    x = x / x.norm(dim=(-2, -1), keepdim=True)
+    prev = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        expected = polar.newton_schulz(x, frame.FOLLOW_SCHEDULE)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        actual = polar.newton_schulz(x, frame.FOLLOW_SCHEDULE)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        assert torch.linalg.svdvals(actual).max().item() < 1.05
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev

@@ -6,6 +6,7 @@ dependency.
 
 from __future__ import annotations
 
+import contextlib
 import math
 
 import torch
@@ -25,6 +26,25 @@ NEWTON_SCHULZ_COEFFICIENTS = (
 KERNEL_RANK = 96
 
 
+@contextlib.contextmanager
+def ieee_fp32():
+    """Run fp32 CUDA matmuls at full IEEE precision, bypassing 10-bit TF32.
+
+    `gram_polynomial` squares singular values in `X^T X` and amplifies tiny
+    eigenvalues by ~10^3 across the quintic schedule; TF32 rounding (~1e-3)
+    drives small eigenvalues negative and blows up singular values by >10x
+    on ill-conditioned frames or moments.
+    """
+    prev = torch.backends.cuda.matmul.allow_tf32
+    if prev:
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        if prev:
+            torch.backends.cuda.matmul.allow_tf32 = True
+
+
 def newton_schulz(matrix: Tensor, schedule: tuple[tuple[float, float, float], ...] = NEWTON_SCHULZ_COEFFICIENTS) -> Tensor:
     """Approximate polar factor of `matrix`, or of each matrix in a `[b, m, n]` stack, in fp32.
 
@@ -35,7 +55,9 @@ def newton_schulz(matrix: Tensor, schedule: tuple[tuple[float, float, float], ..
     work = matrix.float()
     transposed = work.shape[-2] < work.shape[-1]
     tall = work.mT if transposed else work
-    polar = tall @ gram_polynomial(tall.mT @ tall, schedule)
+    with ieee_fp32():
+        gram = tall.mT @ tall
+        polar = tall @ gram_polynomial(gram, schedule)
     return polar.mT if transposed else polar
 
 
@@ -54,10 +76,11 @@ def gram_polynomial(gram: Tensor, schedule: tuple[tuple[float, float, float], ..
     m = gram * scale.square()
     # With M = C^T G C the iterate's Gram, an iteration is C <- P C, M <- P^2 M:
     # every factor is a polynomial in G, so they commute.
-    for a, b, coefficient in schedule:
-        p = a * eye + b * m + coefficient * (m @ m)
-        c = p @ c
-        m = p @ (p @ m)
+    with ieee_fp32():
+        for a, b, coefficient in schedule:
+            p = a * eye + b * m + coefficient * (m @ m)
+            c = p @ c
+            m = p @ (p @ m)
     return c
 
 
