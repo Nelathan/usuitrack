@@ -51,37 +51,15 @@ default; nothing is planned until an `f` with a reason behind it is written down
 
 ---
 
-## Group R. The first frame and `range_finder`
-
-### R1. Retire `range_finder` in favor of `random` init everywhere?
-
-Under the persistence aim `G_t^T M_{t-1}`, `frame_init="random"` beat `range_finder`
-on `elsa` pretraining (`.0173` vs `.0175`) and tied it within noise on `olmicro-275m`
-finetuning (`9gd2z9v7`: `2.2239` target, `2.1884` p50, `3.1967` source vs `retract1`
-`2.2235 / 2.1963 / 3.1920`; ahead by `-0.0039` at step 200; FACTS "Post-persistence
-component audit"). Retiring `range_finder` removes ~60 lines of autograd fit-hook
-machinery from `molegrad.py` and the one step where Molegrad still forms full `G`.
-Pending user decision (and an Anima/zero-warmup check if desired).
-
----
-
 ## Group S. Subspace gradients
-
-### S1. Accumulation under `release_matrix_grads`
-
-Release frees each gradient in its hook, so it currently takes one backward per step.
-Because both `Z = G_o Q` and the persistence aim `A = G_o^T M_{t-1}` are now **linear
-in `G`** (the old quadratic `G^T G Q` aim is gone), micro-batch accumulation under
-`release_matrix_grads` is mathematically exact by simply summing `Z` and `A` into
-`_pending` (as `Molegrad` already does). Open: whether to wire that sum into `_prepare`
-for non-Linear users on the `G` path.
 
 ### S2. Weight gradients without `G` (molegrad)
 
 Built as `Molegrad` in the package (SPEC, "Molegrad") and the harness default:
 exact `Z` and exact persistence aim `G_o^T M_{t-1}` from `X`, `delta`, and held `M`
-(matching the `G` path across steps and micro-batch accumulation; probes skipped when
-`diagnostics=False` for `+9–13%` faster linear backward). Open:
+(matching the `G` path across steps and micro-batch accumulation; random frames
+and no probes, cutting `molegrad.py` to 168 lines). Closed: S1 (accumulation under
+`release_matrix_grads`, `ARCHIVE.md`). Open:
 
 - Anima's batch under molegrad. Accumulation without offloading beats
   offloading: bs8 x 2 is 8% faster, bs4 x 4 3.5% faster at 2.1 GiB less peak
@@ -133,11 +111,6 @@ The step is launch-bound on small, deep models. Decisions, chapters, baselines a
 FACTS "Blocks take nanodit's `step()` from 140 to about 62 ms") and 6 (the CUDA write); chapter 5's graph
 is dropped; chapter 4, the write in the last backward, is next, its seam shaped around tiny-dit's loop.
 
-- V1. Clip instead of normalize `Z`? Measured under persistence aim (2026-12-06, FACTS
-  "Post-persistence component audit"): `z_raw` slightly trailed `Z / ||Z||_F` on `elsa`
-  after step 200 (`.0180` vs `.0177`) and on `olmicro-275m` tied target (`2.2231` vs `2.2235`)
-  at `+0.010` worse source (`3.2020` vs `3.1920`) with no burst protection; `z_softclip`
-  also trailed (`.0182`) and adds state. Ready to close in favor of `Z / ||Z||_F`.
 - **V2. Rank/full-space/kernel-cap rules (`RANK_CAP`, `FULL_SHARE`, `KERNEL_RANK`):**
   End-to-end `UsuiTrack.step()` benchmarked across `olmicro-275m`, `olmicro-1.4b`, and `nanodit-d768x24`
   (FACTS, "V2 end-to-end `UsuiTrack.step()` benchmark"). Settled: `FULL_SHARE = 2` (full at `r >= s/2`,

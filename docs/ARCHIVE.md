@@ -1225,6 +1225,14 @@ Replacing `G^T G Q` with the cross-step persistence aim `A_t = G_o^T M_{t-1}` an
 
 Withdraws: "the energy aim is the right target", "the aim does not ignore persistence; there is no persistence to ignore", "frames track from the streams: `X` weighted by `delta`'s token norms, and `delta`", "Molegrad's left aim stays `delta` alone", and "the twin" as active tracker design.
 
+## CLOSED -- random frame init retires `range_finder`, Molegrad probes removed, `Z / ||Z||_F` kept, and `release_matrix_grads` accumulates
+
+PLAN R1, S1, V1, 2026-12-06 (`a3ca4ec`, `18a4a34`, and the S1 commit). Four follow-ups settled on top of the persistence-geodesic tracker:
+- **R1 (`range_finder` retired):** Under `G_t^T M_{t-1}`, random orthonormal frames beat `range_finder` on `elsa` pretraining (`.0173` vs `.0175`) and tied within noise on `olmicro-275m` finetuning (`9gd2z9v7`: `2.2239` target, best p50 `2.1884`, source `3.1967` vs `retract1` `2.2235 / 2.1963 / 3.1920`, ahead at steps 200–300). Every tracked matrix now draws a random orthonormal frame at `add_param_group`; `fit`/`range_find`/`sketch`, `frame_init`, and ~60 lines of Molegrad fit hooks are deleted, so Molegrad never forms `G` on any step.
+- **Molegrad probes (`PROBES = 16` / `grad_capture_probe`) removed:** High energy capture is not the tracking target under persistence + Muon, and the noisy 16-probe sketch cost `+9–13%` linear backward time on diagnostic runs. Non-finite detection stays intact via pre-sanitized `||Z||`.
+- **V1 (`Z / ||Z||_F` kept):** Unnormalized `Z` (`z_raw`) slightly trailed `Z / ||Z||_F` on `elsa` after step 200 (`.0180` vs `.0177`) and on `olmicro-275m` (`z6sfiqq5`) tied target (`2.2231` vs `2.2235`) at `+0.010` worse source (`3.2020` vs `3.1920`) without burst protection; `z_softclip` also trailed (`.0182`) and added state.
+- **S1 (`release_matrix_grads` accumulation):** With `Z = G_o Q` and `A = G_o^T M_{t-1}` both linear in `G`, multiple micro-batch backwards under `release_matrix_grads=True` accumulate directly into pending buffers identically to summing `G`.
+
 ## PARKED at release -- the PLAN of 2026-10-28, verbatim
 
 Open, not closed: these were the live questions when the release was cut, moved
