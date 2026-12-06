@@ -129,13 +129,17 @@ matrix_opt = UsuiTrack(matrix_params, lr=1e-4)
 Molegrad(model, matrix_opt)  # after the model's device and dtype and the optimizer
 ```
 
-The loop is unchanged; `step()` collects the projections. `Molegrad` wraps only
-**subspace-tracked** plain `nn.Linear` weights (their weights have no `.grad`);
-full-space matrices (narrow `nn.Linear`s or full-space 3D stacks such as grouped
-convs) have no subspace to project into and stay on standard PyTorch autograd.
-`nn.Embedding` lookup tables and tracked non-`Linear` weights (including tracked
-3D stacks) are refused with the reason. `docs/SPEC.md`, "Molegrad", has the
-contract.
+The loop is unchanged; `step()` collects the projections. `Molegrad` automatically
+wraps **subspace-tracked** plain `nn.Linear`, `StackedLinear` (shared-input 3D
+stacks `[k, out, in]`, e.g. QKV or SwiGLU gate/up), and `GroupedLinear` (ragged
+MoE experts via `F.grouped_mm`); for existing models with raw 3D `nn.Parameter`s
+whose `state_dict` keys must stay intact, pass `custom=[...]` and call
+`mole.stacked_linear(x, weight, bias)` or `mole.grouped_linear(x, weight, offs)`.
+Full-space matrices (narrow projections or full-space 3D stacks such as grouped
+convs) stay on standard PyTorch autograd. `nn.Embedding` lookup tables,
+`StackedLinear.bias` (which is 2D `[k, out]` and belongs in the fallback
+optimizer), and unbound tracked non-`Linear` weights are refused with the
+reason. `docs/SPEC.md`, "Molegrad", has the contract.
 
 See [`examples/`](examples) for a plain-PyTorch loop, an HF `Trainer`
 integration, and a full-finetune run through Unsloth's `FastModel` loader

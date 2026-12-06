@@ -125,6 +125,19 @@ Per-shape isolation (`bmm` at `r >= 128`):
 - **Gram polar kernel** (`usuitrack/gram.py`, `r <= 96`) took `nanodit` `step()` from `39 -> 29 ms`.
 - **Fused `StochasticAdamW`** (`usuitrack/adamw.py`, 70 tensors / 0.15M elems) took fallback `step()` from **`12.2 -> 0.5 ms`** (`11.67 -> 0.31 ms` isolated).
 
+### 3D-stack Molegrad backward microbench (`StackedLinear` & `GroupedLinear`, 2026-12-06)
+
+RTX 4070 SUPER, `torch 2.14.1+cu132`, bf16, full backward (`grad_x + Z + A`) against forming `G` + `project_and_aim`:
+
+| pattern | shape | `G` path | Molegrad | speedup | grad buffer (`G -> Z+A`) |
+|---|---|---:|---:|---:|---|
+| `GroupedLinear` (MoE) | `E=8, T=8192, [2048x1024], r=64` | 1.315 ms | **1.102 ms** | 1.19x | `33.6 -> 3.1 MB` (`10.7x`) |
+| `GroupedLinear` (MoE) | `E=16, T=8192, [2048x1024], r=64` | 1.733 ms | **1.309 ms** | 1.32x | `67.1 -> 6.3 MB` (`10.7x`) |
+| `GroupedLinear` (MoE) | `E=64, T=16384, [1024x1024], r=64` | 2.727 ms | 3.005 ms | 0.91x | `134.2 -> 16.8 MB` (`8.0x`) |
+| `StackedLinear` (QKV) | `k=3, T=8192, [1024x1024], r=64` | 1.512 ms | **1.132 ms** | 1.34x | — |
+| `StackedLinear` (QKV) | `k=3, T=8192, [2048x2048], r=96` | 5.840 ms | **3.798 ms** | 1.54x | — |
+| `StackedLinear` (GateUp) | `k=2, T=8192, [4096x1024], r=96` | 3.969 ms | **2.842 ms** | 1.40x | — |
+
 ---
 
 ## LFM3-1.7B reference numbers

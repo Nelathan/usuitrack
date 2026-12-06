@@ -515,16 +515,31 @@ sum in another order, so fp32 results agree to about `1e-5` relative, not bitwis
 
 ## Molegrad
 
-`Molegrad(model, optimizer)` is an opt-in path for **subspace-tracked** matrices
-that never forms `G`. Every tracked (`not full`) matrix must be the weight of a
-plain `nn.Linear`, bias allowed; the weight is frozen for autograd, so no `dW`
-GEMM runs. Full-space matrices (narrow `nn.Linear`s and full-space 3D stacks
-such as grouped convs) have no subspace to project into and are left unwrapped
-on standard PyTorch autograd. `nn.Embedding` lookup tables are always refused,
-even when their shape would fall into the full space. With `X:[T,n]` the
-Linear's input and `delta:[T,m]` the gradient at its output, `G = delta^T X`,
-and each tracked Linear's backward returns, as gradients of storage-free leaves,
-what phase one would have read from `G`:
+`Molegrad(model, optimizer, *, custom=())` is an opt-in path for **subspace-tracked**
+matrices that never forms `G`. Every tracked (`not full`) matrix must be either:
+
+- the weight of a plain `nn.Linear` (bias allowed),
+- the weight of a plain `StackedLinear(k, in, out, bias=True)` — `k` independent
+  linear maps over one shared input (`[..., in] -> [..., k, out]`, e.g. fused
+  QKV or SwiGLU gate/up; its 2D `[k, out]` bias goes to the fallback optimizer),
+- the weight of a plain `GroupedLinear(E, in, out)` — `E` independent linear
+  maps over ragged token groups via `F.grouped_mm` (`[T, in], offs:[E] -> [T, out]`,
+  e.g. MoE experts; no bias, matching PyTorch's differentiable `grouped_mm`), or
+- a raw 3D `[k, out, in]` `nn.Parameter` listed in `custom=` and invoked through
+  `mole.stacked_linear(x, weight, bias=None)` or `mole.grouped_linear(x, weight, offs)`
+  (for retrofitting existing models without changing `state_dict` keys).
+
+Every tracked weight is frozen for autograd, so no `dW` GEMM runs. Full-space
+matrices (narrow `nn.Linear`s, narrow `StackedLinear`/`GroupedLinear`s, and
+full-space 3D stacks such as grouped convs) have no subspace to project into
+and are left unwrapped on standard PyTorch autograd (functional calls on
+full-space parameters automatically dispatch to plain autograd). `nn.Embedding`
+lookup tables and `StackedLinear.bias` are always refused. With `X:[T,n]` the
+layer's input and `delta:[T,m]` the gradient at its output, `G = delta^T X`,
+and each tracked layer's backward returns, as gradients of storage-free leaves
+(with leading dimension `k` for 3D stacks, computed via batched `bmm` for
+`StackedLinear` and `F.grouped_mm` for `GroupedLinear`), what phase one would
+have read from `G`:
 
 | | right | left |
 |---|---|---|
@@ -549,16 +564,18 @@ every load. `step()` collects the leaves itself; a closure would run its backwar
 after that, so it raises. `zero_grad()` and a load drop leaves no step
 consumed, with the same warning as pending work.
 
-No `weight.grad` ever exists for a subspace-tracked Linear: gradient clipping,
+No `weight.grad` ever exists for a subspace-tracked layer: gradient clipping,
 `GradScaler`, gradient-norm logging and anything else that reads it see only
-unwrapped full-space and fallback parameters. A tracked weight used outside its Linear, as a
-functional call, gets no gradient there and is not detected. The leaves are
-placed with the weights when it is built, so the model has its device and
+unwrapped full-space and fallback parameters. A tracked weight used outside its
+module (or a `custom=` weight used outside `mole.stacked_linear` /
+`mole.grouped_linear`) gets no gradient there and is not detected. The leaves
+are placed with the weights when it is built, so the model has its device and
 dtype by then. Refused with the reason, rather than trained wrong: an
-`nn.Embedding` (lookup table, even in the full space), a tracked Linear
+`nn.Embedding` (lookup table, even in the full space), `StackedLinear.bias` in
+the matrix optimizer, a tracked `Linear` / `StackedLinear` / `GroupedLinear`
 subclass (its own forward would be replaced), a weight shared with another
-module, a tracked matrix that is not a Linear's weight, and
-more than one process (the leaves are not all-reduced).
+module, a tracked matrix that is not a supported module's weight or bound via
+`custom=`, and more than one process (the leaves are not all-reduced).
 
 ## Parameter eligibility
 

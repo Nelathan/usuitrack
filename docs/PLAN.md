@@ -56,20 +56,17 @@ default; nothing is planned until an `f` with a reason behind it is written down
 Built as `Molegrad` in the package (SPEC, "Molegrad") and the harness default:
 exact `Z` and exact persistence aim `G_o^T M_{t-1}` from `X`, `delta`, and held `M`
 (matching the `G` path across steps and micro-batch accumulation; random frames
-and no probes, cutting `molegrad.py` to 183 lines). Closed: S1 (accumulation under
-`release_matrix_grads`, `ARCHIVE.md`). Open:
+and no probes). Supports 2D `nn.Linear` plus 3D `[k, out, in]` stacks via
+`StackedLinear` (shared-input QKV / SwiGLU), `GroupedLinear` (ragged MoE via
+`F.grouped_mm`), and `custom=` functional bindings (`mole.stacked_linear` /
+`mole.grouped_linear`). Closed: S1 (accumulation under `release_matrix_grads`,
+`ARCHIVE.md`). Open:
 
 - Anima's batch under molegrad. Accumulation without offloading beats
   offloading: bs8 x 2 is 8% faster, bs4 x 4 3.5% faster at 2.1 GiB less peak
   (FACTS, "Accumulation beats offloading on Anima"). Open: whether bs4 x 4's
   headroom buys a larger batch, and whether the nesting goes from `anima.py`
   for the `G` path too.
-- **Tracked 3D stacks (e.g. MoE experts `[E, out, in]`) under Molegrad:** `UsuiTrack`
-  accepts contiguous 3D `[k, m, n]` stacks, and `Molegrad` leaves full-space
-  3D stacks (e.g. grouped convs) on autograd while refusing tracked 3D stacks.
-  Large MoE expert stacks are where skipping `G` saves the most wall-time; open:
-  a clean forward/backward interface (`StackedLinear` or batched/grouped matmul
-  hook) so `Molegrad` can project tracked 3D stacks too.
 
 ---
 
