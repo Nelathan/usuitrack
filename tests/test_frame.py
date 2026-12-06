@@ -15,22 +15,15 @@ def _horizontal_tangent(q: torch.Tensor) -> torch.Tensor:
     return tangent - q @ (q.mT @ tangent)
 
 
-def test_fit_is_orthonormal_and_deterministic_on_zero():
-    q = frame.fit(torch.randn(ROWS, COLS), RANK)
-    assert tuple(q.shape) == (COLS, RANK)
-    torch.testing.assert_close(q.mT @ q, torch.eye(RANK), atol=1e-5, rtol=0)
-    zero = torch.zeros(ROWS, COLS)
-    torch.testing.assert_close(frame.fit(zero, RANK), frame.fit(zero, RANK), rtol=0, atol=0)
-
-
-def test_fitting_leaves_the_training_random_stream_alone():
-    """The fit draws from its own generator, so a run's batches and dropout do
-    not depend on when its matrices fit (SPEC step 2)."""
-    gradient = torch.randn(ROWS, COLS)
+def test_draw_is_orthonormal_and_leaves_training_random_stream_alone():
+    """Random frames come from a private generator, so training's random stream never shifts."""
     torch.manual_seed(0)
     untouched = torch.rand(4)
     torch.manual_seed(0)
-    frame.fit(gradient, RANK)
+    gen = torch.Generator().manual_seed(0)
+    q = frame.draw(COLS, RANK, gen, torch.float32)
+    assert tuple(q.shape) == (COLS, RANK)
+    torch.testing.assert_close(q.mT @ q, torch.eye(RANK), atol=1e-5, rtol=0)
     assert torch.equal(torch.rand(4), untouched)
 
 
@@ -39,7 +32,7 @@ def test_follow_is_blind_to_the_aims_scale():
     of tiny entries (a matrix behind a gate still near zero) turns the frame
     like any other."""
     torch.manual_seed(0)
-    q = frame.fit(torch.randn(ROWS, COLS), RANK)
+    q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
     gradient = torch.randn(ROWS, COLS)
     moment = torch.randn(ROWS, RANK)
     _projected, aim = frame.project_and_aim(gradient, q, moment)
@@ -50,29 +43,16 @@ def test_follow_is_blind_to_the_aims_scale():
     torch.testing.assert_close(frame.follow(q, huge).frame, ref, rtol=1e-4, atol=1e-5)
 
 
-def test_a_fitted_frame_is_a_fixed_point_of_its_own_gradient():
-    """A frame fitted on `G` is the leading eigenspace of `G^T G` where the
-    gradient determines one, so `G^T (G Q)` lands inside it and the frame holds:
-    the tracker stops when the gradient's principal subspace stops moving."""
+def test_a_frame_spanning_a_low_rank_gradient_is_a_fixed_point():
+    """When `G` lies wholly inside `Q`, `G^T (G Q)` lands inside `Q` and the frame holds."""
     torch.manual_seed(0)
-    gradient = torch.randn(ROWS, RANK) @ torch.randn(RANK, COLS)
-    q = frame.fit(gradient, RANK)
+    q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
+    gradient = torch.randn(ROWS, RANK) @ q.mT
     projected, aim = frame.project_and_aim(gradient, q, gradient @ q)
     assert projected.shape == (ROWS, RANK)
     moved = frame.follow(q, aim)
     assert float((moved.frame - q @ (q.mT @ moved.frame)).norm()) < 1e-4
     torch.testing.assert_close(moved.frame, q, atol=1e-3, rtol=0)
-
-
-def test_a_gradient_of_lower_rank_than_the_frame_lies_wholly_inside_it():
-    """A zero-initialized model hands its upstream matrices a first gradient of
-    rank far below the frame's, nearly rank one (SPEC step 2); the fit holds
-    all of it, and the planes it does not span are still orthonormal."""
-    torch.manual_seed(0)
-    gradient = 1e3 * torch.randn(ROWS, 1) @ torch.randn(1, COLS) + torch.randn(ROWS, 2) @ torch.randn(2, COLS)
-    q = frame.fit(gradient, RANK)
-    torch.testing.assert_close(q.mT @ q, torch.eye(RANK), atol=1e-5, rtol=0)
-    assert float((gradient - gradient @ q @ q.mT).norm() / gradient.norm()) < 1e-4  # the fp32 Gram squares the tail's 1e-3
 
 
 def test_the_followed_frame_is_orthonormal_however_far_the_moment_has_grown():

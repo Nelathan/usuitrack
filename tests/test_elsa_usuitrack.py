@@ -28,7 +28,7 @@ def test_elsa_works_with_usuitrack_and_molegrad_either_order(attach_before_moleg
     # d=256 so rank_fraction=0.05 -> r=32 < 256/4 (genuinely subspace-tracked under Molegrad).
     blk = _TinyBlock(d=256)
     mats = [blk.up.weight, blk.out.weight]
-    opt = UsuiTrack([{"params": mats, "frame_init": "random"}], lr=1e-3, rank_fraction=0.05, side="right")
+    opt = UsuiTrack([{"params": mats}], lr=1e-3, rank_fraction=0.05, side="right")
 
     if attach_before_molegrad:
         elsa = Elsa.attach(blk, names=["out"], k=8, lam=0.2, accum_steps=2, diagnostics=True)
@@ -61,7 +61,7 @@ def test_elsa_molegrad_cuda_bf16_checkpoint_compile(revival):
     torch.manual_seed(0)
     blk = _TinyBlock(d=256).to(device="cuda", dtype=torch.bfloat16)
     mats = [blk.up.weight, blk.out.weight]
-    opt = UsuiTrack([{"params": mats, "frame_init": "random"}], lr=1e-3, rank_fraction=0.05, side="right")
+    opt = UsuiTrack([{"params": mats}], lr=1e-3, rank_fraction=0.05, side="right")
     mole = Molegrad(blk, opt)
     elsa = Elsa.attach(blk, names=["out"], k=8, lam=0.0, accum_steps=2, revival=revival, diagnostics=True)
     compiled_blk = torch.compile(blk, fullgraph=True)

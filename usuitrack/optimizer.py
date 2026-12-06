@@ -27,10 +27,6 @@ TRACKER_ETA = 0.07
 # by the matrix's shape alone.
 STEP_RULES = ("trust", "fixed")
 
-# Where a param group's frames start (SPEC step 2): a range finder on the first
-# gradient, or drawn at random when the group is added.
-FRAME_INITS = ("range_finder", "random")
-
 # A block's transient cap (SPEC "Blocks"): same-shaped matrices step together
 # until their batched work would pass it. Its trade of launches against peak on
 # nanodit: FACTS on `lab`, "The CUDA write takes"; as a peak on Anima, unmeasured.
@@ -48,7 +44,7 @@ class Prepared:
     projected_norm: Tensor
     """`||Z||_F`, fp32, of the sanitized `Z`: taken once, for the blend and the reads."""
     aim: Tensor | None
-    """The persistence action `G^T M` `[d, r]`, fp32; `None` on the step that fits the frame."""
+    """The persistence action `G^T M` `[d, r]`, fp32; `None` in the full space."""
     raw_norm: Tensor
     """`||G||_F` before sanitizing, fp32: non-finite iff the gradient was."""
     probed: bool = False
@@ -140,11 +136,8 @@ class UsuiTrack(Optimizer):
     instead, so a zero-initialized matrix moves (SPEC step 8); a zero matrix under
     `"trust"` would never move and is refused.
 
-    A param group's `frame_init` is `"range_finder"` (default): each frame is
-    fitted to its matrix's first gradient. `"random"` draws the frames when the
-    group is added, on each param's device, so the model is placed first; it is
-    for pretraining from a zero-initialized output, whose first gradients carry
-    no subspace (SPEC step 2).
+    Each tracked matrix draws a random orthonormal frame on its device when its
+    group is added, so place the model first (SPEC step 2).
 
     A param group's `norm_bounds` is `(low, high)`, absolute Frobenius norms
     for each `[m, n]` matrix (per slice for a 3D `[k, m, n]` stack), either side
@@ -186,7 +179,7 @@ class UsuiTrack(Optimizer):
                 optimizer._prepare(param)
 
         self._release_hook = release
-        defaults = dict(lr=lr, beta=beta, weight_decay=weight_decay, rank_fraction=rank_fraction, side=side, step_rule="trust", frame_init="range_finder", norm_bounds=(None, None))
+        defaults = dict(lr=lr, beta=beta, weight_decay=weight_decay, rank_fraction=rank_fraction, side=side, step_rule="trust", norm_bounds=(None, None))
         super().__init__(params, defaults)
         self.register_load_state_dict_post_hook(self._after_load, prepend=True)
 
@@ -204,19 +197,17 @@ class UsuiTrack(Optimizer):
             problem = f"side {group['side']!r}, not one of {frame.SIDES}"
         if group["step_rule"] not in STEP_RULES:
             problem = f"step_rule {group['step_rule']!r}, not one of {STEP_RULES}"
-        if group["frame_init"] not in FRAME_INITS:
-            problem = f"frame_init {group['frame_init']!r}, not one of {FRAME_INITS}"
         if not _valid_bounds(group["norm_bounds"]):
             problem = f"norm_bounds {group['norm_bounds']!r}, not (low, high) with each positive or None and low <= high"
         if problem is None and group["step_rule"] == "trust" and _holds_a_zero_matrix(group["params"]):
             problem = "a zero matrix under step_rule 'trust', which never moves; 'fixed' moves it"
         if problem is not None:
             self.param_groups.pop()
-            raise ValueError(f"UsuiTrack takes 2D matrix (or stacked 3D) parameters with a valid side, step_rule, frame_init and norm_bounds; got {problem}")
+            raise ValueError(f"UsuiTrack takes 2D matrix (or stacked 3D) parameters with a valid side, step_rule and norm_bounds; got {problem}")
         group["norm_bounds"] = tuple(group["norm_bounds"])
         for param in group["params"]:
             self._group_of[param] = group
-            if group["frame_init"] == "random" and not self._is_full(param, group):
+            if not param.is_meta and not self._is_full(param, group):
                 self._hold_frame(param, self._draw_frame(param, group))
             if self.release_matrix_grads and param.requires_grad:
                 param.register_post_accumulate_grad_hook(self._release_hook)
@@ -293,7 +284,7 @@ class UsuiTrack(Optimizer):
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
-        self._settings = [(group["step_rule"], group["frame_init"], group["norm_bounds"]) for group in self.param_groups]
+        self._settings = [(group["step_rule"], group["norm_bounds"]) for group in self.param_groups]
         try:
             super().load_state_dict(state_dict)
         finally:
@@ -301,12 +292,12 @@ class UsuiTrack(Optimizer):
 
     def _after_load(self, _optimizer: Optimizer) -> None:
         self._pending.clear()
-        # A checkpoint from before `step_rule` or `frame_init` carries groups without them; they keep the ones configured.
+        # A checkpoint from before `step_rule` carries groups without it; retired `frame_init` is dropped.
         # The bounds are always the configured ones: a checkpoint from before they were absolute holds
         # multiples of a matrix's first norm under the same key.
-        for group, (rule, init, bounds) in zip(self.param_groups, self._settings, strict=True):
+        for group, (rule, bounds) in zip(self.param_groups, self._settings, strict=True):
             group.setdefault("step_rule", rule)
-            group.setdefault("frame_init", init)
+            group.pop("frame_init", None)
             group["norm_bounds"] = bounds
         # torch rebuilds the group dicts, so re-point the index at the live ones.
         self._group_of = {param: group for group in self.param_groups for param in group["params"]}
@@ -328,10 +319,10 @@ class UsuiTrack(Optimizer):
                 else:
                     self._bind_state(param)
                 self.state[param]["moment"].copy_(loaded["moment"])
-        # A param the checkpoint holds no state for gets its drawn frame back, so it does not fit one.
+        # A tracked param the checkpoint holds no state for gets a fresh random frame.
         for group in self.param_groups:
             for param in group["params"]:
-                if group["frame_init"] == "random" and "frame" not in self.state[param] and not self._is_full(param, group):
+                if "frame" not in self.state[param] and not self._is_full(param, group):
                     self._hold_frame(param, self._draw_frame(param, group))
 
     def zero_grad(self, set_to_none: bool = True) -> None:
@@ -377,9 +368,6 @@ class UsuiTrack(Optimizer):
         if frame.is_full(shape, rank):
             # No frame: `Z` is the oriented gradient, and there is no aim to follow.
             projected, aim = grad, None
-        elif "frame" not in state:
-            held = self._hold_frame(param, frame.fit(grad, rank))
-            projected, aim = grad @ held, None
         else:
             projected, aim = frame.project_and_aim(grad, state["frame"], state["moment"])
         self._pending[param] = Prepared(projected, torch.linalg.vector_norm(projected, dim=(-2, -1), dtype=torch.float32), aim, raw_norm)
@@ -392,9 +380,7 @@ class UsuiTrack(Optimizer):
             with torch.enable_grad():
                 loss = closure()
         for group in self.param_groups:
-            # A block steps in one batched call per kind of phase-one work: the
-            # matrices that fitted their frame this step hold it still.
-            parts: dict[tuple[Block, bool, bool], list[tuple[int, int, Prepared]]] = {}
+            parts: dict[tuple[Block, bool], list[tuple[int, int, Prepared]]] = {}
             for param in group["params"]:
                 if param.grad is not None:
                     self._prepare(param)
@@ -403,8 +389,8 @@ class UsuiTrack(Optimizer):
                     if "moment" not in self.state[param]:
                         self._bind_state(param)
                     block, start, count = self._block_of[param]
-                    parts.setdefault((block, prepared.aim is None, prepared.probed), []).append((start, count, prepared))
-            for (block, _fitted, _probed), entries in parts.items():
+                    parts.setdefault((block, prepared.probed), []).append((start, count, prepared))
+            for (block, _probed), entries in parts.items():
                 self._step_block(group, block, entries)
         if self.diagnostics is not None:
             self.diagnostics.step_end()

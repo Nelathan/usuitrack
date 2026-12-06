@@ -104,8 +104,7 @@ accuracy, it corrupts the tracked frame for every step after it.
 ```text
 raw gradient G
   -> sanitize
-  -> range-finder initialization on the first gradient, or a random frame
-  -> held-frame projected gradient Z = G_o Q
+  -> held-frame projected gradient Z = G_o Q (Q initialized randomly at group build)
   -> persistence aim A = G_o^T M_{t-1}
   -> release full gradient; retain rank-sized pending work
   -> unit Frobenius norm Z/||Z||_F
@@ -140,38 +139,15 @@ weight like every other step. Pinned by `test_the_update_is_invariant_to_gradien
 ### 2. Initialize the frame
 
 A matrix in its full space has no frame and skips this step ("Coordinates").
-Normalize `A = G_o / ||G_o||_F` and form the side Gram `K = A^T A`. `Q` is a
-randomized range finder's frame on its leading `r`-dim eigenspace, with one power
-step: `Q = qr(K qr(K Omega).Q).Q`, `Omega` an `[n,r]` Gaussian drawn from a fixed
-seed by a private generator, so the fit is a function of the gradient alone and
-the training run's random stream never moves. A gradient of rank at most `r`
-lies wholly in `Q`; past that, `Q` holds the leading eigenspace approximately,
-the shortfall growing as the spectrum flattens beyond `r`. No eigendecomposition
-runs, so a Gram whose eigenvalues fall below fp32 resolution a few hundred deep
--- a nearly rank-one gradient, as a zero-initialized model's upstream matrices
-see first -- fits like any other. The frame needs the leading eigenspace, not
-its eigenbasis, and not exactly: the tracker moves it from the next step on.
-The fitting step moves no frame; the moment and weight step as usual.
-
-**The fit takes the first gradient as it is.** A gradient that is exactly zero
-after step 1's sanitizing, which includes one that was entirely non-finite, has
-no leading eigenspace, and the range finder returns an arbitrary orthonormal
-frame from it (the QR of zero); its `Z` is zero, so the moment holds and the
-weight holds but for its decay, and the tracker moves the frame from the next
-step on. The fit reads nothing back to the host. Molegrad draws the sketch when it
-binds, so its fit traces inside a compiled backward; the optimizer's own fit draws
-the sketch at the fit and runs eager. Molegrad's once-per-matrix check that the fit
-is the first backward is the one read it keeps. A model trained
-from a zero-initialized output (adaLN-zero) sees exactly such gradients upstream
-until the output moves, and gains nothing from a fit: its param groups take
-`"frame_init": "random"`, which draws each frame when the group is added, on the param's device, as the
-QR of an `[n,r]` Gaussian from a private generator seeded once per optimizer and
-device, so the draws follow the param order and the training run's random stream
-never moves. The frame then tracks from step one; a matrix whose gradient
-is still zero has a zero aim, and its frame holds.
-`frame_init="range_finder"`, the default, is meant for finetuning, where the first gradient
-already carries the subspace and a short run needs the frame on it from step one
-(unmeasured).
+Every tracked matrix draws its initial frame `Q` when its param group is added,
+on the parameter's device (so place the model before building the optimizer), as
+the QR of an `[n, r]` Gaussian from a private generator seeded once per
+optimizer and device. The draws follow parameter order and never shift the
+training run's random stream. On the first nonzero step, `M_0 = 0`, so `A_1 = 0`
+holds the frame still while step 5 populates `M_1`; the frame tracks from the
+next nonzero step on. No first-step full-gradient range finder runs, so
+Molegrad never materializes `G` on any step, and zero-initialized or
+non-finite early gradients need no special case.
 
 ### 3. Project in the held frame
 
@@ -182,7 +158,7 @@ $$Z_t=\Pi_{Q_t}(G_t).$$
 ### 4. Track with the persistence aim and a Grassmann geodesic
 
 A matrix in its full space has no frame to move and skips this step and step 6.
-On every step after the fit, form the cross-step persistence aim from the
+Form the cross-step persistence aim from the
 current gradient and the previous step's held moment `M_{t-1}: [p, r]`:
 
 $$A_t = G_o^\top M_{t-1}\in\mathbb R^{d\times r}.$$
@@ -257,8 +233,8 @@ vocab layers): any plane where `U_H` is zero has eigenvalue `1` in `G_T` and
 holds still at `Q`. No eigendecomposition runs and nothing is read back to the host.
 
 The frame is stored round-to-nearest; stochastic rounding measured `sqrt(2)`
-more in-span rotation. On a first step from a zero moment (`frame_init="random"`
-or upstream of a zero-initialized output), `A_t = 0` holds the frame still while
+more in-span rotation. On a first step from a zero moment (`M_0 = 0`, or
+upstream of a zero-initialized output), `A_t = 0` holds the frame still while
 step 5 populates `M_t`, and the frame moves from the next nonzero step on. A
 matrix with no gradient on a step is skipped: its frame, moment and weight hold.
 
@@ -610,15 +586,10 @@ published as `grad_capture_probe`, never as `grad_capture`: it can read above 1.
 Like step 1's norm it is telemetry and the non-finite flag, and applied to
 nothing. All leaves are token sums, so micro-batches accumulate exactly.
 
-A matrix with no frame fits it in its first backward, formed and freed inside
-the backward; under accumulation that is the first micro-batch's gradient, not
-the step's, sanitized as in step 1. A held frame is read by the backward, not saved
-at the forward, so a frame moved in place between the two is the one `Z` is taken in,
-checkpointed or not. The range finder's Gaussian is drawn when
-the waiting basis is bound, outside the backward, so a compiled backward traces
-the fit whole. The fitting step has no aim. The
-frame lives only in optimizer state, which the modules read again after every
-load. `step()` collects the leaves itself; a closure would run its backward
+A held frame is read by the backward, not saved at the forward, so a frame moved
+in place between the two is the one `Z` is taken in, checkpointed or not. The
+frame and moment live only in optimizer state, which the modules read again after
+every load. `step()` collects the leaves itself; a closure would run its backward
 after that, so it raises. `zero_grad()` and a load drop leaves no step
 consumed, with the same warning as pending work.
 
@@ -630,8 +601,7 @@ placed with the weights when it is built, so the model has its device and
 dtype by then. Refused with the reason, rather than trained wrong: an
 `nn.Embedding` (lookup table, even in the full space), a tracked Linear
 subclass (its own forward would be replaced), a weight shared with another
-module, a tracked matrix that is not a Linear's weight, a Linear called more
-than once in the backward that fits its frame (each call fits its own), and
+module, a tracked matrix that is not a Linear's weight, and
 more than one process (the leaves are not all-reduced).
 
 ## Parameter eligibility
@@ -736,9 +706,10 @@ These choices define the current design; they are redesignable.
    or second basis.
 2. **The input side by default, overridable:** one rule for every matrix; a
    param group sets `side` where the architecture knows better.
-3. **Side-Gram range-finder initialization:** fits the one-sided target's
-   leading eigenspace in fp32 from the sanitized gradient, with no
-   eigendecomposition to fail on a nearly rank-one Gram.
+3. **Random orthonormal frame initialization:** every tracked matrix draws its
+   frame on its device when its group is added, so Molegrad never forms `G` on
+   any step and the persistence aim aligns the frame without step-0 variance
+   lock-in.
 4. **Persistence aim with a Grassmann geodesic:** the frame turns by `eta = 0.07`
    rad along `polar(H)` of the cross-step persistence aim `A_t = G_o^T M_{t-1}`,
    canceling `Cov(G)` variance bias, repelling overshooting walls, requiring no

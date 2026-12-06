@@ -171,7 +171,7 @@ def run_arm(args: argparse.Namespace) -> dict:
         mat = [p for n, p in model.named_parameters() if p.ndim == 2 and "tok" not in n and "pos" not in n and "head" not in n]
         fb = [p for p in model.parameters() if not any(p is q for q in mat)]
         usui_opt = UsuiTrack(
-            [{"params": mat, "frame_init": args.frame_init}],
+            [{"params": mat}],
             lr=args.lr,
             beta=args.beta,
             weight_decay=args.wd,
@@ -313,7 +313,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fallback-lr", type=float, default=1e-3)
     p.add_argument("--fallback-wd", type=float, default=1.0)
     p.add_argument("--rank-fraction", type=float, default=0.05)
-    p.add_argument("--frame-init", choices=("random", "range_finder"), default="random")
     p.add_argument("--method", choices=("none", "exact", "emeans"), default="none")
     p.add_argument("--space", choices=("full", "subspace"), default="subspace")
     p.add_argument("--site", choices=("out", "fc1", "qkv", "fc2"), default="out")

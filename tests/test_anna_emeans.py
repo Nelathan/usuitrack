@@ -151,7 +151,7 @@ def test_subspace_regularizer_wires_cleanly_with_usuitrack_and_molegrad():
     # d=256 so rank_fraction=0.05 -> r=32 < 256/4=64 (truly subspace-tracked!).
     model = nn.Sequential(nn.Linear(256, 256, bias=False), nn.GELU(), nn.Linear(256, 256, bias=False))
     opt = UsuiTrack(
-        [{"params": list(model.parameters()), "frame_init": "random"}],
+        [{"params": list(model.parameters())}],
         lr=1e-3,
         rank_fraction=0.05,
         side="right",

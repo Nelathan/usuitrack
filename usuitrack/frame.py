@@ -62,37 +62,9 @@ def rank(shape: torch.Size, rank_fraction: float) -> int:
     return short if FULL_SHARE * wanted >= short else wanted
 
 
-def fit(grad: Tensor, rank: int) -> Tensor:
-    """A `rank`-dim orthonormal frame approximating the leading eigenspace of the side Gram `G^T G`, in
-    `grad`'s dtype: `range_find` on the fixed `sketch` (SPEC step 2); per matrix of a `[k, m, n]` stack too."""
-
-    return range_find(grad, sketch(grad.shape[-1], rank, grad.device))
-
-
-def sketch(length: int, rank: int, device: torch.device) -> Tensor:
-    """The range finder's Gaussian test matrix `[length, rank]`, fp32, from a fixed seed: the fit is then a
-    function of the gradient alone, and training's random stream never shifts."""
-
-    generator = torch.Generator(device).manual_seed(0)
-    return torch.randn(length, rank, device=device, dtype=torch.float32, generator=generator)
-
-
-def range_find(grad: Tensor, test: Tensor) -> Tensor:
-    """The frame `fit` returns, from a drawn `sketch`: a random range finder with one power step. No
-    eigendecomposition, so nothing to fail on a nearly rank-one Gram, and nothing a compiled backward cannot
-    trace; a zero `grad` gives an arbitrary orthonormal frame (QR of zero)."""
-
-    work = grad.float()
-    work = work / torch.linalg.vector_norm(work, dim=(-2, -1), keepdim=True).clamp_min(1e-12)
-    gram = work.mT @ work
-    q = torch.linalg.qr(gram @ test).Q
-    q = torch.linalg.qr(gram @ q).Q
-    return q.to(grad.dtype).contiguous()
-
-
 def draw(length: int, rank: int, generator: torch.Generator, dtype: torch.dtype) -> Tensor:
     """A random `rank`-dim orthonormal frame on a side of `length`, in `dtype`: the QR of a Gaussian draw from
-    `generator`, for a matrix whose first gradients carry no subspace to fit (SPEC step 2, `frame_init`)."""
+    `generator` (SPEC step 2)."""
 
     gaussian = torch.randn(length, rank, device=generator.device, dtype=torch.float32, generator=generator)
     return torch.linalg.qr(gaussian).Q.to(dtype).contiguous()

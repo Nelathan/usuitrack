@@ -115,7 +115,7 @@ def test_a_narrow_linear_stays_on_autograd_and_steps_as_the_g_path(compiled):
         assert set(optimizer.state[weight]) == {"moment"}
 
 
-def test_under_accumulation_the_first_micro_batch_fits_the_frame():
+def test_under_accumulation_the_first_step_sums_micro_batches_in_the_random_frame():
     first, second = _batch(1), _batch(2)
     block, optimizer = _setup()
     molegrad = Molegrad(block, optimizer)
@@ -126,10 +126,9 @@ def test_under_accumulation_the_first_micro_batch_fits_the_frame():
     molegrad.prepare()
     for module, grad_first, grad_second in zip((block.w1, block.w2), from_first, from_second, strict=True):
         basis = optimizer.state[module.weight]["frame"]
-        torch.testing.assert_close(_span(basis), _span(frame.fit(grad_first, basis.shape[-1])))
         prepared = optimizer._pending[module.weight]
-        torch.testing.assert_close(prepared.projected, (grad_first + grad_second) @ basis)
-        assert prepared.aim is None
+        torch.testing.assert_close(prepared.projected, (grad_first + grad_second) @ basis, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(prepared.aim, torch.zeros_like(prepared.aim))
 
 
 def test_projection_and_persistence_aim_are_exact_from_the_streams():
@@ -277,11 +276,23 @@ def test_zero_grad_discards_an_unconsumed_backward():
     torch.testing.assert_close(runs[0].state_dict(), runs[1].state_dict())
 
 
-def test_a_linear_called_twice_before_its_fit_is_refused():
+def test_a_linear_called_twice_in_one_backward_accumulates_cleanly():
+    """With random frames drawn at build (no step-0 fit), calling the same tracked Linear
+    multiple times in one forward/backward accumulates Z and A identically to the G path."""
+    torch.manual_seed(0)
     layer = torch.nn.Linear(IN, IN, bias=False)
-    Molegrad(layer, UsuiTrack([layer.weight], rank_fraction=0.1))
-    with pytest.raises(RuntimeError, match="more than one call"):
-        layer(layer(_batch(0)[0])).sum().backward()
+    twin = copy.deepcopy(layer)
+    opt = UsuiTrack([layer.weight], lr=1e-3, rank_fraction=0.1)
+    twin_opt = UsuiTrack([twin.weight], lr=1e-3, rank_fraction=0.1)
+    Molegrad(layer, opt)
+    for step in range(3):
+        x = _batch(step)[0]
+        layer(layer(x)).square().mean().backward()
+        twin(twin(x)).square().mean().backward()
+        opt.step()
+        twin_opt.step()
+        twin_opt.zero_grad()
+    torch.testing.assert_close(layer.weight, twin.weight, rtol=1e-4, atol=1e-4)
 
 
 def test_a_non_finite_first_gradient_fits_a_finite_frame():
@@ -388,7 +399,7 @@ def test_a_zero_first_gradient_fits_an_orthonormal_frame_and_moves_no_weight():
     torch.testing.assert_close(block.state_dict(), before, rtol=0, atol=0)
 
 
-def test_under_accumulation_a_zero_micro_batch_after_the_fit_adds_nothing():
+def test_under_accumulation_a_zero_micro_batch_adds_nothing():
     first, second = _batch(1), _zero_target_batch(2)
     block, optimizer = _setup()
     molegrad = Molegrad(block, optimizer)
@@ -398,10 +409,9 @@ def test_under_accumulation_a_zero_micro_batch_after_the_fit_adds_nothing():
     molegrad.prepare()
     for module, grad in zip((block.w1, block.w2), from_first, strict=True):
         basis = optimizer.state[module.weight]["frame"]
-        torch.testing.assert_close(_span(basis), _span(frame.fit(grad, basis.shape[-1])))
         prepared = optimizer._pending[module.weight]
         torch.testing.assert_close(prepared.projected, grad @ basis)
-        assert prepared.aim is None
+        torch.testing.assert_close(prepared.aim, torch.zeros_like(prepared.aim))
 
 
 def test_a_zero_initialized_output_trains_from_random_frames():
@@ -417,7 +427,7 @@ def test_a_zero_initialized_output_trains_from_random_frames():
     model = torch.nn.Sequential(torch.nn.Linear(IN, HIDDEN, bias=False), torch.nn.GELU(), torch.nn.Linear(HIDDEN, IN, bias=False))
     torch.nn.init.zeros_(model[2].weight)
     first, last = model[0].weight, model[2].weight
-    groups = [{"params": [first], "frame_init": "random"}, {"params": [last], "step_rule": "fixed", "frame_init": "random"}]
+    groups = [{"params": [first]}, {"params": [last], "step_rule": "fixed"}]
     optimizer = UsuiTrack(groups, lr=1e-2, rank_fraction=0.1)
     Molegrad(model, optimizer)
     frame_before, first_before = optimizer.state[first]["frame"].clone(), first.detach().clone()
@@ -530,7 +540,7 @@ def test_molegrad_leaves_full_space_non_linears_on_autograd_and_refuses_tracked_
     torch.manual_seed(0)
     full_model = _Mixed((3, 32, 96))  # min(32, 96) = 32 -> full space at rank_fraction = 0.1
     opt = UsuiTrack(
-        [{"params": [full_model.lin.weight, full_model.narrow.weight, full_model.stack], "frame_init": "random"}],
+        [{"params": [full_model.lin.weight, full_model.narrow.weight, full_model.stack]}],
         lr=1e-2, rank_fraction=0.1, diagnostics=True,
     )
     Molegrad(full_model, opt)

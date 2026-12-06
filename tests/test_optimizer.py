@@ -125,7 +125,7 @@ def test_a_checkpoint_tracking_a_matrix_that_is_now_full_is_refused(monkeypatch)
         full.load_state_dict(checkpoint)
 
 
-@pytest.mark.parametrize("options", [dict(frame_init="random"), dict(step_rule="fixed"), dict(norm_bounds=(1.0, 1.0))])
+@pytest.mark.parametrize("options", [dict(step_rule="fixed"), dict(norm_bounds=(1.0, 1.0))])
 def test_a_narrow_matrix_holds_no_frame_under_any_group_setting(options):
     """No setting gives a matrix in its full space a frame: it draws none, and under release its
     step is the ordinary step's, bit for bit."""
@@ -288,18 +288,20 @@ def test_the_frame_follows_the_persistence_aim():
 
 
 def test_a_loaded_group_is_the_one_the_step_reads():
-    """torch rebuilds the group dicts on load; a hyperparameter changed through
-    `param_groups` afterwards must reach the matrices that release hooks prepare."""
+    """torch rebuilds the group dicts on load; `_group_of` must re-point at the
+    live group dict so hyperparameter changes reach release hooks and steps."""
 
     torch.manual_seed(1)
     weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
-    optimizer = UsuiTrack([weight], rank_fraction=RANK_FRACTION, release_matrix_grads=True)
+    before = weight.detach().clone()
+    optimizer = UsuiTrack([weight], lr=1e-4, rank_fraction=RANK_FRACTION, release_matrix_grads=True)
     optimizer.load_state_dict(optimizer.state_dict())
-    optimizer.param_groups[0]["side"] = "left"
+    assert optimizer._group_of[weight] is optimizer.param_groups[0]
+    optimizer.param_groups[0]["lr"] = 0.1
 
     _backward(weight, torch.randn(ROWS, COLS))
     optimizer.step()
-    assert tuple(optimizer.state[weight]["frame"].shape) == (ROWS, RANK)
+    assert (weight.detach() - before).norm().item() / before.norm().item() == pytest.approx(0.1, rel=1e-2)
 
 
 def test_the_moment_averages_unit_gradients_and_the_step_is_its_polar_factor():
@@ -433,13 +435,16 @@ def test_matrices_stepped_together_match_each_stepped_alone():
 
     together = {shape: torch.nn.Parameter(base[shape].clone()) for shape in shapes}
     optimizer = UsuiTrack(list(together.values()), lr=0.01, rank_fraction=RANK_FRACTION, side="right")
+    separate = {shape: torch.nn.Parameter(base[shape].clone()) for shape in shapes}
+    solo = {shape: UsuiTrack([separate[shape]], lr=0.01, rank_fraction=RANK_FRACTION, side="right") for shape in shapes}
+    # Match starting random frames across independent optimizer RNG streams.
+    for shape in shapes:
+        if "frame" in optimizer.state[together[shape]]:
+            solo[shape].state[separate[shape]]["frame"].copy_(optimizer.state[together[shape]]["frame"])
     for step in range(6):
         for shape, weight in together.items():
             weight.grad = gradients[shape][step].clone()
         optimizer.step()
-
-    separate = {shape: torch.nn.Parameter(base[shape].clone()) for shape in shapes}
-    solo = {shape: UsuiTrack([separate[shape]], lr=0.01, rank_fraction=RANK_FRACTION, side="right") for shape in shapes}
     for step in range(6):
         for shape in shapes:
             separate[shape].grad = gradients[shape][step].clone()
@@ -469,6 +474,9 @@ def test_a_block_steps_its_matrices_as_each_would_step_alone(monkeypatch, block_
     optimizer = UsuiTrack(together, lr=0.01, rank_fraction=RANK_FRACTION, side="right")
     separate = [torch.nn.Parameter(weight.clone()) for weight in base]
     solo = [UsuiTrack([weight], lr=0.01, rank_fraction=RANK_FRACTION, side="right") for weight in separate]
+    for k in range(len(shapes)):
+        if "frame" in optimizer.state[together[k]]:
+            solo[k].state[separate[k]]["frame"].copy_(optimizer.state[together[k]]["frame"])
     for step in range(6):
         for k in range(len(shapes)):
             gradient = gradients[step][k]
@@ -715,13 +723,13 @@ def test_a_zero_or_non_finite_first_gradient_fits_an_orthonormal_frame_and_moves
 
 
 def test_random_frames_are_drawn_at_build_orthonormal_and_reproducible():
-    """`frame_init="random"`: every matrix holds a frame before its first
+    """Every tracked matrix holds a random orthonormal frame before its first
     gradient, drawn from a private generator, so the same build draws the same
     frames and training's random stream never shifts (SPEC step 2)."""
 
     def build():
         weights = [torch.nn.Parameter(torch.zeros(ROWS, COLS)), torch.nn.Parameter(torch.zeros(COLS, ROWS))]
-        return weights, UsuiTrack([{"params": weights, "step_rule": "fixed", "frame_init": "random"}], rank_fraction=RANK_FRACTION)
+        return weights, UsuiTrack([{"params": weights, "step_rule": "fixed"}], rank_fraction=RANK_FRACTION)
 
     torch.manual_seed(0)
     untouched = torch.rand(4)
@@ -735,16 +743,13 @@ def test_random_frames_are_drawn_at_build_orthonormal_and_reproducible():
         torch.testing.assert_close(basis.mT @ basis, torch.eye(basis.shape[-1]), atol=1e-5, rtol=0)
     again_weights, again = build()
     assert all(torch.equal(basis, again.state[weight]["frame"]) for weight, basis in zip(again_weights, frames, strict=True))
-    with pytest.raises(ValueError, match="frame_init"):
-        UsuiTrack([{"params": [torch.nn.Parameter(torch.zeros(ROWS, COLS))], "frame_init": "eigh"}])
 
 
 def test_a_load_without_state_keeps_a_random_frame():
-    """A param the checkpoint holds no state for still starts from a drawn
-    frame after the load, not from a fit to its first gradient."""
+    """A param the checkpoint holds no state for still gets a drawn frame after load."""
 
     weight = torch.nn.Parameter(torch.zeros(ROWS, COLS))
-    optimizer = UsuiTrack([{"params": [weight], "step_rule": "fixed", "frame_init": "random"}], rank_fraction=RANK_FRACTION)
+    optimizer = UsuiTrack([{"params": [weight], "step_rule": "fixed"}], rank_fraction=RANK_FRACTION)
     optimizer.load_state_dict({"state": {}, "param_groups": optimizer.state_dict()["param_groups"]})
     basis = optimizer.state[weight]["frame"]
     torch.testing.assert_close(basis.mT @ basis, torch.eye(basis.shape[-1]), atol=1e-5, rtol=0)
@@ -774,7 +779,7 @@ def test_a_zero_matrix_moves_under_the_fixed_rule_from_its_first_nonzero_gradien
     torch.manual_seed(0)
     lr = 1e-2
     weight = torch.nn.Parameter(torch.zeros(ROWS, COLS))
-    optimizer = UsuiTrack([{"params": [weight], "step_rule": "fixed", "frame_init": "random"}], lr=lr, rank_fraction=RANK_FRACTION)
+    optimizer = UsuiTrack([{"params": [weight], "step_rule": "fixed"}], lr=lr, rank_fraction=RANK_FRACTION)
     weight.grad = torch.zeros(ROWS, COLS)
     optimizer.step()
     assert torch.equal(weight, torch.zeros(ROWS, COLS))
@@ -906,7 +911,7 @@ def test_a_zero_matrix_is_bounded_under_the_fixed_rule():
     torch.manual_seed(0)
     for bounds, expected in (((None, 0.01), 0.01), ((0.5, 2.0), 0.5)):
         weight = torch.nn.Parameter(torch.zeros(ROWS, COLS))
-        optimizer = UsuiTrack([{"params": [weight], "step_rule": "fixed", "frame_init": "random", "norm_bounds": bounds}],
+        optimizer = UsuiTrack([{"params": [weight], "step_rule": "fixed", "norm_bounds": bounds}],
                               lr=1e-2, rank_fraction=RANK_FRACTION)
         weight.grad = torch.zeros(ROWS, COLS)
         optimizer.step()
@@ -962,12 +967,12 @@ def test_bounds_refuse_malformed_settings():
             UsuiTrack([{"params": [torch.nn.Parameter(torch.randn(ROWS, COLS))], "norm_bounds": bounds}])
 
 
-@pytest.mark.parametrize("shape,rank_fraction,step_rule,frame_init", [
-    ((4, 32, 96), 0.1, "fixed", "random"),       # full space (r = 32)
-    ((3, 160, 192), 0.1, "trust", "range_finder"),  # tracked, range finder
-    ((3, 160, 192), 0.1, "fixed", "random"),     # tracked, random frame
+@pytest.mark.parametrize("shape,rank_fraction,step_rule", [
+    ((4, 32, 96), 0.1, "fixed"),   # full space (r = 32)
+    ((3, 160, 192), 0.1, "trust"),  # tracked, trust rule
+    ((3, 160, 192), 0.1, "fixed"),  # tracked, fixed rule
 ])
-def test_stacked_3d_matches_separate_2d_matrices(shape, rank_fraction, step_rule, frame_init):
+def test_stacked_3d_matches_separate_2d_matrices(shape, rank_fraction, step_rule):
     """A 3D `[k, m, n]` parameter steps each `[m, n]` slice identically to `k` separate 2D parameters,
     including per-slice norm bounds and checkpoint round-trip."""
 
@@ -978,9 +983,9 @@ def test_stacked_3d_matches_separate_2d_matrices(shape, rank_fraction, step_rule
     ceiling = float(math.sqrt(m))
     stacked = torch.nn.Parameter(base.clone())
     separate = [torch.nn.Parameter(base[i].clone()) for i in range(k)]
-    opt_stack = UsuiTrack([{"params": [stacked], "step_rule": step_rule, "frame_init": frame_init, "norm_bounds": (None, ceiling)}],
+    opt_stack = UsuiTrack([{"params": [stacked], "step_rule": step_rule, "norm_bounds": (None, ceiling)}],
                           lr=0.05, rank_fraction=rank_fraction, diagnostics=True)
-    opt_sep = UsuiTrack([{"params": separate, "step_rule": step_rule, "frame_init": frame_init, "norm_bounds": (None, ceiling)}],
+    opt_sep = UsuiTrack([{"params": separate, "step_rule": step_rule, "norm_bounds": (None, ceiling)}],
                         lr=0.05, rank_fraction=rank_fraction, diagnostics=True)
     for step, g in enumerate(grads):
         stacked.grad = g.clone()
@@ -991,7 +996,7 @@ def test_stacked_3d_matches_separate_2d_matrices(shape, rank_fraction, step_rule
         if step == 1:
             saved = copy.deepcopy(opt_stack.state_dict())
             restored_p = torch.nn.Parameter(stacked.detach().clone())
-            opt_restored = UsuiTrack([{"params": [restored_p], "step_rule": step_rule, "frame_init": frame_init, "norm_bounds": (None, ceiling)}],
+            opt_restored = UsuiTrack([{"params": [restored_p], "step_rule": step_rule, "norm_bounds": (None, ceiling)}],
                                      lr=0.05, rank_fraction=rank_fraction)
             opt_restored.load_state_dict(saved)
         elif step > 1:
@@ -1017,9 +1022,9 @@ def test_stacked_3d_matches_separate_2d_on_cuda(shape):
     grads = [torch.randn(k, m, n, device="cuda") for _ in range(3)]
     stacked = torch.nn.Parameter(base.clone())
     separate = [torch.nn.Parameter(base[i].clone()) for i in range(k)]
-    opt_stack = UsuiTrack([{"params": [stacked], "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, ceiling)}],
+    opt_stack = UsuiTrack([{"params": [stacked], "step_rule": "fixed", "norm_bounds": (None, ceiling)}],
                           lr=0.05, rank_fraction=0.1)
-    opt_sep = UsuiTrack([{"params": separate, "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, ceiling)}],
+    opt_sep = UsuiTrack([{"params": separate, "step_rule": "fixed", "norm_bounds": (None, ceiling)}],
                         lr=0.05, rank_fraction=0.1)
     for g in grads:
         stacked.grad = g.clone()
@@ -1040,7 +1045,7 @@ def test_stacked_3d_matches_separate_2d_on_cuda(shape):
 
     # bf16 stochastic write stays bounded per slice.
     bf = torch.nn.Parameter(base.bfloat16())
-    opt_bf = UsuiTrack([{"params": [bf], "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, ceiling)}],
+    opt_bf = UsuiTrack([{"params": [bf], "step_rule": "fixed", "norm_bounds": (None, ceiling)}],
                        lr=0.05, rank_fraction=0.1)
     for g in grads:
         bf.grad = g.bfloat16()
@@ -1064,7 +1069,7 @@ def test_stacked_3d_partial_block_and_invalid_shapes():
     a = torch.nn.Parameter(torch.randn(2, 32, 64))
     b = torch.nn.Parameter(torch.randn(2, 32, 64))
     a_before, b_before = a.detach().clone(), b.detach().clone()
-    opt = UsuiTrack([{"params": [a, b], "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, 4.0)}],
+    opt = UsuiTrack([{"params": [a, b], "step_rule": "fixed", "norm_bounds": (None, 4.0)}],
                     lr=0.05, rank_fraction=0.1, diagnostics=True)
     b.grad = torch.randn_like(b)
     opt.step()

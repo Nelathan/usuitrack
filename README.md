@@ -187,7 +187,7 @@ by_fan_out = defaultdict(list)
 for p in matrix_params:
     by_fan_out[p.shape[-2]].append(p)
 groups = [
-    {"params": ps, "step_rule": "fixed", "frame_init": "random", "norm_bounds": (None, math.sqrt(fan_out))}
+    {"params": ps, "step_rule": "fixed", "norm_bounds": (None, math.sqrt(fan_out))}
     for fan_out, ps in by_fan_out.items()
 ]
 matrix_opt = UsuiTrack(groups, lr=1e-2)
@@ -220,17 +220,9 @@ matrix_opt = UsuiTrack(
 )
 ```
 
-Everything upstream of a zero-initialized output has an exactly zero gradient
-until it moves, so a first-gradient fit has nothing to find there. Pretraining
-from such an init sets the group's `frame_init` to `"random"`, which draws every
-frame when the group is added, on each param's device, so build the optimizer after
-placing the model; the default `"range_finder"` fits each frame to its first
-gradient, which a short finetune wants:
-
-```python
-matrix_opt = UsuiTrack([{"params": matrix_params, "frame_init": "random"}], lr=1e-4)
-```
-
+Every tracked matrix draws a random orthonormal frame on its device when its
+group is added (so place the model before building the optimizer), avoiding
+any first-step full-gradient fit on both pretraining and finetuning.
 `docs/SPEC.md`, steps 2 and 8, has the contract.
 
 ## How it works
