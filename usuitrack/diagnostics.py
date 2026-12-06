@@ -29,15 +29,9 @@ READS = {
         "lr sqrt(max(1, m/n) r) in norm whatever its weight, so it reads that over its ||W||."
     ),
     "grad_capture": (
-        "||G Q|| / ||G||: the share of the gradient the tracked frame holds. Falls when "
-        "the rank is too small or the frame lags a moving gradient. Compare runs at equal rank_fraction. "
-        "Only tracked matrices report it; full-space matrices have no tracked frame. "
-        "A non-finite gradient counts as zero."
-    ),
-    "grad_capture_probe": (
-        "grad_capture under Molegrad, over the probe sketch's estimate of ||G||: a ratio of an exact "
-        "||G Q|| to a noisy norm, so it can read above 1 (4-11% spread per matrix and step). A guide "
-        "for sizing rank_fraction, not a measurement of the frame."
+        "||G Q|| / ||G||: the share of the gradient the tracked frame holds. Reported only on "
+        "single-backward G-path runs (not Molegrad or accumulated release_matrix_grads, where G "
+        "is not materialized as a whole). Only tracked matrices report it; a non-finite gradient counts as zero."
     ),
     "grad_moment_cosine": (
         "Cosine of this step's projected gradient against the moment before it. Positive: "
@@ -80,15 +74,14 @@ class Diagnostics:
         if total:
             self._totals.add(name)
 
-    def gradient(self, params: list[Tensor], projected_norm: Tensor, raw_norm: Tensor, probed: bool, full: bool = False) -> None:
+    def gradient(self, params: list[Tensor], projected_norm: Tensor, raw_norm: Tensor, exact_raw_norm: bool = True, full: bool = False) -> None:
         self.add_each("projected_grad_norm", projected_norm, params)
         # A non-finite gradient reads as zero capture rather than taking the
         # whole window's mean to NaN; `nonfinite_grads` flags that window.
         finite = torch.isfinite(raw_norm)
-        if not full:
+        if exact_raw_norm and not full:
             capture = projected_norm / raw_norm.clamp_min(1e-12)
-            name = "grad_capture_probe" if probed else "grad_capture"
-            self.add_each(name, torch.where(finite, capture, 0.0), params)
+            self.add_each("grad_capture", torch.where(finite, capture, 0.0), params)
         self.add_each("nonfinite_grads", (~finite).float(), params, total=True)
 
     def moment(self, params: list[Tensor], unit_grad: Tensor, before: Tensor, after: Tensor, beta: float) -> None:

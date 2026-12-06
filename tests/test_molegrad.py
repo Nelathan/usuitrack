@@ -141,8 +141,8 @@ def test_projection_and_persistence_aim_are_exact_from_the_streams():
         moment = optimizer.state[module.weight]["moment"]
         torch.testing.assert_close(prepared.projected, grad @ basis, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(prepared.aim, grad.float().mT @ moment.float(), rtol=1e-4, atol=1e-4)
-        estimate_ratio = (prepared.raw_norm / grad.norm()).item()
-        assert 0.5 < estimate_ratio < 1.5
+        assert not prepared.exact_raw_norm
+        assert torch.isfinite(prepared.raw_norm)
 
 
 def test_molegrad_matches_the_g_path_across_steps_and_accumulation():
@@ -311,7 +311,6 @@ def test_a_non_finite_first_gradient_fits_a_finite_frame():
 
 
 def test_matrices_of_two_dtypes_train_together():
-    # fp32 first: the bf16 matrix must not inherit its probes.
     model = torch.nn.ModuleDict({"fp32": torch.nn.Linear(IN, HIDDEN, bias=False), "bf16": torch.nn.Linear(IN, HIDDEN, bias=False).bfloat16()})
     optimizer = UsuiTrack(model.parameters(), rank_fraction=0.1, diagnostics=True)
     Molegrad(model, optimizer)
@@ -321,13 +320,11 @@ def test_matrices_of_two_dtypes_train_together():
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_molegrad_skips_probes_when_diagnostics_are_off(compiled):
-    """With diagnostics off, Molegrad skips the 16-probe sketch and cat, still matches
-    the G path across steps, and still flags non-finite streams via `raw_norm`."""
-    block, optimizer = _setup(diagnostics=False)
+def test_molegrad_flags_nonfinite_streams_without_probes(compiled):
+    """Molegrad carries no probe sketch; it matches the G path across steps and
+    still flags non-finite streams via `raw_norm` before sanitizing `Z`."""
+    block, optimizer = _setup(diagnostics=True)
     mole = Molegrad(block, optimizer)
-    assert block.w1.probes is None and block.w1.probed is None
-    assert block.w2.probes is None and block.w2.probed is None
     run = torch.compile(block, fullgraph=True) if compiled else block
     twin, twin_optimizer = _setup(diagnostics=False)
     for step in range(3):
@@ -339,6 +336,9 @@ def test_molegrad_skips_probes_when_diagnostics_are_off(compiled):
         twin_optimizer.zero_grad()
     for module, twin_module in ((block.w1, twin.w1), (block.w2, twin.w2)):
         torch.testing.assert_close(module.weight, twin_module.weight, rtol=1e-4, atol=1e-4)
+    drained = optimizer.pop_diagnostics()
+    assert "grad_capture" not in drained
+    assert drained["nonfinite_grads"] == 0.0
     # A non-finite stream still produces a non-finite `raw_norm` before sanitizing.
     inputs, target = _batch(9)
     target = target.clone()
@@ -348,6 +348,7 @@ def test_molegrad_skips_probes_when_diagnostics_are_off(compiled):
     assert all(not torch.isfinite(optimizer._pending[m.weight].raw_norm) for m in (block.w1, block.w2))
     optimizer.step()
     assert all(torch.isfinite(m.weight).all() for m in (block.w1, block.w2))
+    assert optimizer.pop_diagnostics()["nonfinite_grads"] == 2.0
 
 
 def test_training_runs_with_molegrad():
@@ -360,20 +361,6 @@ def test_training_runs_with_molegrad():
         optimizer.step()
     assert not torch.equal(block.w1.weight, before)
     assert all(torch.isfinite(p).all() for p in block.parameters())
-
-
-def test_capture_over_the_probe_estimate_is_published_as_a_probe_read():
-    torch.manual_seed(0)
-    block = _Block()
-    groups = [{"params": [block.w1.weight], "side": "right"}, {"params": [block.w2.weight], "side": "left"}]
-    optimizer = UsuiTrack(groups, lr=1e-3, rank_fraction=0.1, diagnostics=True)
-    Molegrad(block, optimizer)
-    for step in range(3):
-        _loss(block, _batch(step)).backward()
-        optimizer.step()
-    drained = optimizer.pop_diagnostics()
-    assert "grad_capture" not in drained
-    assert 0.0 < drained["grad_capture_probe"] < 2.0
 
 
 def _zero_target_batch(seed):
@@ -553,7 +540,7 @@ def test_molegrad_leaves_full_space_non_linears_on_autograd_and_refuses_tracked_
     for p, old in zip((full_model.lin.weight, full_model.narrow.weight, full_model.stack), before, strict=True):
         assert not torch.equal(p, old)
     drained = opt.pop_diagnostics()
-    assert "grad_capture" not in drained and "grad_capture_probe" in drained
+    assert "grad_capture" not in drained and "relative_step" in drained
 
     tracked_model = _Mixed((2, 160, 320))  # tracked (r = 32 < 160 / 4) -> must still be refused
     opt_tracked = UsuiTrack([tracked_model.lin.weight, tracked_model.stack], lr=1e-2, rank_fraction=0.1)

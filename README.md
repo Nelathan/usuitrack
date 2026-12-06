@@ -164,7 +164,8 @@ Each value is the mean since the last call (`nonfinite_grads` is a count), so ca
 it is the one device-to-host transfer. `usuitrack.diagnostics.READS` says how to
 read each key. The one that tells you the most about a new setup is
 `grad_capture`: how much of the gradient does the frame hold? Under
-Molegrad it is `grad_capture_probe`, over an estimated `||G||`.
+`grad_capture` (`||G Q|| / ||G||`) is reported on single-backward `G`-path runs
+and omitted under Molegrad, where `G` is never formed.
 
 UsuiTrack is built for full-parameter training; LoRA is the comparison point
 above, not a mode of operation.

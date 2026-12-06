@@ -565,26 +565,17 @@ what phase one would have read from `G`:
 |---|---|---|
 | `Z` (step 3), exact | `delta^T (X Q)` | `X^T (delta Q)` |
 | `A` (step 4), exact | `X^T (delta M)` | `delta^T (X M)` |
-| `G P`, 16 Gaussian probes | `delta^T (X P)` | `delta^T (X P)` |
 
 **Exact aim and exact accumulation.** Because `G = delta^T X`, `G^T M = X^T (delta M)`
 on the right and `(G^T)^T M = delta^T (X M)` on the left: Molegrad computes the
 exact persistence aim of step 4, including all cross-token terms, without
-forming `G` and with no diagonal approximation. On the left, `X M` and `X P`
-share one GEMM over `X`, `[M | P]`, just as `[Q | P]` does on the right. All
-three leaves are linear in `G` (token sums against the held `Q`, `M`, `P`), so
-micro-batches accumulate to the full batch's `Z` and `A` exactly, matching the
-`G` path across steps.
+forming `G` and with no diagonal approximation. Both leaves are linear in `G`
+(token sums against the held `Q` and `M`), so micro-batches accumulate to the
+full batch's `Z` and `A` exactly, matching the `G` path across steps.
 
-`||G||_F^2` is estimated as `||G P||_F^2 / 16` only when `optimizer.diagnostics`
-is active; when diagnostics are off, the 16-probe sketch and concatenation are
-skipped and `raw_norm` is read from `Z` before sanitizing (preserving non-finite
-stream detection at no extra backward GEMM cost). When active, the probe estimate
-reads `||G||` to within 1% across a model's matrices (4-11% apart per matrix and
-step, `FACTS.md` on `lab`, "Training without `dW`"), and capture over it is
-published as `grad_capture_probe`, never as `grad_capture`: it can read above 1.
-Like step 1's norm it is telemetry and the non-finite flag, and applied to
-nothing. All leaves are token sums, so micro-batches accumulate exactly.
+Because `G` is never formed, Molegrad does not publish `grad_capture`; non-finite
+streams are detected from the pre-sanitized norm of `Z`, which populates
+`nonfinite_grads` and `Prepared.raw_norm`.
 
 A held frame is read by the backward, not saved at the forward, so a frame moved
 in place between the two is the one `Z` is taken in, checkpointed or not. The
@@ -686,8 +677,7 @@ non-finite gradients are counted from the raw norm.
 | key | what it measures |
 |---|---|
 | `relative_step` | `sqrt(sum ||alpha U||^2) / sqrt(sum ||W||^2)` over every matrix of the step, against the weights after it, before rounding. `lr` whenever every matrix stepped under the trust rule and every moment fills its rank (step 8); below it by the rank the moments leave empty. A `fixed` group contributes its shape-sized step over its own `||W||`, so the read is `lr` only by coincidence there. The update is read before a norm bound's clamp (step 8) |
-| `grad_capture` | `||G_o Q|| / ||G||` on tracked matrices (full-space matrices have no tracked frame and do not report it): the share of the gradient's magnitude the frame catches. Reads the basis rather than the model |
-| `grad_capture_probe` | under molegrad, `||G_o Q||` over the probe estimate of `||G||` on tracked matrices in place of `grad_capture`: a guide for sizing `rank_fraction`, noisy per matrix and able to exceed 1 |
+| `grad_capture` | `||G_o Q|| / ||G||` on tracked matrices when full `G` is available (single-backward `G` path; omitted under Molegrad, full-space matrices, and accumulated `release_matrix_grads`): the share of the gradient's magnitude the frame catches |
 | `grad_moment_cosine` | this step's unit projected gradient against the moment *before* the blend, so the reading is not self-referential. Positive: the step under-travels and the gradient keeps its direction; negative: it overshoots |
 | `projected_grad_norm` | `||G_o Q||`. The step is blind to it; bursts mark outlier batches the fallback optimizer is not blind to |
 | `nonfinite_grads` | matrix gradients whose raw norm was non-finite and were sanitized. |

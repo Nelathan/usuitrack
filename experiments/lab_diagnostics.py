@@ -30,7 +30,7 @@ LAB_READS = {
 }
 
 # Reads sampled once per matrix, which is what a role can split.
-ROLE_READS = ("grad_capture", "grad_capture_probe", "grad_moment_cosine", "moment_persistence", "projected_grad_norm", "nonfinite_grads")
+ROLE_READS = ("grad_capture", "grad_moment_cosine", "moment_persistence", "projected_grad_norm", "nonfinite_grads")
 
 ALL_READS = {**READS, **LAB_READS}
 

@@ -46,9 +46,9 @@ class Prepared:
     aim: Tensor | None
     """The persistence action `G^T M` `[d, r]`, fp32; `None` in the full space."""
     raw_norm: Tensor
-    """`||G||_F` before sanitizing, fp32: non-finite iff the gradient was."""
-    probed: bool = False
-    """`raw_norm` is Molegrad's probe estimate, not the exact norm."""
+    """`||G||_F` before sanitizing when `exact_raw_norm`, else a non-finite sentinel, fp32."""
+    exact_raw_norm: bool = True
+    """`True` when `raw_norm` is exact `||G||_F` (single-backward `G` path), enabling `grad_capture`."""
 
 
 @dataclass(eq=False)
@@ -389,8 +389,8 @@ class UsuiTrack(Optimizer):
                     if "moment" not in self.state[param]:
                         self._bind_state(param)
                     block, start, count = self._block_of[param]
-                    parts.setdefault((block, prepared.probed), []).append((start, count, prepared))
-            for (block, _probed), entries in parts.items():
+                    parts.setdefault((block, prepared.exact_raw_norm), []).append((start, count, prepared))
+            for (block, _exact_raw_norm), entries in parts.items():
                 self._step_block(group, block, entries)
         if self.diagnostics is not None:
             self.diagnostics.step_end()
@@ -429,7 +429,7 @@ class UsuiTrack(Optimizer):
         moment = beta * before + (1.0 - beta) * unit
         if self.diagnostics is not None:
             raw_norm = _batch([item.raw_norm for item in prepared], 0)
-            self.diagnostics.gradient(params, projected_norm, raw_norm, prepared[0].probed, full=full)
+            self.diagnostics.gradient(params, projected_norm, raw_norm, exact_raw_norm=prepared[0].exact_raw_norm, full=full)
             self.diagnostics.moment(params, unit, before, moment, beta)
         return moment
 

@@ -1,6 +1,6 @@
-"""Weight gradients without `G`: each tracked Linear's backward returns `Z`,
-the exact persistence aim `G^T M` from its input, output gradient, and held
-moment, and a probe sketch of `G` (`docs/SPEC.md`, "Molegrad").
+"""Weight gradients without `G`: each tracked Linear's backward returns `Z`
+and the exact persistence aim `G^T M` from its input, output gradient, and held
+moment (`docs/SPEC.md`, "Molegrad").
 """
 
 from __future__ import annotations
@@ -15,52 +15,35 @@ from torch import Tensor
 from . import frame
 from .optimizer import Prepared, UsuiTrack
 
-PROBES = 16
-
 
 class _Projected(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor, weight: Tensor, bias: Tensor | None, probes: Tensor | None, module: MoleLinear, z: Tensor, action: Tensor, probed: Tensor | None) -> Tensor:
+    def forward(ctx, x: Tensor, weight: Tensor, bias: Tensor | None, module: MoleLinear, z: Tensor, action: Tensor) -> Tensor:
         # The held frame and moment are read at backward, not saved here: a frame that
         # moves between this forward and its backward is the one `Z` must be taken in.
-        ctx.save_for_backward(x, weight, probes)
+        ctx.save_for_backward(x, weight)
         ctx.module = module
         return F.linear(x, weight, bias)
 
     @staticmethod
     def backward(ctx, grad: Tensor):
-        x, weight, probes = ctx.saved_tensors
+        x, weight = ctx.saved_tensors
         right = ctx.module.right
         grad_x = grad @ weight
         stream = x.reshape(-1, x.shape[-1])
         delta = grad.reshape(-1, grad.shape[-1])
         grad_bias = delta.sum(dim=0) if ctx.needs_input_grad[2] else None
         basis = ctx.module.basis
-        # When diagnostics are on, probes ride with the frame/moment in one GEMM: [Q | P] or [M | P].
-        # Tracked ranks are multiples of 32 and PROBES = 16, so the cat stays 16-aligned.
-        # When diagnostics are off, probes are omitted to avoid the extra copy and columns.
         # The persistence aim `G^T M` (right: `X^T (delta M)`, left: `delta^T (X M)`) is exact
         # and linear in `G`, so micro-batches accumulate to the full batch's aim without `G`.
         moment = ctx.module.moment
-        if probes is not None:
-            rank = basis.shape[-1]
-            if right:
-                projected_x = stream @ torch.cat([basis, probes], dim=1)
-                z_probed = delta.mT @ projected_x
-                z, probed = z_probed[:, :rank], z_probed[:, rank:]
-                action = stream.mT @ (delta @ moment)
-            else:
-                z = stream.mT @ (delta @ basis)
-                action_probed = delta.mT @ (stream @ torch.cat([moment, probes], dim=1))
-                action, probed = action_probed[:, :rank], action_probed[:, rank:]
-            return grad_x, None, grad_bias, None, None, z, action.float(), probed.float()
         if right:
             z = delta.mT @ (stream @ basis)
             action = stream.mT @ (delta @ moment)
         else:
             z = stream.mT @ (delta @ basis)
             action = delta.mT @ (stream @ moment)
-        return grad_x, None, grad_bias, None, None, z, action.float(), None
+        return grad_x, None, grad_bias, None, z, action.float()
 
 
 def _anchor(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> Tensor:
@@ -76,16 +59,14 @@ class MoleLinear(torch.nn.Linear):
     """The held frame `[d, r]`."""
     moment: Tensor
     """The held moment `[other, r]`, read at backward for the persistence aim `G^T M`."""
-    probes: Tensor | None
     right: bool
     z: Tensor
     action: Tensor
-    probed: Tensor | None
 
     def forward(self, x: Tensor) -> Tensor:
         if not torch.is_grad_enabled():
             return F.linear(x, self.weight, self.bias)
-        return _Projected.apply(x, self.weight, self.bias, self.probes, self, self.z, self.action, self.probed)
+        return _Projected.apply(x, self.weight, self.bias, self, self.z, self.action)
 
 
 class Molegrad:
@@ -95,11 +76,8 @@ class Molegrad:
 
     def __init__(self, model: torch.nn.Module, optimizer: UsuiTrack) -> None:
         self.optimizer = optimizer
-        self._use_probes = optimizer.diagnostics is not None
         groups = {param: group for group in optimizer.param_groups for param in group["params"]}
         self._projected: list[MoleLinear] = []
-        self._probes: dict[tuple[int, torch.device, torch.dtype], Tensor] = {}
-        self._generators: dict[torch.device, torch.Generator] = {}
         if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
             raise ValueError("Molegrad: the projected gradients are not all-reduced across processes")
         owners: dict[Tensor, list[tuple[str, torch.nn.Module]]] = collections.defaultdict(list)
@@ -158,8 +136,6 @@ class Molegrad:
         for module in self._projected:
             dropped += module.z.grad is not None
             module.z.grad = module.action.grad = None
-            if module.probed is not None:
-                module.probed.grad = None
         return dropped
 
     @torch.no_grad()
@@ -168,7 +144,6 @@ class Molegrad:
         its phase-one work. `step()` calls it; calling it earlier exposes the
         pending raw norms, and the step's own call is then a no-op."""
 
-        prepared = False
         for module in self._projected:
             if module.z.grad is None:
                 continue
@@ -177,26 +152,13 @@ class Molegrad:
                 raise RuntimeError("Molegrad: a matrix was prepared twice before step()")
             z, action = module.z.grad, module.action.grad
             module.z.grad = module.action.grad = None
-            if module.probed is not None:
-                probed = module.probed.grad
-                module.probed.grad = None
-                # `z` and the probes come from the same `X` and `delta`, so a non-finite
-                # stream reaches the estimate too, and the estimate is the test.
-                estimate = probed.square().sum(dim=0).mean().sqrt()
-                raw_norm = torch.where(torch.isfinite(estimate), estimate, torch.nan)
-                z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
-                projected_norm = torch.linalg.vector_norm(z, dtype=torch.float32)
-                has_probes = True
-            else:
-                raw_norm = torch.linalg.vector_norm(z, dtype=torch.float32)
-                z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
-                projected_norm = torch.where(torch.isfinite(raw_norm), raw_norm, torch.linalg.vector_norm(z, dtype=torch.float32))
-                has_probes = False
+            # `z` comes from `X` and `delta`, so a non-finite stream makes its pre-sanitized
+            # norm non-finite too; `grad_capture` is not reported without `G`.
+            raw_norm = torch.linalg.vector_norm(z, dtype=torch.float32)
+            z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
+            projected_norm = torch.where(torch.isfinite(raw_norm), raw_norm, torch.linalg.vector_norm(z, dtype=torch.float32))
             aim = torch.nan_to_num(action, nan=0.0, posinf=0.0, neginf=0.0)
-            self.optimizer._pending[param] = Prepared(z, projected_norm, aim, raw_norm, probed=has_probes)
-            prepared = True
-        if prepared and self._use_probes:
-            self._draw()
+            self.optimizer._pending[param] = Prepared(z, projected_norm, aim, raw_norm, exact_raw_norm=False)
 
     def _project(self, module: torch.nn.Linear, group: dict) -> None:
         weight = module.weight
@@ -205,10 +167,8 @@ class Molegrad:
         length, other = (weight.shape[1], weight.shape[0]) if right else (weight.shape[0], weight.shape[1])
         module.__class__ = MoleLinear
         module.right = right
-        module.probes = self._probe(weight.shape[1], weight.device, weight.dtype) if self._use_probes else None
         module.z = _anchor((other, rank), weight.dtype, weight.device)
         module.action = _anchor((length, rank), torch.float32, weight.device)
-        module.probed = _anchor((weight.shape[0], PROBES), torch.float32, weight.device) if self._use_probes else None
         weight.requires_grad_(False)
         self._projected.append(module)
         self._bind_module(module)
@@ -222,20 +182,3 @@ class Molegrad:
 
         state = self.optimizer.state[module.weight]
         module.basis, module.moment = state["frame"], state["moment"]
-
-    def _probe(self, size: int, device: torch.device, dtype: torch.dtype) -> Tensor:
-        key = (size, device, dtype)
-        if key not in self._probes:
-            self._probes[key] = torch.empty(size, PROBES, device=device, dtype=dtype)
-            self._draw()
-        return self._probes[key]
-
-    @torch.no_grad()
-    def _draw(self) -> None:
-        # Fresh probes each step, in place so compiled graphs keep their inputs,
-        # from a private generator so training's random stream never shifts.
-        for probes in self._probes.values():
-            if probes.device not in self._generators:
-                self._generators[probes.device] = torch.Generator(probes.device).manual_seed(0)
-            generator = self._generators[probes.device]
-            probes.copy_(torch.randn(probes.shape, device=probes.device, generator=generator))
