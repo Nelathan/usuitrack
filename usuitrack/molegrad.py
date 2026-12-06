@@ -156,9 +156,8 @@ class Molegrad:
             # norm non-finite too; `grad_capture` is not reported without `G`.
             raw_norm = torch.linalg.vector_norm(z, dtype=torch.float32)
             z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
-            projected_norm = torch.where(torch.isfinite(raw_norm), raw_norm, torch.linalg.vector_norm(z, dtype=torch.float32))
             aim = torch.nan_to_num(action, nan=0.0, posinf=0.0, neginf=0.0)
-            self.optimizer._pending[param] = Prepared(z, projected_norm, aim, raw_norm, exact_raw_norm=False)
+            self.optimizer._pending[param] = Prepared(z, aim, raw_norm, exact_raw_norm=False)
 
     def _project(self, module: torch.nn.Linear, group: dict) -> None:
         weight = module.weight

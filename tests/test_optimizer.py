@@ -206,13 +206,44 @@ def test_plain_gradient_accumulation_matches_a_presummed_gradient():
     torch.testing.assert_close(accumulated, presummed, rtol=0, atol=0)
 
 
-def test_accumulation_under_release_is_refused_with_the_reason():
+def test_accumulation_under_release_matches_ordinary_accumulation():
+    """Both `Z = G_o Q` and `A = G_o^T M` are linear in `G`, so micro-batch backwards
+    under `release_matrix_grads=True` accumulate into pending buffers identically to
+    summing `G` across multiple steps (both tracked and full-space), omitting
+    `grad_capture` when more than one micro-batch contributed."""
+
+    torch.manual_seed(3)
+    for shape in ((ROWS, COLS), (512, 64)):  # tracked and full-space
+        base = torch.randn(*shape)
+        released = torch.nn.Parameter(base.clone())
+        ordinary = torch.nn.Parameter(base.clone())
+        opt_rel = UsuiTrack([released], lr=0.01, rank_fraction=RANK_FRACTION, release_matrix_grads=True, diagnostics=True)
+        opt_ord = UsuiTrack([ordinary], lr=0.01, rank_fraction=RANK_FRACTION, release_matrix_grads=False)
+        for _step in range(3):
+            g1, g2 = torch.randn(*shape), torch.randn(*shape)
+            _backward(released, g1)
+            assert released.grad is None
+            _backward(released, g2)
+            assert released.grad is None
+            ordinary.grad = g1 + g2
+            opt_rel.step()
+            opt_ord.step()
+        torch.testing.assert_close(released.detach(), ordinary.detach(), rtol=1e-4, atol=1e-4)
+        drained = opt_rel.pop_diagnostics()
+        assert "grad_capture" not in drained
+        assert drained["nonfinite_grads"] == 0.0
+
+    # A non-finite micro-batch still flags `nonfinite_grads` and `raw_norm` while keeping weights finite.
     weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
-    optimizer = UsuiTrack([weight], rank_fraction=RANK_FRACTION, release_matrix_grads=True)
+    opt = UsuiTrack([weight], lr=0.01, rank_fraction=RANK_FRACTION, release_matrix_grads=True, diagnostics=True)
     _backward(weight, torch.randn(ROWS, COLS))
-    assert optimizer._pending
-    with pytest.raises(RuntimeError, match="accumulate gradients with it off"):
-        _backward(weight, torch.randn(ROWS, COLS))
+    bad = torch.randn(ROWS, COLS)
+    bad[0, 0] = float("nan")
+    _backward(weight, bad)
+    assert not torch.isfinite(opt._pending[weight].raw_norm)
+    opt.step()
+    assert torch.isfinite(weight).all()
+    assert opt.pop_diagnostics()["nonfinite_grads"] == 1.0
 
 
 def test_zero_grad_drops_pending_prepared_work():

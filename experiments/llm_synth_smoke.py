@@ -858,11 +858,8 @@ def apply_lr_schedule(
 
 
 def validate_gradient_release_contract(args) -> None:
-    # Unless --no-molegrad, no tracked matrix forms G, so release has nothing to free.
-    if not args.release_matrix_grads or args.molegrad:
-        return
-    if args.grad_accum_steps != 1:
-        raise ValueError("--release-matrix-grads requires --grad-accum-steps 1")
+    # Both Molegrad and release_matrix_grads now accumulate micro-batches linearly in G.
+    return
 
 
 def maybe_compile_training_model(model: torch.nn.Module, enabled: bool) -> torch.nn.Module:

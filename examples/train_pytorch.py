@@ -10,8 +10,9 @@ Two gradient lifecycles, both correct, different memory profile:
       (multiple backward() calls before one step()) works.
   --release-matrix-grads: a post-accumulate-grad hook consumes and frees
       each matrix gradient the moment backward() produces it, instead of
-      holding the whole backward's gradients at once. Requires exactly one
-      backward() per step(), no accumulation. On a real model this is the
+      holding the whole backward's gradients at once. Multiple micro-batch
+      backwards accumulate into the rank-sized pending work identically to
+      summing G. On a real model this is the
       difference between the full gradient pile living in memory at once
       and it draining as backward runs: measured 13.5% lower peak allocated
       memory on a checkpointed 1.2B model, for about 1% more step time. This

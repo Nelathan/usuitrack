@@ -41,8 +41,6 @@ class Prepared:
 
     projected: Tensor
     """`Z = G Q`, oriented `[other, r]`, in the gradient's dtype."""
-    projected_norm: Tensor
-    """`||Z||_F`, fp32, of the sanitized `Z`: taken once, for the blend and the reads."""
     aim: Tensor | None
     """The persistence action `G^T M` `[d, r]`, fp32; `None` in the full space."""
     raw_norm: Tensor
@@ -128,8 +126,9 @@ class UsuiTrack(Optimizer):
 
     `release_matrix_grads` consumes each matrix gradient in a backward hook
     as soon as it is complete and frees it, rather than holding every gradient
-    until `step()`. It takes exactly one backward per `step()`; gradient
-    accumulation needs it off.
+    until `step()`. Because both `Z = G_o Q` and `A = G_o^T M` are linear in
+    `G`, multiple micro-batch backwards accumulate into the pending rank-sized
+    buffers identically to summing `G`.
 
     A param group's `step_rule` is `"trust"` (default): `lr` is the relative
     step, against `||W||`. `"fixed"` sizes the step by the matrix's shape
@@ -348,13 +347,9 @@ class UsuiTrack(Optimizer):
 
     @torch.no_grad()
     def _prepare(self, param: Tensor) -> None:
-        """Phase one, SPEC steps 1-4: sanitize, project into the held frame, aim, free `G`."""
+        """Phase one, SPEC steps 1-4: sanitize, project into the held frame, aim, free `G`.
+        Multiple calls before `step()` accumulate into pending work (both `Z` and `A` are linear in `G`)."""
 
-        if param in self._pending:
-            raise RuntimeError(
-                "UsuiTrack: a matrix received a second gradient before step(). "
-                "release_matrix_grads takes one backward per step; accumulate gradients with it off."
-            )
         grad = param.grad
         if grad.is_sparse:
             raise RuntimeError("UsuiTrack does not support sparse gradients")
@@ -370,7 +365,15 @@ class UsuiTrack(Optimizer):
             projected, aim = grad, None
         else:
             projected, aim = frame.project_and_aim(grad, state["frame"], state["moment"])
-        self._pending[param] = Prepared(projected, torch.linalg.vector_norm(projected, dim=(-2, -1), dtype=torch.float32), aim, raw_norm)
+        existing = self._pending.get(param)
+        if existing is None:
+            self._pending[param] = Prepared(projected, aim, raw_norm, exact_raw_norm=True)
+        else:
+            existing.projected.add_(projected)
+            if existing.aim is not None and aim is not None:
+                existing.aim.add_(aim)
+            existing.raw_norm = existing.raw_norm + raw_norm
+            existing.exact_raw_norm = False
         param.grad = None
 
     @torch.no_grad()
@@ -423,8 +426,9 @@ class UsuiTrack(Optimizer):
     def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float, full: bool) -> Tensor:
         """SPEC step 5: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit."""
 
-        projected_norm = _batch([item.projected_norm for item in prepared], 0)
-        unit = _batch([item.projected for item in prepared], 2).float() / projected_norm.clamp_min(1e-12)[:, None, None]
+        projected = _batch([item.projected for item in prepared], 2).float()
+        projected_norm = torch.linalg.vector_norm(projected, dim=(-2, -1))
+        unit = projected / projected_norm.clamp_min(1e-12)[:, None, None]
         before = held.float()
         moment = beta * before + (1.0 - beta) * unit
         if self.diagnostics is not None:

@@ -210,12 +210,11 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         self.assertAlmostEqual(lr_at(300, decay="cosine"), 2e-5 + 8e-5 * 0.5 * (1 + math.cos(math.pi / 4)))
         self.assertAlmostEqual(lr_at(1050, decay="cosine"), 2e-5)
 
-    def test_gradient_release_rejects_incompatible_harness_contracts(self):
+    def test_gradient_release_accepts_accumulation_with_or_without_molegrad(self):
         validate_gradient_release_contract(build_parser().parse_args([]))
         validate_gradient_release_contract(build_parser().parse_args(["--no-release-matrix-grads", "--grad-accum-steps", "2"]))
         validate_gradient_release_contract(build_parser().parse_args(["--grad-accum-steps", "2"]))
-        with self.assertRaises(ValueError):
-            validate_gradient_release_contract(build_parser().parse_args(["--no-molegrad", "--grad-accum-steps", "2"]))
+        validate_gradient_release_contract(build_parser().parse_args(["--no-molegrad", "--grad-accum-steps", "2"]))
 
     def test_gradient_statistics_include_released_matrix_norms(self):
         live = torch.nn.Parameter(torch.zeros(3))

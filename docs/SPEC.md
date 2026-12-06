@@ -484,40 +484,38 @@ ulp. `docs/FACTS.md` on `lab` carries the measurement.
 
 ## Two-phase execution
 
-For each matrix, phase one runs exactly once after its full gradient is complete:
+For each matrix, phase one runs once its micro-batch gradient arrives:
 
 1. sanitize `G`;
-2. read `Z_t` and its norm and, after initialization, form the aim `a_t` in the held frame `Q_t`;
-3. retain `Z_t`, its norm and the optional `a_t`, then release `G`.
+2. form `Z_t` and the persistence aim `A_t` in the held frame `Q_t`;
+3. retain `Z_t`, `A_t`, and the raw norm sentinel (adding into any pending micro-batch work), then release `G`.
 
 Phase one does not move the basis, update the moment, or update the parameter:
 the moment is rotated and committed after the frame moves (step 6), so it is
 written only in `step()`. Phase two runs in `step()`, one block at a time
-(below), so no fp32 moment outlives its block: it blends the unit `Z_t` into `M_t`,
-applies the balanced polar map, lifts `O_t` through `Q_t`, updates `W`, then
-moves the frame along the Grassmann geodesic to `Q_{t+}` and commits the moment.
+(below), so no fp32 moment outlives its block: it takes `||Z_t||_F` across the
+block, blends the unit `Z_t` into `M_t`, applies the balanced polar map, lifts
+`O_t` through `Q_t`, updates `W`, then moves the frame along the Grassmann
+geodesic to `Q_{t+}` and commits the moment.
 
 Without `release_matrix_grads`, both phases run in `step()`, on whatever
-gradient has accumulated, so gradient accumulation works. With it, the
-optimizer registers a `register_post_accumulate_grad_hook` per matrix that runs
-phase one as soon as that matrix's gradient is complete and frees it. That
-takes exactly one backward per `step()`: a second gradient for a pending matrix
-raises rather than overwrite or sum into rank-sized work it can no longer
-reconstruct. Gradient clipping and norm logging in a trainer see no matrix
-gradients in this mode. A matrix in its full space retains `Z = G_o`, so its pending work is
-the size of `G`, as its moment is.
+gradient has accumulated. With it, the optimizer registers a
+`register_post_accumulate_grad_hook` per matrix that runs phase one as soon as
+each micro-batch gradient is complete and frees `G`. Because both `Z = G_o Q`
+and `A = G_o^T M_{t-1}` are linear in `G`, multiple micro-batch backwards
+accumulate directly into the rank-sized pending work identically to summing `G`
+(`grad_capture` is omitted when more than one micro-batch contributed, since
+`||sum G_i||` is not known after each `G_i` is freed). Gradient clipping and
+norm logging in a trainer see no matrix gradients in this mode. A matrix in its
+full space retains `Z = G_o`, so its pending work is the size of `G`, as its
+moment is.
 
-The split is deliberately not a transaction, and cannot be made one at this
-memory budget: phase one exists so that `G` is freed the moment it is consumed,
-and holding it until `step()` is the cost the design avoids. So state commits
-in two places: phase one commits the projected work and, on a first step, the
-fitted frame; phase two commits the moment, the frame and the weight. Normal
-completion of a step still requires `step()`, not `zero_grad()`. But a caller
-that must bail out mid-step regardless (an OOM-retry loop, say) is allowed to:
-`zero_grad()` drops any pending prepared update rather than rejecting the
-call, with a warning naming how many. Nothing needs rolling back: neither the
-moment nor the frame moves before `step()`, so what is dropped is the gradients
-themselves, plus a frame fitted on a first step.
+The split is deliberately not a transaction: phase one exists so that `G` is
+freed the moment it is consumed. Normal completion of a step requires `step()`,
+not `zero_grad()`. A caller that bails out mid-step (an OOM-retry loop) may
+call `zero_grad()`, which drops any pending prepared work with a warning naming
+how many. Nothing needs rolling back: neither the moment nor the frame moves
+before `step()`.
 
 ## Blocks
 

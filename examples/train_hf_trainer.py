@@ -102,8 +102,8 @@ def train(release_matrix_grads: bool, steps: int = 20) -> float:
         max_steps=steps,
         logging_steps=steps,
         report_to=[],
-        # release_matrix_grads requires exactly one backward() per optimizer
-        # step -- gradient accumulation is incompatible with it.
+        # release_matrix_grads frees each matrix gradient per backward and
+        # accumulates micro-batches linearly into rank-sized pending work.
         gradient_accumulation_steps=1,
     )
     trainer = Trainer(
