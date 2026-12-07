@@ -22,7 +22,7 @@ from torch import nn
 from torch.utils.data import Dataset
 from transformers import GPT2Config, GPT2LMHeadModel, Trainer, TrainingArguments
 
-from usuitrack import UsuiTrack
+from usuitrack import StochasticAdamW, UsuiTrack
 
 
 class SplitOptimizer(torch.optim.Optimizer):
@@ -57,11 +57,13 @@ class SplitOptimizer(torch.optim.Optimizer):
 
 def build_optimizer(model: nn.Module, release_matrix_grads: bool) -> SplitOptimizer:
     embedding_params = {id(p) for m in model.modules() if isinstance(m, nn.Embedding) for p in m.parameters()}
-    matrix_params = [p for p in model.parameters() if p.ndim == 2 and id(p) not in embedding_params]
-    other_params = [p for p in model.parameters() if p.ndim != 2 or id(p) in embedding_params]
+    matrix_params = [p for p in model.parameters() if p.ndim in (2, 3) and id(p) not in embedding_params]
+    other_params = [p for p in model.parameters() if p.ndim not in (2, 3) or id(p) in embedding_params]
 
     matrix_opt = UsuiTrack(matrix_params, lr=1e-4, release_matrix_grads=release_matrix_grads)
-    other_opt = torch.optim.AdamW(other_params, lr=1e-4, betas=(0.9, 0.99))
+    # GPT-2 uses HF's Conv1D rather than nn.Linear; on standard nn.Linear models
+    # (Llama, Qwen, Olmicro, etc.), add `Molegrad(model, matrix_opt)` here.
+    other_opt = StochasticAdamW(other_params, lr=1e-4, betas=(0.9, 0.99))
     return SplitOptimizer(matrix_opt, other_opt)
 
 

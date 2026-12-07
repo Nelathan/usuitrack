@@ -24,16 +24,16 @@ from unsloth import FastModel
 import torch
 from torch import nn
 
-from usuitrack import UsuiTrack
+from usuitrack import StochasticAdamW, UsuiTrack
 
 
-def build_optimizers(model: nn.Module, release_matrix_grads: bool) -> tuple[UsuiTrack, torch.optim.AdamW]:
+def build_optimizers(model: nn.Module, release_matrix_grads: bool) -> tuple[UsuiTrack, StochasticAdamW]:
     embedding_params = {id(p) for m in model.modules() if isinstance(m, nn.Embedding) for p in m.parameters()}
-    matrix_params = [p for p in model.parameters() if p.ndim == 2 and id(p) not in embedding_params]
-    other_params = [p for p in model.parameters() if p.ndim != 2 or id(p) in embedding_params]
+    matrix_params = [p for p in model.parameters() if p.ndim in (2, 3) and id(p) not in embedding_params]
+    other_params = [p for p in model.parameters() if p.ndim not in (2, 3) or id(p) in embedding_params]
 
     matrix_opt = UsuiTrack(matrix_params, lr=1e-4, release_matrix_grads=release_matrix_grads)
-    other_opt = torch.optim.AdamW(other_params, lr=1e-4, betas=(0.9, 0.99))
+    other_opt = StochasticAdamW(other_params, lr=1e-4, betas=(0.9, 0.99))
     return matrix_opt, other_opt
 
 
