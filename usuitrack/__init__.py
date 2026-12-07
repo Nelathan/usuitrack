@@ -1,4 +1,4 @@
-"""UsuiTrack: a memory-efficient matrix optimizer for consumer-GPU fine-tuning."""
+"""UsuiTrack: a memory-efficient matrix optimizer with moving subspace tracking."""
 
 from .optimizer import UsuiTrack
 from .molegrad import GroupedLinear, Molegrad, StackedLinear

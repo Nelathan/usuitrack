@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "usuitrack"
-version = "0.1.0"
-description = "A memory-efficient matrix optimizer for consumer-GPU fine-tuning"
+version = "0.2.0"
+description = "A memory-efficient matrix optimizer with moving subspace tracking for consumer-GPU training"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -20,7 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-keywords = ["pytorch", "torch", "optimizer", "muon", "low-rank", "fine-tuning"]
+keywords = ["pytorch", "torch", "optimizer", "muon", "low-rank", "fine-tuning", "pretraining"]
 
 [project.urls]
 Repository = "https://github.com/Nelathan/usuitrack"
