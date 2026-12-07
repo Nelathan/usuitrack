@@ -83,6 +83,19 @@ Skipping `R_s` transport correction on bf16 (`f3d5plbc`) diverged past step 700 
 - **`Z / ||Z||_F` kept (PLAN V1):** `z_raw` gave up `+0.010` source (`3.2020` vs `3.1920`), trailed on `elsa`, and drops burst protection.
 - **Molegrad `PROBES = 16` removed (`18a4a34`):** Linear backward microbench (`T=4096`) sped up `+9.1%` (`olmicro-275m` attn `0.090 -> 0.082 ms`), `+10.2%` (`olmicro-275m` MLP `0.309 -> 0.278 ms`), `+12.6%` (`nanodit` attn `0.136 -> 0.118 ms`), `+3.4%` (`nanodit` MLP), `+2.6%` (`olmicro-1.4b` attn).
 
+### Olmicro-1.4B scale validation: 1k WSD LR bracket (2026-12-06)
+
+`allenai/olmicro-1.4b-base` (`fa0993b`), shipped persistence-aim UsuiTrack (`Molegrad` ON, `rank_fraction=0.05`, `r ∈ [16, 192]` crossing `KERNEL_RANK=96`, 192 matrices / 185 fallbacks, `beta=0.95`, `bs16 x 1024`, `12,228` supervised tok/step, WSD 100 warmup + 100 linear decay to `0.0`, seed 1, `outputs/olmicro_1.4b_wsd*_s1.log`). Initial losses: `2.1872` target / `2.5174` source. Wall speed `2.87–2.89 s/step` (`~5,700 tok/s`), peak CUDA `6.83–6.98 GiB` alloc (`7.19–7.70 GiB` reserved), state `365.8 MB` (`363.3 MB` matrix + `2.5 MB` fallback; memory-matched LoRA is `r=52`, `343.8 MiB`), `nonfinite_grads = 0`.
+
+| `lr` | steps | wandb | @100 | @200 | @300 | @500 | @700 | @900 | **final target** | target p50 | **source @final (`Δ`)** | `cos @plateau` (`@end`) |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `5e-5` | 1k | `ymqlc5m7` | 1.7811 | 1.6976 | 1.6768 | 1.6815 | 1.6796 | 1.6724 | **1.6677** | **1.6566** | **2.6549 (`+0.1375`)** | `+0.0052` (`+0.0277`) |
+| `1e-4` | 1k | `xdhgg35r` | 1.7363 | 1.6765 | 1.6724 | 1.6804 | 1.6777 | 1.6695 | **1.6644** | **1.6580** | **2.6806 (`+0.1632`)** | `-0.0027` (`+0.0198`) |
+| `2e-4` | 1k | `y9p03q6x` | 1.7034 | 1.6829 | 1.6863 | 1.6914 | 1.6984 | 1.6961 | 1.6843 | 1.6813 | 2.7353 (`+0.2179`) | `-0.0068` (`+0.0190`) |
+| `4e-4` | 500 | `qs0okos2` | 1.7016 | 1.7205 | 1.7173 | 1.7087 | — | — | 1.7087 | 1.7027 | 2.7371 (`+0.2196`) | `-0.0071` (`+0.0210`) |
+
+Optimum on `1.4B` sits cleanly at `5e-5`–`1e-4` (`4x` below `275m`'s `4e-4`): `1e-4` wins mean target (`1.6644`), `5e-5` edges median `p50` (`1.6566`), cuts source drift by `-0.0257`, and stays cosine-positive throughout. `2e-4` and `4e-4` overheat on the plateau (`4e-4` burns `+0.220` source in 500 steps and anneals `+0.044` worse than `1e-4`, ruling out a valley crossing).
+
 ---
 
 ## Kernel & step performance (V2 & fast-step)
@@ -142,18 +155,19 @@ RTX 4070 SUPER, `torch 2.14.1+cu132`, bf16, full backward (`grad_x + Z + A`) aga
 
 ## LFM3-1.7B reference numbers
 
-### UsuiTrack against a memory-matched LoRA: LoRA forgets twice as much (2026-11-01)
+### UsuiTrack against a memory-matched LoRA: LoRA forgets twice as much (2026-11-01; updated 2026-12-07)
 
-`LiquidAI/LFM3-1.7B-Base`, 1k steps, bs16 x 1024, seed 1 (pre-persistence `G` / `Molegrad` eager write at `rank_fraction=0.05`, `lr=4e-5` vs LoRA rank 56, alpha 56, same matrix set and optimizer bytes). Target is SYNTH, source FineWeb-mix (starts at `2.649378`).
+`LiquidAI/LFM3-1.7B-Base` (`545fc8f`), 1k steps, bs16 x 1024, seed 1, `rank_fraction=0.05`, constant `lr=4e-5` (`lr_warmup_steps=50`, `lr_final_ratio=1.0`, `beta=0.95`) vs LoRA rank 56, alpha 56 (same matrix set and optimizer bytes). Target is SYNTH (starts at `1.857030`), source FineWeb-mix (starts at `2.649378`).
 
 | arm | target @1k | source @1k | source rise | s/step | peak | state |
 |---|---:|---:|---:|---:|---:|---:|
-| `G` | 1.322008 | 2.699799 | 0.050 | 4.09 | 7.48 GB | 352.0 MB |
-| molegrad | **1.321333** | **2.699158** | 0.050 | 3.66 | 7.47 GB | 352.0 MB |
+| `G` (pre-persistence, Nov 1) | 1.322008 | 2.699799 | 0.050 | 4.09 | 7.48 GB | 352.0 MB |
+| molegrad (pre-persistence, Nov 1) | **1.321333** | **2.699158** | 0.050 | 3.66 | 7.47 GB | 352.0 MB |
+| **persist + molegrad (shipped, `ph4wcn9l`, Dec 7)** | 1.322959 | 2.701327 | 0.052 | **3.15** | 7.48 GB | **346.9 MB** |
 | LoRA `1e-4` | 1.326224 | 2.737972 | 0.089 | 3.34 | 7.64 GB | 347.4 MB |
 | LoRA `2e-4` | 1.323579 | 2.761907 | 0.113 | 3.33 | 7.64 GB | 347.4 MB |
 
-LoRA leads target early and loses the lead by step 400 (`1e-4`) or 900 (`2e-4`); its source rise is `1.8x–2.2x` UsuiTrack's (`+0.038` to `+0.062` worse).
+LoRA leads target early and loses the lead by step 400 (`1e-4`) or 900 (`2e-4`); its source rise is `1.7x–2.2x` UsuiTrack's (`+0.037` to `+0.061` worse). Shipped persistence-aim (`ph4wcn9l`, `outputs/lfm3_1.7b_persist_const4e-5_s1.log`, `r ∈ [16, 192]`) runs **`13.9%` faster** than Nov 1 Molegrad (`3.15` vs `3.66 s/step`, beating LoRA's `3.34 s/step` at matched state `346.9 MB`), leads `@500` (`1.3392` vs `1.3408`), and lands `+0.0016` target / `+0.0022` source vs Nov 1 at constant `4e-5` with a gentler plateau cosine (`-0.0007` at step 1000 vs `-0.0069` on `lfm3-const4e5-s1`, suggesting room for a slightly warmer LR or WSD).
 
 ### Run-to-run noise: pairing cancels the batch wiggle, not the drift (2026-10-31)
 
