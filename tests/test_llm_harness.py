@@ -9,7 +9,7 @@ import torch
 from usuitrack import UsuiTrack
 
 from experiments.llm_synth_smoke import BackwardMemoryTrace, DEFAULT_LORA_ALPHA, DEFAULT_LORA_RANK, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, DEFAULT_SOURCE_HF_DATASET, build_parser, build_usuitrack_param_groups, install_state_matched_lora, maybe_compile_training_model, packed_text_limit, partition_usuitrack_params, prepare_for_training, select_trainable_params, validate_gradient_release_contract, validate_lora_optimizer_state_dtype, wandb_log
-from experiments.llm_synth_smoke import apply_lr_schedule, cce_causal_lm_loss, gradient_norm_statistics, make_packed_batches, make_right_padded_batches, synth_masked_examples, train_step
+from experiments.llm_synth_smoke import apply_lr_schedule, cce_causal_lm_loss, gradient_norm_statistics, make_packed_batches, make_right_padded_batches, masked_prefix_and_body, parquet_table_to_texts, synth_masked_examples, train_step
 
 
 def assert_param_membership(test_case, param, params, expected: bool) -> None:
@@ -354,6 +354,27 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         self.assertNotIn("attention_mask", batches[0])
         self.assertTrue(torch.equal(batches[0]["input_ids"], torch.tensor([[11, 1, 2, 3, 3, 3, 2, 4, 5, 99]])))
         self.assertTrue(torch.equal(batches[0]["labels"], torch.tensor([[-100, -100, -100, -100, -100, -100, -100, 4, 5, 99]])))
+
+    def test_synth_parquet_preserves_multi_paragraph_query_boundary(self):
+        import pyarrow as pa
+
+        table = pa.table(
+            {
+                "query": ["Para 1.\n\nPara 2.", "Single para", "Orphan\n\nquery"],
+                "synthetic_reasoning": ["Step 1.", None, None],
+                "synthetic_answer": ["Ans 1.", "Ans 2.", ""],
+            }
+        )
+
+        texts = parquet_table_to_texts(table, "synth")
+
+        self.assertEqual(len(texts), 2)
+        prefix0, body0 = masked_prefix_and_body(texts[0])
+        self.assertEqual(prefix0, "Para 1.\n\nPara 2.\n---\n")
+        self.assertEqual(body0, "Step 1.\n\nAns 1.")
+        prefix1, body1 = masked_prefix_and_body(texts[1])
+        self.assertEqual(prefix1, "Single para\n---\n")
+        self.assertEqual(body1, "Ans 2.")
 
     def test_cce_causal_lm_loss_uses_hidden_states_without_full_logits(self):
         captured = {}

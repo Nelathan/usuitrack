@@ -293,9 +293,12 @@ def parquet_table_to_texts(table, dataset_format: DatasetFormat = "auto") -> lis
         )
         texts = []
         for query, reasoning, answer in rows:
-            parts = [part for part in (query, reasoning, answer) if part]
-            if parts:
-                texts.append("\n\n".join(parts))
+            query_text = str(query) if query else ""
+            body = "\n\n".join(str(part) for part in (reasoning, answer) if part)
+            if query_text.strip() and body.strip():
+                # Join with SYNTH_DIVIDER directly so multi-paragraph queries
+                # (containing "\n\n") are not split mid-query by masked_prefix_and_body.
+                texts.append(f"{query_text}{SYNTH_DIVIDER}{body}")
         return texts
     raise ValueError(f"Unsupported parquet schema/format, format={dataset_format}, columns={table.column_names}")
 
