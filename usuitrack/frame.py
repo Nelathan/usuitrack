@@ -25,7 +25,7 @@ RANK_CAP = 256
 FULL_SHARE = 2
 
 # Polar Express's converged triple: one step pulls a near-orthonormal frame back
-# onto the Stiefel manifold (SPEC step 4).
+# onto the Stiefel manifold (SPEC step 6).
 RETRACTION_COEFFICIENTS = (1.875, -1.25, 0.375)
 # The frame's polar: Newton-Schulz, then the retraction as one more iteration on the same Gram.
 FOLLOW_SCHEDULE = NEWTON_SCHULZ_COEFFICIENTS + (RETRACTION_COEFFICIENTS,)
@@ -64,7 +64,7 @@ def rank(shape: torch.Size, rank_fraction: float) -> int:
 
 def draw(length: int, rank: int, generator: torch.Generator, dtype: torch.dtype) -> Tensor:
     """A random `rank`-dim orthonormal frame on a side of `length`, in `dtype`: the QR of a Gaussian draw from
-    `generator` (SPEC step 2)."""
+    `generator` (SPEC "Frame initialization")."""
 
     gaussian = torch.randn(length, rank, device=generator.device, dtype=torch.float32, generator=generator)
     return torch.linalg.qr(gaussian).Q.to(dtype).contiguous()
@@ -72,7 +72,7 @@ def draw(length: int, rank: int, generator: torch.Generator, dtype: torch.dtype)
 
 def project_and_aim(grad: Tensor, frame: Tensor, moment: Tensor) -> tuple[Tensor, Tensor]:
     """The held-frame projection `Z = G Q`, and the persistence aim `A = G^T M`
-    built from the previous step's moment (SPEC steps 3-4). `Z` keeps the
+    built from the previous step's moment (SPEC step 2). `Z` keeps the
     gradient's dtype; the aim is fp32."""
 
     return grad @ frame, grad.float().mT @ moment.float()
@@ -103,12 +103,12 @@ class Moved(NamedTuple):
     """The moved frame, rounded to the stored frame's dtype."""
     rotation: Tensor
     """`[r, r]`, fp32: the in-span rotation between the old and new frames as
-    stored, which the moment is carried by (SPEC step 6)."""
+    stored, which the moment is carried by (SPEC step 7)."""
 
 
 def follow(stored: Tensor, aim: Tensor, eta: float = 0.07) -> Moved:
     """One Grassmann geodesic step of angle `eta` along the polar factor of
-    `aim`'s horizontal tangent `H = A - Q (Q^T A)` (SPEC step 4); per frame of a
+    `aim`'s horizontal tangent `H = A - Q (Q^T A)` (SPEC step 6); per frame of a
     `[b, d, r]` stack too.
 
     `H` is normalized before Newton-Schulz so scale invariance holds even for

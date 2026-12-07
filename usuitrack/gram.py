@@ -1,4 +1,4 @@
-"""SPEC step 7 on CUDA: the polar map's `r x r` iterations (`polar.gram_polynomial`) in one
+"""SPEC step 4 on CUDA: the polar map's `r x r` iterations (`polar.gram_polynomial`) in one
 Triton program per matrix, so a schedule is one launch rather than a chain of small GEMMs.
 
 The program's matrices live in a scratch in global memory, L2-resident at these sizes, and

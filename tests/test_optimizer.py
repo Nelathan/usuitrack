@@ -388,7 +388,7 @@ def test_the_update_is_invariant_to_gradient_scale():
 
 
 def test_lr_is_the_relative_step_in_every_module():
-    """SPEC step 8: `||dW|| / ||W||` is `lr` whatever the shape, side or scale.
+    """SPEC step 5: `||dW|| / ||W||` is `lr` whatever the shape, side or scale.
     The polar map's singular values are not exactly one, hence a tolerance on
     shapes; the weight's scale enters exactly."""
 
@@ -703,7 +703,7 @@ def test_agreement_reads_the_moment_before_this_step_not_after():
 
 
 def test_the_trust_rule_refuses_a_zero_matrix():
-    """SPEC step 8: the step is sized against `||W||`, so a zero matrix would never move."""
+    """SPEC step 5: the step is sized against `||W||`, so a zero matrix would never move."""
 
     with pytest.raises(ValueError, match="zero matrix"):
         UsuiTrack([torch.nn.Parameter(torch.randn(ROWS, COLS)), torch.nn.Parameter(torch.zeros(ROWS, COLS))], rank_fraction=RANK_FRACTION)
@@ -711,9 +711,8 @@ def test_the_trust_rule_refuses_a_zero_matrix():
 
 @pytest.mark.parametrize("release", [False, True])
 def test_a_zero_or_non_finite_first_gradient_fits_an_orthonormal_frame_and_moves_nothing(release):
-    """SPEC step 2: the fit takes the first gradient as it is, sanitized; a zero
-    one fits an arbitrary orthonormal frame, and its zero moment writes nothing,
-    decay aside."""
+    """Zero or non-finite first gradient leaves the random orthonormal frame intact
+    and writes nothing."""
 
     torch.manual_seed(0)
     base = torch.randn(ROWS, COLS)
@@ -733,7 +732,7 @@ def test_a_zero_or_non_finite_first_gradient_fits_an_orthonormal_frame_and_moves
 def test_random_frames_are_drawn_at_build_orthonormal_and_reproducible():
     """Every tracked matrix holds a random orthonormal frame before its first
     gradient, drawn from a private generator, so the same build draws the same
-    frames and training's random stream never shifts (SPEC step 2)."""
+    frames and training's random stream never shifts (SPEC "Frame initialization")."""
 
     def build():
         weights = [torch.nn.Parameter(torch.zeros(ROWS, COLS)), torch.nn.Parameter(torch.zeros(COLS, ROWS))]
@@ -764,7 +763,7 @@ def test_a_load_without_state_keeps_a_random_frame():
 
 
 def _fixed_size(shape):
-    """SPEC step 8, fixed rule: the norm of a step whose moment fills its rank."""
+    """SPEC step 5, fixed rule: the norm of a step whose moment fills its rank."""
 
     rows, cols = shape
     return math.sqrt(max(1.0, rows / cols) * frame.rank(torch.Size(shape), RANK_FRACTION))

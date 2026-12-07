@@ -20,16 +20,15 @@ from .diagnostics import Diagnostics, weight_reads as _weight_reads
 from .polar import unit_polar
 from .stochastic import round_into
 
-# The frame's Grassmann geodesic angle per step, in radians (SPEC step 4).
+# The frame's Grassmann geodesic angle per step, in radians (SPEC step 6).
 TRACKER_ETA = 0.07
 
-# How a param group sizes its write (SPEC step 8): against the weight's norm, or
+# How a param group sizes its write (SPEC step 5): against the weight's norm, or
 # by the matrix's shape alone.
 STEP_RULES = ("trust", "fixed")
 
 # A block's transient cap (SPEC "Blocks"): same-shaped matrices step together
-# until their batched work would pass it. Its trade of launches against peak on
-# nanodit: FACTS on `lab`, "The CUDA write takes"; as a peak on Anima, unmeasured.
+# until their batched work would pass it.
 BLOCK_BYTES = 256 * 2**20
 # The CUDA write launches one grid row per member, and a grid's third axis holds 65535.
 BLOCK_MEMBERS = 65535
@@ -132,16 +131,16 @@ class UsuiTrack(Optimizer):
 
     A param group's `step_rule` is `"trust"` (default): `lr` is the relative
     step, against `||W||`. `"fixed"` sizes the step by the matrix's shape
-    instead, so a zero-initialized matrix moves (SPEC step 8); a zero matrix under
+    instead, so a zero-initialized matrix moves (SPEC step 5); a zero matrix under
     `"trust"` would never move and is refused.
 
     Each tracked matrix draws a random orthonormal frame on its device when its
-    group is added, so place the model first (SPEC step 2).
+    group is added, so place the model first (SPEC "Frame initialization").
 
     A param group's `norm_bounds` is `(low, high)`, absolute Frobenius norms
     for each `[m, n]` matrix (per slice for a 3D `[k, m, n]` stack), either side
     `None` for open; the default `(None, None)` bounds nothing. After each write
-    the norm is clamped into the bounds; `low == high` pins it (SPEC step 8).
+    the norm is clamped into the bounds; `low == high` pins it (SPEC step 5).
     """
 
     def __init__(
@@ -348,7 +347,7 @@ class UsuiTrack(Optimizer):
 
     @torch.no_grad()
     def _prepare(self, param: Tensor) -> None:
-        """Phase one, SPEC steps 1-4: sanitize, project into the held frame, aim, free `G`.
+        """Phase one, SPEC steps 1-2: sanitize, project into the held frame, aim, free `G`.
         Multiple calls before `step()` accumulate into pending work (both `Z` and `A` are linear in `G`)."""
 
         grad = param.grad
@@ -401,8 +400,8 @@ class UsuiTrack(Optimizer):
         return loss
 
     def _step_block(self, group: dict, block: Block, entries: list[tuple[int, int, Prepared]]) -> None:
-        """Phase two for a block's members, batched: SPEC steps 5-8, then the frame
-        moves and the moment is committed."""
+        """Phase two for a block's members, batched: SPEC steps 3-7 (blend moment,
+        polar direction, write weights, move frame, transport and commit moment)."""
 
         members = [i for start, count, _prepared in entries for i in range(start, start + count)]
         prepared = [item for _start, _count, item in entries]
@@ -412,20 +411,20 @@ class UsuiTrack(Optimizer):
         moment = self._blend_moment(owners, block.take("moment", index), prepared, group["beta"], block.full)
         frames = None if block.full else block.take("frame", index)
         self._write_weights(group, block, slices, owners, unit_polar(moment), frames)
-        # The weights were lifted through the held frames; only now do they move.
-        # Matrices whose frame was fitted this step have no aim and hold still.
+        # The weights were lifted through the held frames; only now do they move (SPEC steps 6-7).
+        # Full-space matrices have no frame (`aim is None`) and skip frame motion.
         if prepared[0].aim is not None:
             moved = frame.follow(frames, _batch([item.aim for item in prepared], 2), TRACKER_ETA)
             if self.diagnostics is not None:
                 self.diagnostics.frame_move(owners, frames, moved)
-            # SPEC step 6: the frame is stored, the moment follows its in-span
+            # SPEC step 7: the frame is stored, the moment follows its in-span
             # rotation, then is rounded once.
             block.put("frame", index, moved.frame)
             moment = moment @ moved.rotation
         block.put_rounded("moment", index, moment)
 
     def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float, full: bool) -> Tensor:
-        """SPEC step 5: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit."""
+        """SPEC step 3: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit."""
 
         projected = _batch([item.projected for item in prepared], 2).float()
         projected_norm = torch.linalg.vector_norm(projected, dim=(-2, -1))
@@ -439,7 +438,7 @@ class UsuiTrack(Optimizer):
         return moment
 
     def _write_weights(self, group: dict, block: Block, params: list[Tensor], owners: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
-        """SPEC step 8: `W -= lr size lift(O)` for each member, norm-clamped and rounded once
+        """SPEC step 5: `W -= lr size lift(O)` for each member, norm-clamped and rounded once
         (`O` itself, oriented back, in the full space, `frames` `None`);
         on CUDA by the Triton write (`write.py`), elsewhere in eager PyTorch."""
 

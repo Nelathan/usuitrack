@@ -5,7 +5,7 @@ from usuitrack import frame, polar
 
 
 def _iterated(matrix: torch.Tensor, schedule) -> torch.Tensor:
-    """SPEC step 7's iteration on X itself, in float64: X <- (a I + b H + c H^2) X, H = X X^T."""
+    """SPEC step 4's iteration on X itself, in float64: X <- (a I + b H + c H^2) X, H = X X^T."""
     x = matrix.double()
     transposed = x.shape[-2] > x.shape[-1]
     x = x.mT if transposed else x

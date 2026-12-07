@@ -1,4 +1,4 @@
-"""SPEC step 8 on CUDA: a block's weight write in two Triton passes, through a
+"""SPEC step 5 on CUDA: a block's weight write in two Triton passes, through a
 table of weight pointers, so nothing is stacked or copied back (SPEC "Blocks").
 
 The measure pass reads `W` for `||W||^2` and, under norm bounds, `<W, L>` and

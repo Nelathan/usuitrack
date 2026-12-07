@@ -1,6 +1,6 @@
 """The update's direction: Aurora's row balance, then the Newton-Schulz polar map.
 
-SPEC step 7. Both are reimplemented from their methods; neither is a runtime
+SPEC step 4. Both are reimplemented from their methods; neither is a runtime
 dependency.
 """
 
@@ -12,7 +12,7 @@ import math
 import torch
 from torch import Tensor
 
-# Per-step-tuned quintic schedule of the Muon lineage (SPEC step 7 credits it).
+# Per-step-tuned quintic schedule of the Muon lineage (SPEC step 4 credits it).
 NEWTON_SCHULZ_COEFFICIENTS = (
     (4.0848, -6.8946, 2.9270),
     (3.9505, -6.3029, 2.6377),
@@ -49,7 +49,7 @@ def newton_schulz(matrix: Tensor, schedule: tuple[tuple[float, float, float], ..
     """Approximate polar factor of `matrix`, or of each matrix in a `[b, m, n]` stack, in fp32.
 
     Every iterate is `X C` for an `r x r` polynomial `C` in the short-side Gram `X^T X`, so
-    the schedule runs on the Gram and one product closes it (SPEC step 7).
+    the schedule runs on the Gram and one product closes it (SPEC step 4).
     """
 
     work = matrix.float()

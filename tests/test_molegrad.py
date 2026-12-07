@@ -371,8 +371,7 @@ def _zero_target_batch(seed):
 
 
 def test_a_zero_first_gradient_fits_an_orthonormal_frame_and_moves_no_weight():
-    """SPEC step 2: the fit takes the first gradient as it is; a zero one fits an
-    arbitrary orthonormal frame, and its zero moment writes nothing."""
+    """Zero first gradient leaves the random orthonormal frame intact and moves no weight."""
 
     block, optimizer = _setup()
     Molegrad(block, optimizer)
