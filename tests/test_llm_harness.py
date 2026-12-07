@@ -731,12 +731,12 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
             ("model.layers.1.mlp.up_proj.weight", w_large),
             ("model.layers.0.self_attn.q_proj.weight", w_rank1),
         ]
-        init_sq = {id(p): float(p.detach().float().square().sum().item()) for _n, p in named}
+        init_norms = {p: float(p.detach().float().norm().item()) for _n, p in named}
         # Scale w_large by 2x to verify norm_ratio tracks drift cleanly.
         with torch.no_grad():
             w_large.mul_(2.0)
 
-        got = measure_weight_reads(named, init_sq)
+        got = measure_weight_reads(named, init_norms)
 
         def exact(w):
             sv = torch.linalg.svdvals(w.detach().float())
@@ -751,7 +751,7 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         f_r, sr_r, pr_r = exact(w_rank1)
 
         self.assertAlmostEqual(got["weights/norm"], math.sqrt(f_s + f_l + f_r), places=4)
-        expected_ratio = math.sqrt((f_s + f_l + f_r) / sum(init_sq.values()))
+        expected_ratio = math.sqrt((f_s + f_l + f_r) / sum(n**2 for n in init_norms.values()))
         self.assertAlmostEqual(got["weights/norm_ratio"], expected_ratio, places=5)
         self.assertAlmostEqual(got["stable_rank/mlp.up_proj"], 0.5 * (sr_s + sr_l), delta=1e-3)
         self.assertAlmostEqual(got["participation/mlp.up_proj"], 0.5 * (pr_s + pr_l), places=5)
@@ -760,7 +760,7 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         self.assertAlmostEqual(got["norm_ratio/self_attn.q_proj"], 1.0, places=5)
         self.assertAlmostEqual(
             got["norm_ratio/mlp.up_proj"],
-            math.sqrt((f_s + f_l) / (init_sq[id(w_small)] + init_sq[id(w_large)])),
+            math.sqrt((f_s + f_l) / (init_norms[w_small] ** 2 + init_norms[w_large] ** 2)),
             places=5,
         )
 
