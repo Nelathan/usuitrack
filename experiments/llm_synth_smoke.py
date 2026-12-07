@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,10 +39,11 @@ DEFAULT_LORA_RANK = 44
 DEFAULT_LORA_ALPHA = 44
 
 ParamScope = Literal["full", "broad-no-embeddings", "matrices-no-embeddings"]
-BatchingMode = Literal["eos_packed_no_mask", "synth_right_padded_no_mask"]
+BatchingMode = Literal["eos_packed_no_mask", "synth_right_padded_no_mask", "synth_packed"]
 DatasetFormat = Literal["auto", "synth", "profile_text", "text"]
 SYNTH_DIVIDER = "\n---\n"
 PROFILE_TEXT_DIVIDER = "\n\n---\n\n"
+PACKED_BFD_WINDOW = 64
 
 
 @dataclass(frozen=True)
@@ -655,20 +657,166 @@ def make_right_padded_batches(
             labels = labels[:seq_len]
         if not any(label != -100 for label in labels):
             continue
-        padding = seq_len - len(input_ids)
+        real_len = len(input_ids)
+        padding = seq_len - real_len
         if padding > 0:
             input_ids.extend([pad_token_id] * padding)
             labels.extend([-100] * padding)
-        rows.append((input_ids, labels))
+        rows.append((input_ids, labels, real_len))
         if len(rows) >= needed_rows:
             break
 
     if len(rows) < needed_rows:
         raise RuntimeError(f"not enough usable examples to build right-padded batches: need {needed_rows}, got {len(rows)}")
 
-    input_tensor = torch.tensor([row[0] for row in rows], dtype=torch.long).view(max(min_batches, 1), batch_size, seq_len).to(device)
-    label_tensor = torch.tensor([row[1] for row in rows], dtype=torch.long).view(max(min_batches, 1), batch_size, seq_len).to(device)
-    return [{"input_ids": input_batch, "labels": label_batch} for input_batch, label_batch in zip(input_tensor, label_tensor)]
+    num_batches = max(min_batches, 1)
+    input_tensor = torch.tensor([row[0] for row in rows], dtype=torch.long).view(num_batches, batch_size, seq_len).to(device)
+    label_tensor = torch.tensor([row[1] for row in rows], dtype=torch.long).view(num_batches, batch_size, seq_len).to(device)
+    real_counts = [sum(row[2] for row in rows[i * batch_size : (i + 1) * batch_size]) for i in range(num_batches)]
+    return [
+        {"input_ids": input_batch, "labels": label_batch, "real_tokens": real_tokens, "num_docs": batch_size}
+        for input_batch, label_batch, real_tokens in zip(input_tensor, label_tensor, real_counts, strict=True)
+    ]
+
+
+def make_synth_packed_batches(
+    tokenizer,
+    examples: list[tuple[str, str]],
+    device: torch.device,
+    batch_size: int,
+    seq_len: int,
+    min_batches: int,
+    grad_accum_steps: int = 1,
+    window: int = PACKED_BFD_WINDOW,
+) -> list[dict[str, Any]]:
+    """Pack documents into `(1, micro_tokens)` sequences via order-preserving online
+    best-fit packing (`window` open bins, FIFO emission) with explicit document
+    boundaries (`position_ids`, `cu_seqlens`) and boundary label masking."""
+
+    eos_token_id = tokenizer.eos_token_id
+    pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos_token_id
+    if eos_token_id is None or pad_token_id is None:
+        raise RuntimeError("tokenizer must define eos_token_id and pad_token_id or eos fallback for packed batches")
+    if grad_accum_steps <= 0 or (batch_size * seq_len) % grad_accum_steps:
+        raise ValueError(f"grad_accum_steps ({grad_accum_steps}) must divide batch_size * seq_len ({batch_size * seq_len})")
+    if window <= 0:
+        raise ValueError(f"packing window must be positive, got {window}")
+
+    micro_tokens = (batch_size * seq_len) // grad_accum_steps
+    needed_micro_batches = max(min_batches, 1) * grad_accum_steps
+    bos_token_id = tokenizer.bos_token_id
+
+    open_bins: list[dict[str, Any]] = []
+    completed_bins: list[dict[str, Any]] = []
+
+    def new_bin(doc_ids: list[int], doc_labels: list[int]) -> dict[str, Any]:
+        return {
+            "input_ids": list(doc_ids),
+            "labels": list(doc_labels),
+            "doc_lengths": [len(doc_ids)],
+            "remaining": micro_tokens - len(doc_ids),
+        }
+
+    for text, masked_prefix in examples:
+        text_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        if not text_ids:
+            continue
+        prefix_ids = tokenizer(masked_prefix, add_special_tokens=False)["input_ids"] if masked_prefix else []
+        doc_ids = ([bos_token_id] if bos_token_id is not None else []) + text_ids + [eos_token_id]
+        doc_labels = doc_ids.copy()
+        # Always mask each packed document's first token so causal shift never
+        # supervises the previous document's EOS predicting the next document's start.
+        masked_until = max((1 if bos_token_id is not None else 0) + min(len(prefix_ids), len(text_ids)), 1)
+        doc_labels[:masked_until] = [-100] * masked_until
+        if len(doc_ids) > micro_tokens:
+            doc_ids = doc_ids[:micro_tokens]
+            doc_labels = doc_labels[:micro_tokens]
+        if not any(label != -100 for label in doc_labels):
+            continue
+
+        doc_len = len(doc_ids)
+        best_idx = -1
+        best_slack = micro_tokens + 1
+        for idx, candidate in enumerate(open_bins):
+            slack = candidate["remaining"] - doc_len
+            if 0 <= slack < best_slack:
+                best_idx = idx
+                best_slack = slack
+                if slack == 0:
+                    break
+        if best_idx >= 0:
+            chosen = open_bins[best_idx]
+            chosen["input_ids"].extend(doc_ids)
+            chosen["labels"].extend(doc_labels)
+            chosen["doc_lengths"].append(doc_len)
+            chosen["remaining"] -= doc_len
+        else:
+            if len(open_bins) >= window:
+                completed_bins.append(open_bins.pop(0))
+                if len(completed_bins) >= needed_micro_batches:
+                    break
+            open_bins.append(new_bin(doc_ids, doc_labels))
+
+        while open_bins and open_bins[0]["remaining"] == 0:
+            completed_bins.append(open_bins.pop(0))
+            if len(completed_bins) >= needed_micro_batches:
+                break
+        if len(completed_bins) >= needed_micro_batches:
+            break
+
+    while len(completed_bins) < needed_micro_batches and open_bins:
+        completed_bins.append(open_bins.pop(0))
+
+    if len(completed_bins) < needed_micro_batches:
+        raise RuntimeError(
+            f"not enough usable examples to build synth_packed batches: need {needed_micro_batches} micro-batches, got {len(completed_bins)}"
+        )
+
+    finalized: list[dict[str, Any]] = []
+    for entry in completed_bins[:needed_micro_batches]:
+        input_ids = entry["input_ids"]
+        labels = entry["labels"]
+        doc_lengths = entry["doc_lengths"]
+        real_tokens = len(input_ids)
+        position_ids: list[int] = []
+        cu_seqlens = [0]
+        for length in doc_lengths:
+            position_ids.extend(range(length))
+            cu_seqlens.append(cu_seqlens[-1] + length)
+        pad_len = micro_tokens - real_tokens
+        if pad_len > 0:
+            # Isolate tail padding as its own dummy document so neither attention
+            # nor linear-attention/conv state mixes padding with the last real doc.
+            input_ids.extend([pad_token_id] * pad_len)
+            labels.extend([-100] * pad_len)
+            position_ids.extend(range(pad_len))
+            cu_seqlens.append(micro_tokens)
+        finalized.append(
+            {
+                "input_ids": input_ids,
+                "labels": labels,
+                "position_ids": position_ids,
+                "cu_seqlens": cu_seqlens,
+                "real_tokens": real_tokens,
+                "num_docs": len(doc_lengths),
+            }
+        )
+
+    batches: list[dict[str, Any]] = []
+    for start in range(0, needed_micro_batches, grad_accum_steps):
+        group = finalized[start : start + grad_accum_steps]
+        batches.append(
+            {
+                "input_ids": torch.tensor([mb["input_ids"] for mb in group], dtype=torch.long, device=device),
+                "labels": torch.tensor([mb["labels"] for mb in group], dtype=torch.long, device=device),
+                "position_ids": torch.tensor([mb["position_ids"] for mb in group], dtype=torch.long, device=device),
+                "cu_seqlens": tuple(torch.tensor(mb["cu_seqlens"], dtype=torch.long, device=device) for mb in group),
+                "cu_seqlens_cpu": tuple(torch.tensor(mb["cu_seqlens"], dtype=torch.long, device="cpu") for mb in group),
+                "real_tokens": sum(mb["real_tokens"] for mb in group),
+                "num_docs": sum(mb["num_docs"] for mb in group),
+            }
+        )
+    return batches
 
 
 def make_batches(
@@ -680,21 +828,367 @@ def make_batches(
     min_batches: int,
     batching: BatchingMode,
     stream: Literal["synth", "source"],
+    grad_accum_steps: int = 1,
 ):
     if batching == "eos_packed_no_mask":
         return make_packed_batches(tokenizer, texts, device, batch_size, seq_len, min_batches)
     if batching == "synth_right_padded_no_mask":
         examples = synth_masked_examples(texts) if stream == "synth" else full_lm_examples(texts)
         return make_right_padded_batches(tokenizer, examples, device, batch_size, seq_len, min_batches)
+    if batching == "synth_packed":
+        examples = synth_masked_examples(texts) if stream == "synth" else full_lm_examples(texts)
+        return make_synth_packed_batches(tokenizer, examples, device, batch_size, seq_len, min_batches, grad_accum_steps=grad_accum_steps)
     raise ValueError(f"unknown batching mode: {batching}")
 
 
-def batch_tokens(batch: dict[str, torch.Tensor]) -> int:
+def split_micro_batches(batch: Mapping[str, Any], grad_accum_steps: int) -> list[dict[str, Any]]:
+    if "cu_seqlens" in batch:
+        if len(batch["cu_seqlens"]) != grad_accum_steps:
+            raise ValueError(f"packed batch holds {len(batch['cu_seqlens'])} micro-batches, expected {grad_accum_steps}")
+        return [
+            {
+                "input_ids": batch["input_ids"][idx : idx + 1],
+                "labels": batch["labels"][idx : idx + 1],
+                "position_ids": batch["position_ids"][idx : idx + 1],
+                "cu_seqlens": batch["cu_seqlens"][idx],
+                "cu_seqlens_cpu": batch["cu_seqlens_cpu"][idx],
+            }
+            for idx in range(grad_accum_steps)
+        ]
+    tensor_keys = [key for key, value in batch.items() if torch.is_tensor(value)]
+    return [dict(zip(tensor_keys, rows)) for rows in zip(*(batch[key].chunk(grad_accum_steps) for key in tensor_keys))]
+
+
+def batch_tokens(batch: Mapping[str, Any]) -> int:
     return int(batch["input_ids"].numel())
 
 
-def batch_supervised_tokens(batch: dict[str, torch.Tensor]) -> int:
+def batch_supervised_tokens(batch: Mapping[str, Any]) -> int:
     return int((batch["labels"] != -100).sum().item())
+
+
+def batch_real_tokens(batch: Mapping[str, Any]) -> int:
+    if "real_tokens" in batch:
+        return int(batch["real_tokens"])
+    return batch_tokens(batch)
+
+
+def batch_doc_count(batch: Mapping[str, Any]) -> int:
+    if "num_docs" in batch:
+        return int(batch["num_docs"])
+    return int(batch["input_ids"].shape[0])
+
+
+def install_packed_isolation(model: torch.nn.Module, batching: BatchingMode) -> None:
+    """Install verified zero-leakage packed-document isolation on supported models.
+
+    Strictly harness-side: patches only the loaded model instance (never `usuitrack/`
+    or HF's cache) and fails loudly on any architecture without verified isolation.
+    """
+
+    if batching != "synth_packed":
+        return
+    base = getattr(model, "model", None)
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if base is None:
+        raise RuntimeError("--batching synth_packed requires a causal LM with a .model module")
+
+    if model_type == "lfm3" and type(base).__name__ == "Lfm3Model":
+        # LFM3 natively isolates packed docs across Lfm3ShortConv (via restarting
+        # position_ids -> seq_idx) and attention; flex_attention keeps attention
+        # sparse O(sum L_i^2) instead of a dense 4D [1, 1, T, T] SDPA mask.
+        if getattr(model.config, "_attn_implementation", None) != "flex_attention":
+            model.set_attn_implementation("flex_attention")
+        setattr(base, "_usuitrack_packed_backend", "lfm3")
+        return
+
+    if model_type == "olmicro" and type(base).__name__ == "OlmicroModel":
+        from torch.nn.attention.flex_attention import BlockMask, flex_attention
+        from transformers.modeling_outputs import BaseModelOutputWithPast
+
+        compiled_flex_attention = torch.compile(flex_attention)
+
+        for layer_idx, layer in enumerate(base.layers):
+            layer_type = base.config.layer_types[layer_idx]
+            if layer_type == "linear_attention":
+                gdn = layer.linear_attn
+                if (
+                    gdn.q_conv1d.__class__.__name__ != "ShortConvolution"
+                    or getattr(gdn.chunk_gated_delta_rule, "__name__", "") != "chunk_gated_delta_rule"
+                ):
+                    raise RuntimeError(
+                        "--batching synth_packed on Olmicro requires flash-linear-attention (fla) ShortConvolution and chunk_gated_delta_rule"
+                    )
+                orig_gdn_forward = gdn.forward
+
+                def make_gdn_forward(orig):
+                    def packed_gdn_forward(
+                        self,
+                        hidden_states: torch.Tensor,
+                        cache_params=None,
+                        attention_mask: torch.Tensor | None = None,
+                        cu_seqlens: torch.Tensor | None = None,
+                        cu_seqlens_cpu: torch.Tensor | None = None,
+                        **kwargs,
+                    ) -> torch.Tensor:
+                        if cu_seqlens is None:
+                            return orig(hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs)
+                        if cache_params is not None:
+                            raise RuntimeError("Packed OlmicroGatedDeltaNet does not support caching")
+                        batch_size, seq_len, _ = hidden_states.shape
+                        if batch_size != 1:
+                            raise RuntimeError(f"Packed OlmicroGatedDeltaNet requires batch_size=1, got {batch_size}")
+                        q = self.q_proj(hidden_states)
+                        k = self.k_proj(hidden_states)
+                        v = self.v_proj(hidden_states)
+                        q, _ = self.q_conv1d(q, cache=None, use_precomputed=False, output_final_state=False, cu_seqlens=cu_seqlens)
+                        k, _ = self.k_conv1d(k, cache=None, use_precomputed=False, output_final_state=False, cu_seqlens=cu_seqlens)
+                        v, _ = self.v_conv1d(v, cache=None, use_precomputed=False, output_final_state=False, cu_seqlens=cu_seqlens)
+                        q = q.view(batch_size, seq_len, -1, self.head_k_dim)
+                        k = k.view(batch_size, seq_len, -1, self.head_k_dim)
+                        v = v.view(batch_size, seq_len, -1, self.head_v_dim)
+                        if self.num_v_heads > self.num_k_heads:
+                            expand_ratio = self.num_v_heads // self.num_k_heads
+                            q = q.repeat_interleave(expand_ratio, dim=2)
+                            k = k.repeat_interleave(expand_ratio, dim=2)
+                        beta = self.b_proj(hidden_states).sigmoid()
+                        if self.allow_neg_eigval:
+                            beta = beta * 2.0
+                        g = -self.A_log.float().exp() * torch.nn.functional.softplus(self.a_proj(hidden_states).float() + self.dt_bias)
+                        output, _ = self.chunk_gated_delta_rule(
+                            q,
+                            k,
+                            v,
+                            g=g,
+                            beta=beta,
+                            initial_state=None,
+                            output_final_state=False,
+                            use_qk_l2norm_in_kernel=True,
+                            cu_seqlens=cu_seqlens,
+                            cu_seqlens_cpu=cu_seqlens_cpu,
+                        )
+                        gate = self.g_proj(hidden_states)
+                        output = self.o_norm(output.reshape(-1, self.head_v_dim), gate.reshape(-1, self.head_v_dim))
+                        return self.o_proj(output.reshape(batch_size, seq_len, -1))
+
+                    return packed_gdn_forward
+
+                gdn.forward = types.MethodType(make_gdn_forward(orig_gdn_forward), gdn)
+
+                orig_layer_forward = layer.forward
+
+                def make_linear_layer_forward(orig):
+                    def packed_linear_layer_forward(
+                        self,
+                        hidden_states: torch.Tensor,
+                        attention_mask: torch.Tensor | None = None,
+                        position_ids: torch.LongTensor | None = None,
+                        past_key_values=None,
+                        use_cache: bool | None = False,
+                        position_embeddings=None,
+                        output_attentions: bool | None = False,
+                        cu_seqlens: torch.Tensor | None = None,
+                        cu_seqlens_cpu: torch.Tensor | None = None,
+                        **kwargs,
+                    ) -> torch.Tensor:
+                        if cu_seqlens is None:
+                            return orig(
+                                hidden_states,
+                                attention_mask=attention_mask,
+                                position_ids=position_ids,
+                                past_key_values=past_key_values,
+                                use_cache=use_cache,
+                                position_embeddings=position_embeddings,
+                                output_attentions=output_attentions,
+                                **kwargs,
+                            )
+                        residual = hidden_states
+                        hidden_states = self.input_layernorm(hidden_states)
+                        hidden_states = self.linear_attn(
+                            hidden_states=hidden_states,
+                            cache_params=past_key_values,
+                            attention_mask=attention_mask,
+                            cu_seqlens=cu_seqlens,
+                            cu_seqlens_cpu=cu_seqlens_cpu,
+                        )
+                        hidden_states = self.post_attention_layernorm(hidden_states)
+                        hidden_states = residual + hidden_states
+
+                        residual = hidden_states
+                        hidden_states = self.ffn_layernorm(hidden_states)
+                        hidden_states = self.mlp(hidden_states)
+                        hidden_states = self.post_feedforward_layernorm(hidden_states)
+                        return residual + hidden_states
+
+                    return packed_linear_layer_forward
+
+                layer.forward = types.MethodType(make_linear_layer_forward(orig_layer_forward), layer)
+
+            elif layer_type == "full_attention":
+                attn = layer.self_attn
+                orig_attn_forward = attn.forward
+
+                def make_attn_forward(orig):
+                    def packed_attn_forward(
+                        self,
+                        hidden_states: torch.Tensor,
+                        position_embeddings,
+                        attention_mask,
+                        past_key_values=None,
+                        **kwargs,
+                    ):
+                        if not isinstance(attention_mask, BlockMask):
+                            return orig(hidden_states, position_embeddings, attention_mask, past_key_values=past_key_values, **kwargs)
+                        if past_key_values is not None:
+                            raise RuntimeError("Packed OlmicroAttention does not support caching")
+                        input_shape = hidden_states.shape[:-1]
+                        hidden_shape = (*input_shape, -1, self.head_dim)
+                        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2))
+                        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2))
+                        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+                        flex_fn = flex_attention if torch.compiler.is_compiling() else compiled_flex_attention
+                        attn_output = flex_fn(
+                            query_states,
+                            key_states,
+                            value_states,
+                            block_mask=attention_mask,
+                            scale=self.scaling,
+                            enable_gqa=self.num_key_value_groups > 1,
+                        ).transpose(1, 2)
+                        if hasattr(self, "attn_gate"):
+                            gate = torch.sigmoid(self.attn_gate(hidden_states).float()).to(attn_output.dtype)
+                            attn_output = attn_output.reshape(*input_shape, -1) * gate
+                        else:
+                            attn_output = attn_output.reshape(*input_shape, -1)
+                        return self.o_proj(attn_output.contiguous()), None
+
+                    return packed_attn_forward
+
+                attn.forward = types.MethodType(make_attn_forward(orig_attn_forward), attn)
+            else:
+                raise RuntimeError(f"Unsupported Olmicro layer_type for synth_packed: {layer_type!r}")
+
+        orig_base_forward = base.forward
+
+        def packed_base_forward(
+            self,
+            input_ids: torch.LongTensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            position_ids: torch.LongTensor | None = None,
+            past_key_values=None,
+            inputs_embeds: torch.FloatTensor | None = None,
+            use_cache: bool | None = None,
+            cu_seqlens: torch.Tensor | None = None,
+            cu_seqlens_cpu: torch.Tensor | None = None,
+            block_mask=None,
+            **kwargs,
+        ):
+            if cu_seqlens is None:
+                return orig_base_forward(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    inputs_embeds=inputs_embeds,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+            hidden_states = self.embed_norm(inputs_embeds * self.config.embed_scale)
+            for idx, decoder_layer in enumerate(self.layers):
+                if self.config.layer_types[idx] == "linear_attention":
+                    hidden_states = decoder_layer(
+                        hidden_states,
+                        position_embeddings=None,
+                        attention_mask=None,
+                        position_ids=position_ids,
+                        past_key_values=None,
+                        use_cache=False,
+                        cu_seqlens=cu_seqlens,
+                        cu_seqlens_cpu=cu_seqlens_cpu,
+                    )
+                else:
+                    hidden_states = decoder_layer(
+                        hidden_states,
+                        position_embeddings=None,
+                        attention_mask=block_mask,
+                        position_ids=position_ids,
+                        past_key_values=None,
+                        use_cache=False,
+                    )
+            hidden_states = self.norm(hidden_states)
+            return BaseModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=None)
+
+        base.forward = types.MethodType(packed_base_forward, base)
+        setattr(base, "_usuitrack_packed_backend", "olmicro")
+        return
+
+    raise RuntimeError(
+        f"--batching synth_packed requires verified zero-leakage document isolation "
+        f"(implemented for OlmicroModel and Lfm3Model); got model_type={model_type!r}, base={type(base).__name__}"
+    )
+
+
+_COMPILED_DOC_BLOCK_MASK = None
+
+
+def _build_doc_block_mask(doc_ids: torch.Tensor):
+    """Build a sparse doc-causal `BlockMask` via `torch.compile(create_block_mask)`.
+
+    Eager `create_block_mask` materializes a dense `[T, T]` grid (~2.5 GiB at T=16384);
+    the compiled builder fuses the block reduction (~0.3 ms, <1 MiB).
+    """
+
+    global _COMPILED_DOC_BLOCK_MASK
+    if _COMPILED_DOC_BLOCK_MASK is None:
+        from torch.nn.attention.flex_attention import create_block_mask
+
+        @torch.compile
+        def build(ids: torch.Tensor):
+            seq_len = ids.shape[0]
+            return create_block_mask(
+                lambda _b, _h, q_idx, kv_idx: (q_idx >= kv_idx) & (ids[q_idx] == ids[kv_idx]),
+                B=None,
+                H=None,
+                Q_LEN=seq_len,
+                KV_LEN=seq_len,
+                device=ids.device,
+            )
+
+        _COMPILED_DOC_BLOCK_MASK = build
+    return _COMPILED_DOC_BLOCK_MASK(doc_ids)
+
+
+def _packed_base_forward(base, batch: Mapping[str, Any]):
+    backend = getattr(base, "_usuitrack_packed_backend", None)
+    if backend == "olmicro":
+        input_ids = batch["input_ids"]
+        position_ids = batch["position_ids"]
+        cu_seqlens = batch["cu_seqlens"]
+        cu_seqlens_cpu = batch["cu_seqlens_cpu"]
+        torch._dynamo.maybe_mark_dynamic(cu_seqlens, 0)
+        torch._dynamo.maybe_mark_dynamic(cu_seqlens_cpu, 0)
+        doc_ids = (position_ids[0] == 0).cumsum(dim=0, dtype=torch.int32) - 1
+        block_mask = _build_doc_block_mask(doc_ids)
+        return base(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            use_cache=False,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            block_mask=block_mask,
+        )
+    if backend == "lfm3":
+        return base(
+            input_ids=batch["input_ids"],
+            position_ids=batch["position_ids"],
+            attention_mask=None,
+            use_cache=False,
+        )
+    raise RuntimeError(
+        "Packed batch passed to a model without verified packed isolation; call install_packed_isolation() first."
+    )
 
 
 def _inner_causal_lm_modules(model):
@@ -706,40 +1200,42 @@ def _inner_causal_lm_modules(model):
     return base, lm_head
 
 
-def cce_causal_lm_loss(model, batch: dict[str, torch.Tensor], reduction: str = "mean") -> torch.Tensor:
+def cce_causal_lm_loss(model, batch: Mapping[str, Any], reduction: str = "mean") -> torch.Tensor:
     from cut_cross_entropy import linear_cross_entropy
 
     base, lm_head = _inner_causal_lm_modules(model)
-    outputs = base(
-        input_ids=batch["input_ids"],
-        use_cache=False,
-    )
+    if "cu_seqlens" in batch:
+        outputs = _packed_base_forward(base, batch)
+    else:
+        outputs = base(
+            input_ids=batch["input_ids"],
+            use_cache=False,
+        )
     return linear_cross_entropy(outputs.last_hidden_state, lm_head.weight, batch.get("labels", batch["input_ids"]), ignore_index=-100, shift=True, reduction=reduction)
 
 
 @torch.no_grad()
-def evaluate_loss(model, batches) -> tuple[float, dict[str, float]]:
-    """The mean of per-batch token means, as always, plus p10/p50/p90 of the
-    per-sequence token-mean loss: whether a change is broad or carried by a few."""
+def evaluate_loss(model, batches) -> float:
+    """Mean of per-batch token-mean losses across `batches`."""
 
     was_training = model.training
     model.eval()
     try:
-        losses, sequence_losses = [], []
+        losses = []
         for batch in batches:
-            token_losses = cce_causal_lm_loss(model, batch, reduction="none").float()
-            supervised = (batch.get("labels", batch["input_ids"])[:, 1:] != -100).sum(dim=1)
-            losses.append(token_losses.sum() / supervised.sum())
-            sequence_losses.append(token_losses.sum(dim=1)[supervised > 0] / supervised[supervised > 0])
-        quantiles = torch.quantile(torch.cat(sequence_losses), torch.tensor([0.1, 0.5, 0.9], device=losses[0].device)).tolist()
-        return float(torch.stack(losses).mean().cpu()), dict(zip(("p10", "p50", "p90"), quantiles))
+            if "cu_seqlens" in batch:
+                supervised = (batch["labels"][:, 1:] != -100).sum()
+                total_loss = sum(
+                    cce_causal_lm_loss(model, micro_batch, reduction="sum").float()
+                    for micro_batch in split_micro_batches(batch, len(batch["cu_seqlens"]))
+                )
+                losses.append(total_loss / supervised)
+            else:
+                losses.append(cce_causal_lm_loss(model, batch, reduction="mean").float())
+        return float(torch.stack(losses).mean().cpu())
     finally:
         if was_training:
             model.train()
-
-
-def eval_quantile_metrics(name: str, quantiles: dict[str, float] | None) -> dict[str, float]:
-    return {f"eval/{name}_loss_{key}": value for key, value in (quantiles or {}).items()}
 
 
 def train_step(
@@ -768,7 +1264,7 @@ def train_step(
     batch = batches[start_index % len(batches)]
     # Every supervised token of the step weighs the same, whichever micro-batch holds it.
     supervised = (batch["labels"][:, 1:] != -100).sum()
-    micro_batches = [dict(zip(batch, rows)) for rows in zip(*(value.chunk(grad_accum_steps) for value in batch.values()))]
+    micro_batches = split_micro_batches(batch, grad_accum_steps)
     for offset, micro_batch in enumerate(micro_batches):
         loss = cce_causal_lm_loss(model, micro_batch, reduction="sum") / supervised
         if sensors is not None and offset == grad_accum_steps - 1:
@@ -906,6 +1402,7 @@ def run_optimizer(
         torch.cuda.reset_peak_memory_stats(device)
     gc.collect()
     model, tokenizer = load_model_and_tokenizer(model_name, args.model_revision, device, args.activation_checkpointing, args.attn_implementation)
+    install_packed_isolation(model, args.batching)
     adapter_named: list[tuple[str, torch.nn.Parameter]] = []
     if optimizer_name == "lora":
         adapter_named, fallback_named, param_stats = install_state_matched_lora(model, args.param_scope, args.lora_rank, args.lora_alpha)
@@ -928,9 +1425,20 @@ def run_optimizer(
         usuitrack_param_groups = []
         policy_stats = {"effective_rank_min": 0, "effective_rank_max": 0}
     train_batch_count = args.warmup_steps + args.max_steps
-    train_batches = make_batches(tokenizer, train_texts, device, args.batch_size, args.seq_len, train_batch_count, args.batching, "synth")
-    val_batches = make_batches(tokenizer, val_texts, device, args.batch_size, args.seq_len, args.val_blocks, args.batching, "synth")
-    retention_batches = make_batches(tokenizer, retention_texts, device, args.batch_size, args.seq_len, args.retention_val_blocks, args.batching, "source") if retention_texts else None
+    train_batches = make_batches(tokenizer, train_texts, device, args.batch_size, args.seq_len, train_batch_count, args.batching, "synth", grad_accum_steps=args.grad_accum_steps)
+    val_batches = make_batches(tokenizer, val_texts, device, args.batch_size, args.seq_len, args.val_blocks, args.batching, "synth", grad_accum_steps=args.grad_accum_steps)
+    retention_batches = make_batches(tokenizer, retention_texts, device, args.batch_size, args.seq_len, args.retention_val_blocks, args.batching, "source", grad_accum_steps=args.grad_accum_steps) if retention_texts else None
+    measured_train_batches = [train_batches[(args.warmup_steps + step) % len(train_batches)] for step in range(args.max_steps)]
+    mean_seq_tokens = sum(batch_tokens(b) for b in measured_train_batches) / len(measured_train_batches)
+    mean_sup_tokens = sum(batch_supervised_tokens(b) for b in measured_train_batches) / len(measured_train_batches)
+    mean_real_tokens = sum(batch_real_tokens(b) for b in measured_train_batches) / len(measured_train_batches)
+    mean_docs_per_step = sum(batch_doc_count(b) for b in measured_train_batches) / len(measured_train_batches)
+    mean_fill_pct = 100.0 * mean_real_tokens / mean_seq_tokens
+    print(
+        f"train_batch_stats batching={args.batching} mean_seq_tokens={mean_seq_tokens:.1f} "
+        f"mean_sup_tokens={mean_sup_tokens:.1f} mean_docs={mean_docs_per_step:.2f} fill_pct={mean_fill_pct:.2f}",
+        flush=True,
+    )
 
     fallback_optimizer = None
     molegrad = None
@@ -990,8 +1498,8 @@ def run_optimizer(
     base_lrs = optimizer_base_lrs(optimizer)
     fallback_base_lrs = optimizer_base_lrs(fallback_optimizer) if fallback_optimizer is not None else []
 
-    initial_val, initial_q = evaluate_loss(model, val_batches) if not args.skip_validation else (float("nan"), None)
-    initial_retention_val, initial_retention_q = evaluate_loss(model, retention_batches) if retention_batches is not None and not args.skip_validation else (float("nan"), None)
+    initial_val = evaluate_loss(model, val_batches) if not args.skip_validation else float("nan")
+    initial_retention_val = evaluate_loss(model, retention_batches) if retention_batches is not None and not args.skip_validation else float("nan")
     if device.type == "cuda":
         torch.cuda.empty_cache()
     wandb_log(
@@ -999,8 +1507,6 @@ def run_optimizer(
         {
             "eval/target_loss": initial_val if not args.skip_validation else None,
             "eval/source_loss": initial_retention_val if retention_batches is not None and not args.skip_validation else None,
-            **eval_quantile_metrics("target", initial_q),
-            **eval_quantile_metrics("source", initial_retention_q),
         },
         step=0,
     )
@@ -1085,8 +1591,8 @@ def run_optimizer(
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             eval_start = time.perf_counter()
-            eval_val, eval_q = evaluate_loss(model, val_batches)
-            eval_retention_val, eval_retention_q = evaluate_loss(model, retention_batches) if retention_batches is not None else (None, None)
+            eval_val = evaluate_loss(model, val_batches)
+            eval_retention_val = evaluate_loss(model, retention_batches) if retention_batches is not None else None
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             eval_elapsed += time.perf_counter() - eval_start
@@ -1096,8 +1602,6 @@ def run_optimizer(
                 {
                     "eval/target_loss": eval_val,
                     "eval/source_loss": eval_retention_val,
-                    **eval_quantile_metrics("target", eval_q),
-                    **eval_quantile_metrics("source", eval_retention_q),
                 },
                 step=global_step,
             )
@@ -1127,8 +1631,8 @@ def run_optimizer(
             int(memory_result.get("_memory_prior_peak_reserved", 0)),
             *(int(value) for key, value in memory_result.items() if key.endswith("_peak_reserved")),
         )
-    final_val, final_q = evaluate_loss(model, val_batches) if not args.skip_validation else (float("nan"), None)
-    final_retention_val, final_retention_q = evaluate_loss(model, retention_batches) if retention_batches is not None and not args.skip_validation else (float("nan"), None)
+    final_val = evaluate_loss(model, val_batches) if not args.skip_validation else float("nan")
+    final_retention_val = evaluate_loss(model, retention_batches) if retention_batches is not None and not args.skip_validation else float("nan")
     if not args.skip_validation:
         print_final_eval_sample(model, tokenizer, val_texts, args)
         wandb_log(
@@ -1136,8 +1640,6 @@ def run_optimizer(
             {
                 "eval/target_loss": final_val,
                 "eval/source_loss": final_retention_val if retention_batches is not None else None,
-                **eval_quantile_metrics("target", final_q),
-                **eval_quantile_metrics("source", final_retention_q),
             },
             step=global_step,
         )
@@ -1193,11 +1695,14 @@ def run_optimizer(
         "loss_impl": "cce",
         "skip_validation": args.skip_validation,
         "actual_sequence_tokens": batch_tokens(train_batches[0]),
-        "actual_supervised_tokens": batch_supervised_tokens(train_batches[0]),
-        "tokens_per_optimizer_step": batch_tokens(train_batches[0]),
-        "supervised_tokens_per_optimizer_step": batch_supervised_tokens(train_batches[0]),
-        "measured_tokens_per_second": (batch_tokens(train_batches[0]) * args.max_steps) / training_elapsed,
-        "measured_tokens_per_second_with_eval": (batch_tokens(train_batches[0]) * args.max_steps) / measured_elapsed,
+        "actual_supervised_tokens": mean_sup_tokens,
+        "tokens_per_optimizer_step": mean_seq_tokens,
+        "supervised_tokens_per_optimizer_step": mean_sup_tokens,
+        "mean_docs_per_step": mean_docs_per_step,
+        "fill_pct": mean_fill_pct,
+        "measured_tokens_per_second": (mean_seq_tokens * args.max_steps) / training_elapsed,
+        "measured_supervised_tokens_per_second": (mean_sup_tokens * args.max_steps) / training_elapsed,
+        "measured_tokens_per_second_with_eval": (mean_seq_tokens * args.max_steps) / measured_elapsed,
         "matrix_state_bytes": matrix_state_bytes,
         "fallback_state_bytes": fallback_state_bytes,
         "state_bytes": total_state_bytes,
@@ -1205,8 +1710,6 @@ def run_optimizer(
         "final_val_loss": final_val,
         "initial_retention_val_loss": initial_retention_val,
         "final_retention_val_loss": final_retention_val,
-        **{f"final_val_loss_{key}": value for key, value in (final_q or {}).items()},
-        **{f"final_retention_val_loss_{key}": value for key, value in (final_retention_q or {}).items()},
         "retention_val_loss_delta": final_retention_val - initial_retention_val,
         "last_measured_train_loss": scalar(measured_losses[-1]),
         "last_logged_grad_norm": last_finite_scalar(measured_grad_norms),
@@ -1254,7 +1757,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grad-accum-steps", type=int, default=1, help="split each step's --batch-size rows into this many micro-batches")
     parser.add_argument("--val-blocks", type=int, default=8, help="number of validation batches/blocks to build")
     parser.add_argument("--retention-val-blocks", type=int, default=8, help="number of source validation batches/blocks to build")
-    parser.add_argument("--batching", choices=("synth_right_padded_no_mask", "eos_packed_no_mask"), default="synth_right_padded_no_mask", help="batch construction policy; default is faithful SYNTH diagnostics; choose eos_packed_no_mask explicitly for throughput")
+    parser.add_argument("--batching", choices=("synth_right_padded_no_mask", "eos_packed_no_mask", "synth_packed"), default="synth_right_padded_no_mask", help="batch construction policy; default is right-padded SYNTH; synth_packed uses zero-leakage online BFD packing")
     parser.add_argument("--rank-fraction", type=float, default=0.05, help="UsuiTrack rank_fraction: each matrix's rank is this times sqrt(rows * cols)")
     parser.add_argument("--usuitrack-lr", type=float, default=4e-5)
     parser.add_argument("--fallback-lr", type=float, default=DEFAULT_FALLBACK_LR, help="Non-matrix AdamW LR")

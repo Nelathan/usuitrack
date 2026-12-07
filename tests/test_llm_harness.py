@@ -8,8 +8,8 @@ import torch
 
 from usuitrack import UsuiTrack
 
-from experiments.llm_synth_smoke import BackwardMemoryTrace, DEFAULT_LORA_ALPHA, DEFAULT_LORA_RANK, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, DEFAULT_SOURCE_HF_DATASET, build_parser, build_usuitrack_param_groups, install_state_matched_lora, maybe_compile_training_model, packed_text_limit, partition_usuitrack_params, prepare_for_training, select_trainable_params, validate_gradient_release_contract, validate_lora_optimizer_state_dtype, wandb_log
-from experiments.llm_synth_smoke import apply_lr_schedule, cce_causal_lm_loss, gradient_norm_statistics, make_packed_batches, make_right_padded_batches, masked_prefix_and_body, parquet_table_to_texts, synth_masked_examples, train_step
+from experiments.llm_synth_smoke import BackwardMemoryTrace, DEFAULT_LORA_ALPHA, DEFAULT_LORA_RANK, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, DEFAULT_SOURCE_HF_DATASET, build_parser, build_usuitrack_param_groups, evaluate_loss, install_packed_isolation, install_state_matched_lora, maybe_compile_training_model, packed_text_limit, partition_usuitrack_params, prepare_for_training, select_trainable_params, split_micro_batches, validate_gradient_release_contract, validate_lora_optimizer_state_dtype, wandb_log
+from experiments.llm_synth_smoke import apply_lr_schedule, cce_causal_lm_loss, full_lm_examples, gradient_norm_statistics, make_packed_batches, make_right_padded_batches, make_synth_packed_batches, masked_prefix_and_body, parquet_table_to_texts, synth_masked_examples, train_step
 
 
 def assert_param_membership(test_case, param, params, expected: bool) -> None:
@@ -475,6 +475,250 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
             scale = apply_lr_schedule(opt, [1.0], optimizer_step=step, warmup_steps=100, total_steps=1000, final_ratio=0.0, decay="linear", decay_steps=100)
             self.assertAlmostEqual(scale, expected, places=6)
             self.assertAlmostEqual(opt.param_groups[0]["lr"], expected, places=6)
+
+    def test_synth_packed_batches_preserve_boundaries_mask_doc_starts_and_isolate_tail_pad(self):
+        class TokenizerStub:
+            bos_token_id = None
+            eos_token_id = 99
+            pad_token_id = 0
+            vocab = {"Q": 1, "\n": 2, "-": 3, "A": 4, "B": 5, "C": 6, "D": 7}
+
+            def __call__(self, text, add_special_tokens):
+                if add_special_tokens:
+                    raise AssertionError("tokenizer stub called with unexpected kwargs")
+                return {"input_ids": [self.vocab[char] for char in text]}
+
+        # Unmasked source docs (no BOS): every doc's first token must still be masked (-100)
+        # so causal shift never supervises prev_EOS -> next_tok0.
+        examples = full_lm_examples(["AB", "CD", "ABC"])
+        batches = make_synth_packed_batches(
+            TokenizerStub(), examples, torch.device("cpu"), batch_size=2, seq_len=6, min_batches=1, grad_accum_steps=1, window=2
+        )
+        self.assertEqual(len(batches), 1)
+        batch = batches[0]
+        self.assertEqual(tuple(batch["input_ids"].shape), (1, 12))
+        self.assertEqual(batch["real_tokens"], 10)  # (2+1) + (2+1) + (3+1)
+        self.assertEqual(batch["num_docs"], 3)
+        self.assertEqual(batch["cu_seqlens"][0].tolist(), [0, 3, 6, 10, 12])
+        self.assertEqual(batch["cu_seqlens_cpu"][0].tolist(), [0, 3, 6, 10, 12])
+        self.assertEqual(batch["position_ids"][0].tolist(), [0, 1, 2, 0, 1, 2, 0, 1, 2, 3, 0, 1])
+        # Doc starts at 0, 3, 6 and tail pad at 10, 11 must all be -100.
+        self.assertEqual(batch["labels"][0].tolist(), [-100, 5, 99, -100, 7, 99, -100, 5, 6, 99, -100, -100])
+        # Tail pad tokens use pad_token_id.
+        self.assertEqual(batch["input_ids"][0, 10:].tolist(), [0, 0])
+
+        # Online BFD tightest-fit + FIFO emission + grad_accum_steps=2 split.
+        # micro_tokens = 2*6 // 2 = 6. Docs: len 4 ("ABC"+eos), len 5 ("ABCD"+eos), len 2 ("A"+eos).
+        # Bin 0 gets len 4 (rem 2), bin 1 gets len 5 (rem 1), then len 2 fits bin 0 (rem 0) -> bin 0 emitted first!
+        bfd_batches = make_synth_packed_batches(
+            TokenizerStub(),
+            full_lm_examples(["ABC", "ABCD", "A"]),
+            torch.device("cpu"),
+            batch_size=2,
+            seq_len=6,
+            min_batches=1,
+            grad_accum_steps=2,
+            window=2,
+        )
+        micros = split_micro_batches(bfd_batches[0], grad_accum_steps=2)
+        self.assertEqual(len(micros), 2)
+        self.assertEqual(micros[0]["cu_seqlens"].tolist(), [0, 4, 6])
+        self.assertEqual(micros[1]["cu_seqlens"].tolist(), [0, 5, 6])
+
+    def test_install_packed_isolation_rejects_unsupported_model(self):
+        model = TinyLfmForCausalLM()
+        install_packed_isolation(model, "synth_right_padded_no_mask")  # no-op
+        with self.assertRaisesRegex(RuntimeError, "verified zero-leakage document isolation"):
+            install_packed_isolation(model, "synth_packed")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_olmicro_synth_packed_matches_solo_forward_and_backward(self):
+        from cut_cross_entropy import linear_cross_entropy
+        from transformers import AutoModelForCausalLM
+
+        device = torch.device("cuda")
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                DEFAULT_MODEL,
+                revision=DEFAULT_MODEL_REVISION,
+                trust_remote_code=True,
+                dtype=torch.bfloat16,
+                local_files_only=True,
+            ).to(device)
+        except OSError:
+            self.skipTest("cached olmicro-275m-base not available locally")
+
+        prepare_for_training(model, activation_checkpointing=True)
+        install_packed_isolation(model, "synth_packed")
+        trainable_named, _ = select_trainable_params(model, "broad-no-embeddings"), None
+        named_trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+
+        gen = torch.Generator(device=device).manual_seed(0)
+        d1 = torch.randint(10, 1000, (1, 130), generator=gen, device=device)
+        d2 = torch.randint(10, 1000, (1, 210), generator=gen, device=device)
+        d3 = torch.randint(10, 1000, (1, 170), generator=gen, device=device)
+        pad = torch.zeros((1, 50), dtype=torch.long, device=device)
+
+        def mask_prefix(ids, n=20):
+            lbl = ids.clone()
+            lbl[:, :n] = -100
+            return lbl
+
+        l1, l2, l3 = mask_prefix(d1), mask_prefix(d2), mask_prefix(d3)
+        lpad = torch.full_like(pad, -100)
+        solo_sup = sum((l[:, 1:] != -100).sum() for l in (l1, l2, l3))
+
+        model.zero_grad(set_to_none=True)
+        solo_loss = 0.0
+        for ids, lbl in ((d1, l1), (d2, l2), (d3, l3)):
+            h = model.model(input_ids=ids, use_cache=False).last_hidden_state
+            loss = linear_cross_entropy(h, model.lm_head.weight, lbl, ignore_index=-100, shift=True, reduction="sum") / solo_sup
+            loss.backward()
+            solo_loss += loss.item()
+        solo_grads = {n: p.grad.detach().float().cpu() for n, p in named_trainable if p.grad is not None}
+
+        packed_ids = torch.cat([d1, d2, d3, pad], dim=1)
+        packed_lbl = torch.cat([l1, l2, l3, lpad], dim=1)
+        packed_pos = torch.cat([torch.arange(t.shape[1], device=device) for t in (d1, d2, d3, pad)]).unsqueeze(0)
+        cu_cpu = torch.tensor([0, 130, 340, 510, 560], dtype=torch.long)
+        packed_batch = {
+            "input_ids": packed_ids,
+            "labels": packed_lbl,
+            "position_ids": packed_pos,
+            "cu_seqlens": cu_cpu.to(device),
+            "cu_seqlens_cpu": cu_cpu,
+        }
+        model.zero_grad(set_to_none=True)
+        packed_loss = cce_causal_lm_loss(model, packed_batch, reduction="mean")
+        packed_loss.backward()
+
+        self.assertAlmostEqual(packed_loss.item(), solo_loss, delta=2e-3)
+        cosines = []
+        for n, p in named_trainable:
+            if p.grad is not None and n in solo_grads:
+                g1 = solo_grads[n].flatten()
+                g2 = p.grad.detach().float().cpu().flatten()
+                if g1.norm() > 0 and g2.norm() > 0:
+                    cosines.append(torch.nn.functional.cosine_similarity(g1, g2, dim=0).item())
+        cosines.sort()
+        self.assertGreater(cosines[0], 0.98)
+        self.assertGreater(cosines[len(cosines) // 2], 0.999)
+
+        # Bitwise zero leakage: perturbing Doc 1 and tail padding leaves Doc 2+3 hidden states identical.
+        from experiments.llm_synth_smoke import _packed_base_forward
+
+        d1_alt = torch.randint(10, 1000, (1, 130), generator=gen, device=device)
+        pad_alt = torch.randint(10, 1000, (1, 50), generator=gen, device=device)
+        with torch.no_grad():
+            h_orig = _packed_base_forward(model.model, packed_batch).last_hidden_state
+            h_alt = _packed_base_forward(
+                model.model,
+                {**packed_batch, "input_ids": torch.cat([d1_alt, d2, d3, pad_alt], dim=1)},
+            ).last_hidden_state
+        self.assertEqual((h_orig[:, 130:510] - h_alt[:, 130:510]).abs().max().item(), 0.0)
+
+        # Unpacked inference (generate path, cu_seqlens=None) remains intact.
+        model.eval()
+        with torch.no_grad():
+            out = model.generate(input_ids=d1[:, :16], max_new_tokens=2, do_sample=False, use_cache=True)
+        self.assertEqual(out.shape, (1, 18))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_lfm3_synth_packed_matches_solo_forward_and_backward(self):
+        from cut_cross_entropy import linear_cross_entropy
+        from transformers import AutoConfig, AutoModelForCausalLM
+
+        device = torch.device("cuda")
+        try:
+            cfg = AutoConfig.from_pretrained(
+                "LiquidAI/LFM3-1.7B-Base",
+                revision="545fc8f4c7b5fa9f405105274cd29c4f8f44b526",
+                trust_remote_code=True,
+                local_files_only=True,
+            )
+        except OSError:
+            self.skipTest("cached LFM3-1.7B-Base config not available locally")
+
+        # Tiny 3-layer LFM3 covering all three layer types: conv, sliding_attention, full_attention.
+        # Use head_dim=64 and doc lengths >= 128 so flex_attention uses the training kernel rather than decode.
+        cfg.num_hidden_layers = 3
+        cfg.layer_types = ["conv", "sliding_attention", "full_attention"]
+        cfg.hidden_size = 256
+        cfg.intermediate_size = 512
+        cfg.num_attention_heads = 4
+        cfg.num_key_value_heads = 2
+        cfg.head_dim = 64
+        cfg.vocab_size = 256
+        cfg.pad_token_id = 0
+        cfg.sliding_window = 64
+
+        torch.manual_seed(0)
+        model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=True, attn_implementation="sdpa").to(device=device, dtype=torch.bfloat16)
+        prepare_for_training(model, activation_checkpointing=True)
+        install_packed_isolation(model, "synth_packed")
+        self.assertEqual(model.config._attn_implementation, "flex_attention")
+        select_trainable_params(model, "broad-no-embeddings")
+        named_trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+
+        gen = torch.Generator(device=device).manual_seed(0)
+        d1 = torch.randint(10, 200, (1, 130), generator=gen, device=device)
+        d2 = torch.randint(10, 200, (1, 150), generator=gen, device=device)
+        pad = torch.zeros((1, 40), dtype=torch.long, device=device)
+        l1, l2 = d1.clone(), d2.clone()
+        l1[:, :10] = -100
+        l2[:, :10] = -100
+        lpad = torch.full_like(pad, -100)
+        solo_sup = (l1[:, 1:] != -100).sum() + (l2[:, 1:] != -100).sum()
+
+        model.zero_grad(set_to_none=True)
+        solo_loss = 0.0
+        for ids, lbl in ((d1, l1), (d2, l2)):
+            pos = torch.arange(ids.shape[1], device=device).unsqueeze(0)
+            h = model.model(input_ids=ids, position_ids=pos, use_cache=False).last_hidden_state
+            loss = linear_cross_entropy(h, model.lm_head.weight, lbl, ignore_index=-100, shift=True, reduction="sum") / solo_sup
+            loss.backward()
+            solo_loss += loss.item()
+        solo_grads = {n: p.grad.detach().float().cpu() for n, p in named_trainable if p.grad is not None}
+
+        packed_ids = torch.cat([d1, d2, pad], dim=1)
+        packed_lbl = torch.cat([l1, l2, lpad], dim=1)
+        packed_pos = torch.cat([torch.arange(t.shape[1], device=device) for t in (d1, d2, pad)]).unsqueeze(0)
+        cu_cpu = torch.tensor([0, 130, 280, 320], dtype=torch.long)
+        packed_batch = {
+            "input_ids": packed_ids,
+            "labels": packed_lbl,
+            "position_ids": packed_pos,
+            "cu_seqlens": cu_cpu.to(device),
+            "cu_seqlens_cpu": cu_cpu,
+        }
+        model.zero_grad(set_to_none=True)
+        packed_loss = cce_causal_lm_loss(model, packed_batch, reduction="mean")
+        packed_loss.backward()
+
+        self.assertAlmostEqual(packed_loss.item(), solo_loss, delta=2e-3)
+        cosines = []
+        for n, p in named_trainable:
+            if p.grad is not None and n in solo_grads:
+                g1 = solo_grads[n].flatten()
+                g2 = p.grad.detach().float().cpu().flatten()
+                if g1.norm() > 0 and g2.norm() > 0:
+                    cosines.append(torch.nn.functional.cosine_similarity(g1, g2, dim=0).item())
+        cosines.sort()
+        self.assertGreater(cosines[0], 0.98)
+        self.assertGreater(cosines[len(cosines) // 2], 0.999)
+
+        # Bitwise zero leakage: perturbing Doc 1 and tail padding leaves Doc 2 hidden states identical.
+        from experiments.llm_synth_smoke import _packed_base_forward
+
+        d1_alt = torch.randint(10, 200, (1, 130), generator=gen, device=device)
+        pad_alt = torch.randint(10, 200, (1, 40), generator=gen, device=device)
+        with torch.no_grad():
+            h_orig = _packed_base_forward(model.model, packed_batch).last_hidden_state
+            h_alt = _packed_base_forward(
+                model.model,
+                {**packed_batch, "input_ids": torch.cat([d1_alt, d2, pad_alt], dim=1)},
+            ).last_hidden_state
+        self.assertEqual((h_orig[:, 130:280] - h_alt[:, 130:280]).abs().max().item(), 0.0)
 
 
 if __name__ == "__main__":
