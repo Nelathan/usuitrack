@@ -172,6 +172,12 @@ read each key. `grad_capture` (`||G_o Q|| / ||G||`) is reported on
 single-backward `G`-path runs and omitted under `Molegrad` (where `G` is never
 formed) or accumulated `release_matrix_grads`.
 
+For on-demand weight geometry at eval time (zero cost during `step()`), call
+`matrix_opt.weight_reads(roles=..., reference_norms=...)`: it computes global and
+per-role Frobenius norm, `norm_ratio` (against `norm_bounds` ceilings or
+caller-supplied `||W_0||`), normalized `stable_rank`, and exact `participation`
+ratio from shorter-side Gram matrices without full SVD (`usuitrack.diagnostics.WEIGHT_READS`).
+
 UsuiTrack is built for full-parameter training; LoRA is the comparison point
 above, not a mode of operation.
 

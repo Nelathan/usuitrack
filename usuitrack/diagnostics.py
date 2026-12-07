@@ -14,7 +14,8 @@ carries them on its leading dimension.
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Iterable
+from collections.abc import Iterable, Mapping
+import math
 
 import torch
 from torch import Tensor
@@ -50,6 +51,161 @@ READS = {
         "are zeroed and the step proceeds; any count is worth finding upstream."
     ),
 }
+
+WEIGHT_READS = {
+    "weights/norm": "Global Frobenius norm across all tracked 2D matrices and 3D slices.",
+    "weights/norm_ratio": (
+        "Global Frobenius norm divided by the configured upper norm_bounds ceiling "
+        "(or caller-supplied reference_norms, e.g. init ||W_0||)."
+    ),
+    "weights/stable_rank": (
+        "Mean normalized stable rank ||W||_F^2 / (min(m, n) * sigma_max^2) across slices: "
+        "sensitive to rank-1 / top-singular-value spikes."
+    ),
+    "weights/participation": (
+        "Mean normalized participation ratio (sum sigma_i^2)^2 / (min(m, n) * sum sigma_i^4) "
+        "across slices, computed exactly from the shorter-side Gram without SVD: reads bulk rank "
+        "even when sigma_max has a large pretrained spike."
+    ),
+}
+
+
+def _gram_top_eigval(gram: Tensor, steps: int = 30) -> Tensor:
+    """Largest eigenvalue of symmetric PSD `gram`: exact `eigvalsh` for small
+    sides (`<= 64`) and `steps`-step seeded Lanczos otherwise (~25x faster than SVD)."""
+
+    side = gram.shape[0]
+    if side <= 64:
+        return torch.linalg.eigvalsh(gram)[-1]
+    k = min(steps, side)
+    q = torch.randn(side, device=gram.device, dtype=gram.dtype, generator=torch.Generator(gram.device).manual_seed(0))
+    q = q / q.norm().clamp_min(1e-12)
+    q_prev = torch.zeros_like(q)
+    alphas, betas, beta = [], [], gram.new_zeros(())
+    for i in range(k):
+        z = gram @ q - beta * q_prev
+        alpha = torch.dot(q, z)
+        z = z - alpha * q
+        alphas.append(alpha)
+        if i + 1 < k:
+            beta = z.norm()
+            betas.append(beta)
+            q_prev = q
+            q = z / beta.clamp_min(1e-12)
+    tridiag = torch.diag(torch.stack(alphas))
+    if betas:
+        off = torch.stack(betas)
+        tridiag = tridiag + torch.diag(off, 1) + torch.diag(off, -1)
+    return torch.linalg.eigvalsh(tridiag)[-1]
+
+
+@torch.no_grad()
+def weight_reads(
+    param_groups: Iterable[Mapping],
+    roles: Mapping[Tensor, str] | None = None,
+    reference_norms: Mapping[Tensor, float] | None = None,
+    lanczos_steps: int = 30,
+) -> dict[str, float]:
+    """On-demand weight geometry over 2D matrices and 3D `[k, m, n]` stacks.
+
+    Uses shorter-side Gram matrices (`W W^T` or `W^T W`): exact participation ratio
+    from `||G||_F^2 = sum sigma_i^4`, and `sigma_max^2` via `eigvalsh` (`side <= 64`)
+    or Lanczos (`side > 64`), with one device-to-host transfer per device.
+
+    `norm_ratio` compares against `reference_norms` (`{param: ||W_0||}`) when given,
+    else against each group's upper `norm_bounds` ceiling when every group sets one.
+    Passing `roles` (`{param: role_name}`) adds per-role `stable_rank/<role>`,
+    `participation/<role>`, and (when defined) `norm_ratio/<role>`.
+    """
+
+    groups = list(param_groups)
+    entries: list[tuple[Tensor, str | None, float | None]] = []
+    use_bounds = reference_norms is None and bool(groups) and all(
+        group.get("norm_bounds", (None, None))[1] is not None for group in groups
+    )
+    frob_sq_t: list[Tensor] = []
+    srank_t: list[Tensor] = []
+    pr_t: list[Tensor] = []
+
+    for group in groups:
+        ceiling = float(group["norm_bounds"][1]) if use_bounds else None
+        for param in group["params"]:
+            if param.ndim not in (2, 3):
+                continue
+            role = roles.get(param) if roles is not None else None
+            slices = [param] if param.ndim == 2 else list(param.unbind(0))
+            if reference_norms is not None:
+                ref_norm = reference_norms.get(param)
+                # Split a 3D stack's total reference norm^2 evenly across slices only for
+                # per-slice accounting; fleet and per-role sums recover exact ||W_0||^2.
+                ref_sq_per_slice = (float(ref_norm) ** 2) / len(slices) if ref_norm is not None else None
+            elif ceiling is not None:
+                ref_sq_per_slice = ceiling ** 2
+            else:
+                ref_sq_per_slice = None
+
+            for w_slice in slices:
+                w = w_slice.detach().float()
+                gram = w @ w.mT if w.shape[0] <= w.shape[1] else w.mT @ w
+                side = gram.shape[0]
+                frob_sq = gram.diagonal().sum()
+                gram_frob_sq = gram.square().sum()
+                sigma_sq = _gram_top_eigval(gram, steps=lanczos_steps).clamp_min(1e-12)
+                entries.append((param, role, ref_sq_per_slice))
+                frob_sq_t.append(frob_sq)
+                srank_t.append((frob_sq / sigma_sq) / side)
+                pr_t.append((frob_sq.square() / gram_frob_sq.clamp_min(1e-12)) / side)
+
+    if not entries:
+        return {}
+
+    # One host transfer per device.
+    by_device: defaultdict[torch.device, list[int]] = defaultdict(list)
+    for idx, tensor in enumerate(frob_sq_t):
+        by_device[tensor.device].append(idx)
+    frob_vals = [0.0] * len(entries)
+    srank_vals = [0.0] * len(entries)
+    pr_vals = [0.0] * len(entries)
+    for indices in by_device.values():
+        stacked = torch.stack(
+            [torch.stack([frob_sq_t[i], srank_t[i], pr_t[i]]) for i in indices]
+        ).cpu().tolist()
+        for idx, (f2, sr, pr) in zip(indices, stacked, strict=True):
+            frob_vals[idx], srank_vals[idx], pr_vals[idx] = f2, sr, pr
+
+    total_frob_sq = sum(frob_vals)
+    has_ref = all(ref_sq is not None for _param, _role, ref_sq in entries)
+    total_ref_sq = sum(ref_sq for _param, _role, ref_sq in entries if ref_sq is not None) if has_ref else 0.0
+
+    metrics: dict[str, float] = {
+        "weights/norm": math.sqrt(max(total_frob_sq, 0.0)),
+        "weights/stable_rank": sum(srank_vals) / len(srank_vals),
+        "weights/participation": sum(pr_vals) / len(pr_vals),
+    }
+    if has_ref and total_ref_sq > 0:
+        metrics["weights/norm_ratio"] = math.sqrt(max(total_frob_sq, 0.0) / total_ref_sq)
+
+    if roles is not None:
+        role_frob: dict[str, float] = {}
+        role_ref: dict[str, float] = {}
+        role_has_ref: dict[str, bool] = {}
+        role_srank: dict[str, list[float]] = {}
+        role_pr: dict[str, list[float]] = {}
+        for (_param, role, ref_sq), f2, sr, pr in zip(entries, frob_vals, srank_vals, pr_vals, strict=True):
+            if role is None:
+                continue
+            role_frob[role] = role_frob.get(role, 0.0) + f2
+            role_has_ref[role] = role_has_ref.get(role, True) and ref_sq is not None
+            if ref_sq is not None:
+                role_ref[role] = role_ref.get(role, 0.0) + ref_sq
+            role_srank.setdefault(role, []).append(sr)
+            role_pr.setdefault(role, []).append(pr)
+        for role in sorted(role_srank):
+            metrics[f"stable_rank/{role}"] = sum(role_srank[role]) / len(role_srank[role])
+            metrics[f"participation/{role}"] = sum(role_pr[role]) / len(role_pr[role])
+            if role_has_ref.get(role) and role_ref.get(role, 0.0) > 0:
+                metrics[f"norm_ratio/{role}"] = math.sqrt(max(role_frob[role], 0.0) / role_ref[role])
+    return metrics
 
 
 class Diagnostics:

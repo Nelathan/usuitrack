@@ -9,14 +9,14 @@ import math
 import warnings
 import weakref
 from dataclasses import dataclass, field
-from typing import Iterable
+from collections.abc import Iterable, Mapping
 
 import torch
 from torch import Tensor
 from torch.optim import Optimizer
 
 from . import frame
-from .diagnostics import Diagnostics
+from .diagnostics import Diagnostics, weight_reads as _weight_reads
 from .polar import unit_polar
 from .stochastic import round_into
 
@@ -334,6 +334,17 @@ class UsuiTrack(Optimizer):
         if self.diagnostics is None:
             return {}
         return self.diagnostics.pop(param for group in self.param_groups for param in group["params"])
+
+    def weight_reads(
+        self,
+        roles: Mapping[Tensor, str] | None = None,
+        reference_norms: Mapping[Tensor, float] | None = None,
+    ) -> dict[str, float]:
+        """On-demand weight geometry over all tracked 2D matrices and 3D slices:
+        Frobenius norm, ratio to `norm_bounds` ceiling or `reference_norms`,
+        normalized stable rank, and exact Gram participation ratio (zero step cost)."""
+
+        return _weight_reads(self.param_groups, roles=roles, reference_norms=reference_norms)
 
     @torch.no_grad()
     def _prepare(self, param: Tensor) -> None:
