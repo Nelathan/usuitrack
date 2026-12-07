@@ -263,6 +263,99 @@ def matrix_role(name: str) -> str:
     return re.sub(r"\.\d+\.", ".", name, count=1).removesuffix(".weight").removeprefix("model.layers.")
 
 
+def _gram_top_eigval(gram: torch.Tensor, steps: int = 30) -> torch.Tensor:
+    """Largest eigenvalue of symmetric PSD `gram` (`W W^T` or `W^T W`): exact `eigvalsh`
+    for small sides (`<= 64`) and `steps`-step Lanczos otherwise (~25x faster than SVD)."""
+
+    side = gram.shape[0]
+    if side <= 64:
+        return torch.linalg.eigvalsh(gram)[-1]
+    k = min(steps, side)
+    q = torch.randn(side, device=gram.device, dtype=gram.dtype, generator=torch.Generator(gram.device).manual_seed(0))
+    q = q / q.norm().clamp_min(1e-12)
+    q_prev = torch.zeros_like(q)
+    alphas, betas, beta = [], [], gram.new_zeros(())
+    for i in range(k):
+        z = gram @ q - beta * q_prev
+        alpha = torch.dot(q, z)
+        z = z - alpha * q
+        alphas.append(alpha)
+        if i + 1 < k:
+            beta = z.norm()
+            betas.append(beta)
+            q_prev = q
+            q = z / beta.clamp_min(1e-12)
+    tridiag = torch.diag(torch.stack(alphas))
+    if betas:
+        off = torch.stack(betas)
+        tridiag = tridiag + torch.diag(off, 1) + torch.diag(off, -1)
+    return torch.linalg.eigvalsh(tridiag)[-1]
+
+
+@torch.no_grad()
+def measure_weight_reads(
+    matrix_named: Sequence[tuple[str, torch.nn.Parameter]],
+    init_norm_sq: Mapping[int, float],
+) -> dict[str, float]:
+    """Per-eval weight geometry over tracked 2D matrices, via shorter-side Gram matrices.
+
+    Reports fleet `weights/{norm,norm_ratio,stable_rank,participation}` and per-role
+    `stable_rank/<role>`, `participation/<role>`, and `norm_ratio/<role>`:
+    - `stable_rank = ||W||_F^2 / (min(m, n) * sigma_max^2)` detects top-singular-value spikes.
+    - `participation = (sum sigma_i^2)^2 / (min(m, n) * sum sigma_i^4)` measures bulk rank
+      without SVD (`sum sigma_i^4 = ||W W^T||_F^2`), even when pretrained `sigma_max` spikes.
+    - `norm_ratio = sqrt(sum ||W||_F^2 / sum ||W_0||_F^2)` tracks Frobenius norm drift vs init.
+    """
+
+    if not matrix_named:
+        return {}
+    roles: list[str] = []
+    frob_sq_t: list[torch.Tensor] = []
+    srank_t: list[torch.Tensor] = []
+    pr_t: list[torch.Tensor] = []
+    for name, param in matrix_named:
+        w = param.detach().float()
+        gram = w @ w.mT if w.shape[0] <= w.shape[1] else w.mT @ w
+        side = gram.shape[0]
+        frob_sq = gram.diagonal().sum()
+        gram_frob_sq = gram.square().sum()
+        sigma_sq = _gram_top_eigval(gram).clamp_min(1e-12)
+        roles.append(matrix_role(name))
+        frob_sq_t.append(frob_sq)
+        srank_t.append((frob_sq / sigma_sq) / side)
+        pr_t.append((frob_sq.square() / gram_frob_sq.clamp_min(1e-12)) / side)
+
+    # One host transfer for all matrices.
+    frob_vals = torch.stack(frob_sq_t).cpu().tolist()
+    srank_vals = torch.stack(srank_t).cpu().tolist()
+    pr_vals = torch.stack(pr_t).cpu().tolist()
+
+    total_frob_sq = sum(frob_vals)
+    total_init_sq = sum(init_norm_sq.get(id(param), 0.0) for _name, param in matrix_named)
+    role_frob: dict[str, float] = {}
+    role_init: dict[str, float] = {}
+    role_srank: dict[str, list[float]] = {}
+    role_pr: dict[str, list[float]] = {}
+    for (_name, param), role, f2, sr, pr in zip(matrix_named, roles, frob_vals, srank_vals, pr_vals, strict=True):
+        role_frob[role] = role_frob.get(role, 0.0) + f2
+        role_init[role] = role_init.get(role, 0.0) + init_norm_sq.get(id(param), 0.0)
+        role_srank.setdefault(role, []).append(sr)
+        role_pr.setdefault(role, []).append(pr)
+
+    metrics: dict[str, float] = {
+        "weights/norm": math.sqrt(max(total_frob_sq, 0.0)),
+        "weights/norm_ratio": math.sqrt(total_frob_sq / total_init_sq) if total_init_sq > 0 else float("nan"),
+        "weights/stable_rank": sum(srank_vals) / len(srank_vals),
+        "weights/participation": sum(pr_vals) / len(pr_vals),
+    }
+    for role in sorted(role_srank):
+        metrics[f"stable_rank/{role}"] = sum(role_srank[role]) / len(role_srank[role])
+        metrics[f"participation/{role}"] = sum(role_pr[role]) / len(role_pr[role])
+        if role_init[role] > 0:
+            metrics[f"norm_ratio/{role}"] = math.sqrt(role_frob[role] / role_init[role])
+    return metrics
+
+
 def parquet_table_to_texts(table, dataset_format: DatasetFormat = "auto") -> list[str]:
     names = set(table.column_names)
     if dataset_format == "auto":
@@ -1412,6 +1505,7 @@ def run_optimizer(
         _selected_matrix_named, fallback_named = partition_usuitrack_params(trainable_named)
     trainable = [param for _name, param in trainable_named]
     matrix_named, _trainable_fallback_named = partition_usuitrack_params(trainable_named)
+    init_matrix_norm_sq = {id(param): float(param.detach().float().square().sum().item()) for _name, param in matrix_named}
     fallback_params = [param for _name, param in fallback_named]
     backward_memory_trace = BackwardMemoryTrace(device) if args.trace_backward_memory and optimizer_name == "usuitrack" else None
     if backward_memory_trace is not None:
@@ -1500,6 +1594,7 @@ def run_optimizer(
 
     initial_val = evaluate_loss(model, val_batches) if not args.skip_validation else float("nan")
     initial_retention_val = evaluate_loss(model, retention_batches) if retention_batches is not None and not args.skip_validation else float("nan")
+    initial_weights = measure_weight_reads(matrix_named, init_matrix_norm_sq) if not args.skip_validation else {}
     if device.type == "cuda":
         torch.cuda.empty_cache()
     wandb_log(
@@ -1507,6 +1602,7 @@ def run_optimizer(
         {
             "eval/target_loss": initial_val if not args.skip_validation else None,
             "eval/source_loss": initial_retention_val if retention_batches is not None and not args.skip_validation else None,
+            **initial_weights,
         },
         step=0,
     )
@@ -1514,6 +1610,8 @@ def run_optimizer(
     loss_window = []
     last_diagnostics: dict[str, float] = {}
     last_eval_val = float("nan")
+    last_weight_metrics: dict[str, float] = initial_weights
+    last_eval_step = 0
 
     for step in range(args.warmup_steps):
         batch_index = step
@@ -1593,15 +1691,19 @@ def run_optimizer(
             eval_start = time.perf_counter()
             eval_val = evaluate_loss(model, val_batches)
             eval_retention_val = evaluate_loss(model, retention_batches) if retention_batches is not None else None
+            eval_weights = measure_weight_reads(matrix_named, init_matrix_norm_sq)
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             eval_elapsed += time.perf_counter() - eval_start
             last_eval_val = eval_val
+            last_weight_metrics = eval_weights
+            last_eval_step = global_step
             wandb_log(
                 wandb_run,
                 {
                     "eval/target_loss": eval_val,
                     "eval/source_loss": eval_retention_val,
+                    **eval_weights,
                 },
                 step=global_step,
             )
@@ -1633,6 +1735,11 @@ def run_optimizer(
         )
     final_val = evaluate_loss(model, val_batches) if not args.skip_validation else float("nan")
     final_retention_val = evaluate_loss(model, retention_batches) if retention_batches is not None and not args.skip_validation else float("nan")
+    final_weights = (
+        last_weight_metrics
+        if not args.skip_validation and last_eval_step == global_step
+        else (measure_weight_reads(matrix_named, init_matrix_norm_sq) if not args.skip_validation else {})
+    )
     if not args.skip_validation:
         print_final_eval_sample(model, tokenizer, val_texts, args)
         wandb_log(
@@ -1640,6 +1747,7 @@ def run_optimizer(
             {
                 "eval/target_loss": final_val,
                 "eval/source_loss": final_retention_val if retention_batches is not None else None,
+                **final_weights,
             },
             step=global_step,
         )
@@ -1711,6 +1819,10 @@ def run_optimizer(
         "initial_retention_val_loss": initial_retention_val,
         "final_retention_val_loss": final_retention_val,
         "retention_val_loss_delta": final_retention_val - initial_retention_val,
+        "final_weight_norm": final_weights.get("weights/norm", float("nan")),
+        "final_weight_norm_ratio": final_weights.get("weights/norm_ratio", float("nan")),
+        "final_weight_stable_rank": final_weights.get("weights/stable_rank", float("nan")),
+        "final_weight_participation": final_weights.get("weights/participation", float("nan")),
         "last_measured_train_loss": scalar(measured_losses[-1]),
         "last_logged_grad_norm": last_finite_scalar(measured_grad_norms),
         "last_logged_param_norm": last_finite_scalar(measured_param_norms),

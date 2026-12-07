@@ -9,7 +9,7 @@ import torch
 from usuitrack import UsuiTrack
 
 from experiments.llm_train import BackwardMemoryTrace, DEFAULT_LORA_ALPHA, DEFAULT_LORA_RANK, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, DEFAULT_SOURCE_HF_DATASET, build_parser, build_usuitrack_param_groups, evaluate_loss, install_packed_isolation, install_state_matched_lora, maybe_compile_training_model, packed_text_limit, partition_usuitrack_params, prepare_for_training, select_trainable_params, split_micro_batches, validate_gradient_release_contract, validate_lora_optimizer_state_dtype, wandb_log
-from experiments.llm_train import apply_lr_schedule, cce_causal_lm_loss, full_lm_examples, gradient_norm_statistics, make_packed_batches, make_right_padded_batches, make_synth_packed_batches, masked_prefix_and_body, parquet_table_to_texts, synth_masked_examples, train_step
+from experiments.llm_train import apply_lr_schedule, cce_causal_lm_loss, full_lm_examples, gradient_norm_statistics, make_packed_batches, make_right_padded_batches, make_synth_packed_batches, masked_prefix_and_body, measure_weight_reads, parquet_table_to_texts, synth_masked_examples, train_step
 
 
 def assert_param_membership(test_case, param, params, expected: bool) -> None:
@@ -719,6 +719,50 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
                 {**packed_batch, "input_ids": torch.cat([d1_alt, d2, pad_alt], dim=1)},
             ).last_hidden_state
         self.assertEqual((h_orig[:, 130:280] - h_alt[:, 130:280]).abs().max().item(), 0.0)
+
+    def test_measure_weight_reads_matches_exact_svd_and_tracks_norm_ratio(self):
+        gen = torch.Generator().manual_seed(0)
+        # Cover small side (eigvalsh branch), large side (Lanczos branch), and rank-1 counterexample.
+        w_small = torch.nn.Parameter(torch.randn(16, 48, generator=gen))
+        w_large = torch.nn.Parameter(torch.randn(96, 160, generator=gen))
+        w_rank1 = torch.nn.Parameter(torch.tensor([[1.0, -1.0], [-1.0, 1.0]]))
+        named = [
+            ("model.layers.0.mlp.up_proj.weight", w_small),
+            ("model.layers.1.mlp.up_proj.weight", w_large),
+            ("model.layers.0.self_attn.q_proj.weight", w_rank1),
+        ]
+        init_sq = {id(p): float(p.detach().float().square().sum().item()) for _n, p in named}
+        # Scale w_large by 2x to verify norm_ratio tracks drift cleanly.
+        with torch.no_grad():
+            w_large.mul_(2.0)
+
+        got = measure_weight_reads(named, init_sq)
+
+        def exact(w):
+            sv = torch.linalg.svdvals(w.detach().float())
+            s = min(w.shape)
+            f2 = sv.square().sum().item()
+            sr = (f2 / sv[0].square().item()) / s
+            pr = (f2**2 / sv.pow(4).sum().item()) / s
+            return f2, sr, pr
+
+        f_s, sr_s, pr_s = exact(w_small)
+        f_l, sr_l, pr_l = exact(w_large)
+        f_r, sr_r, pr_r = exact(w_rank1)
+
+        self.assertAlmostEqual(got["weights/norm"], math.sqrt(f_s + f_l + f_r), places=4)
+        expected_ratio = math.sqrt((f_s + f_l + f_r) / sum(init_sq.values()))
+        self.assertAlmostEqual(got["weights/norm_ratio"], expected_ratio, places=5)
+        self.assertAlmostEqual(got["stable_rank/mlp.up_proj"], 0.5 * (sr_s + sr_l), delta=1e-3)
+        self.assertAlmostEqual(got["participation/mlp.up_proj"], 0.5 * (pr_s + pr_l), places=5)
+        self.assertAlmostEqual(got["stable_rank/self_attn.q_proj"], sr_r, places=5)
+        self.assertAlmostEqual(got["participation/self_attn.q_proj"], pr_r, places=5)
+        self.assertAlmostEqual(got["norm_ratio/self_attn.q_proj"], 1.0, places=5)
+        self.assertAlmostEqual(
+            got["norm_ratio/mlp.up_proj"],
+            math.sqrt((f_s + f_l) / (init_sq[id(w_small)] + init_sq[id(w_large)])),
+            places=5,
+        )
 
 
 if __name__ == "__main__":
