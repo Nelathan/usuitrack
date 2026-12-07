@@ -8,8 +8,8 @@ import torch
 
 from usuitrack import UsuiTrack
 
-from experiments.llm_synth_smoke import BackwardMemoryTrace, DEFAULT_LORA_ALPHA, DEFAULT_LORA_RANK, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, DEFAULT_SOURCE_HF_DATASET, build_parser, build_usuitrack_param_groups, evaluate_loss, install_packed_isolation, install_state_matched_lora, maybe_compile_training_model, packed_text_limit, partition_usuitrack_params, prepare_for_training, select_trainable_params, split_micro_batches, validate_gradient_release_contract, validate_lora_optimizer_state_dtype, wandb_log
-from experiments.llm_synth_smoke import apply_lr_schedule, cce_causal_lm_loss, full_lm_examples, gradient_norm_statistics, make_packed_batches, make_right_padded_batches, make_synth_packed_batches, masked_prefix_and_body, parquet_table_to_texts, synth_masked_examples, train_step
+from experiments.llm_train import BackwardMemoryTrace, DEFAULT_LORA_ALPHA, DEFAULT_LORA_RANK, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, DEFAULT_SOURCE_HF_DATASET, build_parser, build_usuitrack_param_groups, evaluate_loss, install_packed_isolation, install_state_matched_lora, maybe_compile_training_model, packed_text_limit, partition_usuitrack_params, prepare_for_training, select_trainable_params, split_micro_batches, validate_gradient_release_contract, validate_lora_optimizer_state_dtype, wandb_log
+from experiments.llm_train import apply_lr_schedule, cce_causal_lm_loss, full_lm_examples, gradient_norm_statistics, make_packed_batches, make_right_padded_batches, make_synth_packed_batches, masked_prefix_and_body, parquet_table_to_texts, synth_masked_examples, train_step
 
 
 def assert_param_membership(test_case, param, params, expected: bool) -> None:
@@ -605,7 +605,7 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         self.assertGreater(cosines[len(cosines) // 2], 0.999)
 
         # Bitwise zero leakage: perturbing Doc 1 and tail padding leaves Doc 2+3 hidden states identical.
-        from experiments.llm_synth_smoke import _packed_base_forward
+        from experiments.llm_train import _packed_base_forward
 
         d1_alt = torch.randint(10, 1000, (1, 130), generator=gen, device=device)
         pad_alt = torch.randint(10, 1000, (1, 50), generator=gen, device=device)
@@ -708,7 +708,7 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         self.assertGreater(cosines[len(cosines) // 2], 0.999)
 
         # Bitwise zero leakage: perturbing Doc 1 and tail padding leaves Doc 2 hidden states identical.
-        from experiments.llm_synth_smoke import _packed_base_forward
+        from experiments.llm_train import _packed_base_forward
 
         d1_alt = torch.randint(10, 200, (1, 130), generator=gen, device=device)
         pad_alt = torch.randint(10, 200, (1, 40), generator=gen, device=device)

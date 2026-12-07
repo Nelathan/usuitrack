@@ -14,7 +14,7 @@ default (`flash-linear-attention` is included; Olmicro and LFM3 do not need
 forms `G`):
 
 ```bash
-uv run python experiments/llm_synth_smoke.py \
+uv run python experiments/llm_train.py \
   --max-steps 1000 --batch-size 16 --eval-every 100 --wandb-log-every 25 \
   --seed 1 --usuitrack-lr 4e-4 --beta 0.95 \
   --lr-warmup-steps 100 --lr-decay-steps 100 --lr-decay linear --lr-final-ratio 0.0 \
@@ -44,11 +44,11 @@ by adding an optimizer argument:
 
 ```python
 import sys; sys.path.insert(0, "/home/djg/Projects/usuitrack")
-import experiments.llm_synth_smoke as smoke
+import experiments.llm_train as train
 import usuitrack.frame
 usuitrack.frame.TRACKER_ETA = 0.05
-sys.argv = ["llm_synth_smoke.py", *sys.argv[1:]]
-smoke.main()
+sys.argv = ["llm_train.py", *sys.argv[1:]]
+train.main()
 ```
 
 `tests/test_llm_harness.py` guards the harness wiring and runs with the suite.

@@ -1,6 +1,6 @@
 """Lab runner: LFM3-1.7B finetune with ELSA on writer inputs (`mixers`, `writers`, `attn`, or `all`).
 
-Follows AGENTS.md's runner pattern (patches `experiments.llm_synth_smoke` without
+Follows AGENTS.md's runner pattern (patches `experiments.llm_train` without
 adding optimizer arguments). Supports:
 - `--elsa-lam`: constant ELSA strength after warmup (default 0.0 = disabled / pure baseline)
 - `--elsa-warmup-start` / `--elsa-warmup-end`: linear warmup window for lam (0/0 = no warmup)
@@ -27,7 +27,7 @@ if ELSA_ROOT.exists():
 
 import torch
 from elsa import Elsa
-import experiments.llm_synth_smoke as smoke
+import experiments.llm_train as smoke
 
 
 def _site_filter(kind: str):
@@ -188,7 +188,7 @@ def main() -> None:
 
         smoke.hf_first_parquet_texts = offline_hf_first
 
-    sys.argv = ["llm_synth_smoke.py", *rest]
+    sys.argv = ["llm_train.py", *rest]
     smoke.main()
 
 
