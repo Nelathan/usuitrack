@@ -9,6 +9,7 @@ import re
 import sys
 import time
 import types
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +37,8 @@ DEFAULT_MODEL = "allenai/olmicro-275m-base"
 DEFAULT_MODEL_REVISION = "04437a6ce781aa9fbd3063f74d372cf7e1999c06"
 DEFAULT_SOURCE_HF_DATASET = "HuggingFaceFW/finepdfs_50BT-dclm_30BT-fineweb_edu_20BT-shuffled"
 DEFAULT_FALLBACK_LR = 1e-4
+DEFAULT_FALLBACK_BETAS = (0.95, 0.95)
+DEFAULT_FALLBACK_GRAD_CLIP_NORM = 10.0
 DEFAULT_LORA_RANK = 44
 DEFAULT_LORA_ALPHA = 44
 
@@ -315,12 +318,26 @@ def parquet_table_to_texts(table, dataset_format: DatasetFormat = "auto") -> lis
     raise ValueError(f"Unsupported parquet schema/format, format={dataset_format}, columns={table.column_names}")
 
 
+def is_degenerate_loop(text: str, *, window_bytes: int = 1024, stride_bytes: int = 512, max_ratio: float = 0.20) -> bool:
+    """Catch repetitive generation loops (any period) via sliding-window zlib ratio on whitespace-collapsed text."""
+
+    collapsed = " ".join(text.split()).encode("utf-8")
+    if len(collapsed) < window_bytes:
+        return False
+    for offset in range(0, len(collapsed) - window_bytes + 1, stride_bytes):
+        if len(zlib.compress(collapsed[offset : offset + window_bytes], level=6)) / window_bytes < max_ratio:
+            return True
+    return len(zlib.compress(collapsed[-window_bytes:], level=6)) / window_bytes < max_ratio
+
+
 def parquet_texts(parquet_path: Path, limit: int, dataset_format: DatasetFormat = "auto", offset: int = 0) -> list[str]:
     pf = pq.ParquetFile(parquet_path)
     texts = []
     seen = 0
     for row_group in range(pf.num_row_groups):
         for text in parquet_table_to_texts(pf.read_row_group(row_group), dataset_format):
+            if is_degenerate_loop(text):
+                continue
             if seen < offset:
                 seen += 1
                 continue
@@ -1263,6 +1280,7 @@ def train_step(
     global_clip_params: Sequence[torch.nn.Parameter] = (),
     global_clip_norm: float | None = None,
     molegrad: Molegrad | None = None,
+    fallback_clip_norm: float | None = None,
 ) -> dict[str, float | torch.Tensor | None]:
     optimizer.zero_grad(set_to_none=True)
     if fallback_optimizer is not None:
@@ -1305,6 +1323,8 @@ def train_step(
         torch.nn.utils.clip_grad_norm_(global_clip_params, global_clip_norm)
     optimizer.step()
     if fallback_optimizer is not None:
+        if fallback_clip_norm is not None and fallback_params:
+            torch.nn.utils.clip_grad_norm_(fallback_params, fallback_clip_norm)
         fallback_optimizer.step()
         for param in fallback_params:
             param.grad = None
@@ -1473,7 +1493,7 @@ def run_optimizer(
             fallback_optimizer = StochasticAdamW(
                 fallback_params,
                 lr=fallback_lr,
-                betas=(0.9, 0.99),
+                betas=DEFAULT_FALLBACK_BETAS,
                 eps=1e-8,
                 weight_decay=0.0,
             )
@@ -1497,7 +1517,7 @@ def run_optimizer(
             fallback_optimizer = StochasticAdamW(
                 fallback_params,
                 lr=fallback_lr,
-                betas=(0.9, 0.99),
+                betas=DEFAULT_FALLBACK_BETAS,
                 eps=1e-8,
                 weight_decay=0.0,
             )
@@ -1528,6 +1548,7 @@ def run_optimizer(
     last_weight_metrics: dict[str, float] = initial_weights
     last_eval_step = 0
 
+    fallback_clip_norm = args.fallback_grad_clip_norm if args.fallback_grad_clip_norm > 0 else None
     for step in range(args.warmup_steps):
         batch_index = step
         apply_lr_schedule(optimizer, base_lrs, step + 1, args.lr_warmup_steps, args.warmup_steps + args.max_steps, args.lr_final_ratio, args.lr_decay, args.lr_decay_steps)
@@ -1546,6 +1567,7 @@ def run_optimizer(
             global_clip_params=[param for _name, param in adapter_named],
             global_clip_norm=args.lora_grad_clip_norm if optimizer_name == "lora" else None,
             molegrad=molegrad,
+            fallback_clip_norm=fallback_clip_norm,
         )
     if optimizer_name == "lora":
         validate_lora_optimizer_state_dtype(optimizer, adapter_named[0][1].dtype)
@@ -1579,6 +1601,7 @@ def run_optimizer(
             [param for _name, param in adapter_named],
             args.lora_grad_clip_norm if optimizer_name == "lora" else None,
             molegrad,
+            fallback_clip_norm=fallback_clip_norm,
         )
         measured_steps.append(step_result)
         loss_window.append(step_result["loss"])
@@ -1785,6 +1808,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rank-fraction", type=float, default=0.05, help="UsuiTrack rank_fraction: each matrix's rank is this times sqrt(rows * cols)")
     parser.add_argument("--usuitrack-lr", type=float, default=4e-5)
     parser.add_argument("--fallback-lr", type=float, default=DEFAULT_FALLBACK_LR, help="Non-matrix AdamW LR")
+    parser.add_argument("--fallback-grad-clip-norm", type=float, default=DEFAULT_FALLBACK_GRAD_CLIP_NORM, help="global gradient clip for fallback AdamW parameters; 0 disables")
     parser.add_argument("--adamw-lr", type=float, default=2e-5)
     parser.add_argument("--lora-rank", type=int, default=DEFAULT_LORA_RANK)
     parser.add_argument("--lora-alpha", type=int, default=DEFAULT_LORA_ALPHA)

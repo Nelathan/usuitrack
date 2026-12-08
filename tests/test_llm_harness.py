@@ -9,7 +9,7 @@ import torch
 from usuitrack import UsuiTrack
 
 from experiments.llm_train import BackwardMemoryTrace, DEFAULT_LORA_ALPHA, DEFAULT_LORA_RANK, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, DEFAULT_SOURCE_HF_DATASET, build_parser, build_usuitrack_param_groups, evaluate_loss, install_packed_isolation, install_state_matched_lora, maybe_compile_training_model, packed_text_limit, partition_usuitrack_params, prepare_for_training, select_trainable_params, split_micro_batches, validate_gradient_release_contract, validate_lora_optimizer_state_dtype, wandb_log
-from experiments.llm_train import apply_lr_schedule, cce_causal_lm_loss, full_lm_examples, gradient_norm_statistics, make_packed_batches, make_right_padded_batches, make_synth_packed_batches, masked_prefix_and_body, measure_weight_reads, parquet_table_to_texts, synth_masked_examples, train_step
+from experiments.llm_train import DEFAULT_FALLBACK_BETAS, DEFAULT_FALLBACK_GRAD_CLIP_NORM, apply_lr_schedule, cce_causal_lm_loss, full_lm_examples, gradient_norm_statistics, is_degenerate_loop, make_packed_batches, make_right_padded_batches, make_synth_packed_batches, masked_prefix_and_body, measure_weight_reads, parquet_table_to_texts, synth_masked_examples, train_step
 
 
 def assert_param_membership(test_case, param, params, expected: bool) -> None:
@@ -167,6 +167,9 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         self.assertEqual(args.rank_fraction, 0.05)
         self.assertEqual(args.usuitrack_lr, 4e-5)
         self.assertEqual(args.fallback_lr, 1e-4)
+        self.assertEqual(args.fallback_grad_clip_norm, 10.0)
+        self.assertEqual(DEFAULT_FALLBACK_BETAS, (0.95, 0.95))
+        self.assertEqual(DEFAULT_FALLBACK_GRAD_CLIP_NORM, 10.0)
         self.assertEqual(args.lora_rank, 44)
         self.assertEqual(args.lora_alpha, 44)
         self.assertEqual(args.lora_lr, 2e-4)
@@ -375,6 +378,74 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         prefix1, body1 = masked_prefix_and_body(texts[1])
         self.assertEqual(prefix1, "Single para\n---\n")
         self.assertEqual(body1, "Ans 2.")
+
+    def test_is_degenerate_loop_catches_loops_without_false_positives(self):
+        self.assertFalse(is_degenerate_loop("short text " * 20))
+        self.assertTrue(is_degenerate_loop("intro text. " + ("coastal " * 400)))
+        poem = "We count the ways a root declares its kin. Each edge a label, each label an edge. "
+        self.assertTrue(is_degenerate_loop("Opening.\n" + (poem * 25) + "\nFinal answer: 42."))
+        indented = "\n".join(f"{' ' * 80}word_{i}_alpha_{i * 7}_beta_{i * 13}" for i in range(60))
+        self.assertFalse(is_degenerate_loop(indented))
+
+    def test_train_step_clips_fallback_grads_after_logging_raw_norm(self):
+        def linear_cross_entropy(e, c, targets, shift=False, reduction="mean", ignore_index=-100):
+            if shift:
+                e = e[:, :-1, :]
+                targets = targets[:, 1:]
+            logits = e @ c.T
+            return torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), ignore_index=ignore_index, reduction=reduction)
+
+        class Base(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Embedding(8, 4)
+                self.scale = torch.nn.Parameter(torch.ones(4) * 50.0)
+
+            def forward(self, input_ids, use_cache=False):
+                return types.SimpleNamespace(last_hidden_state=self.embed(input_ids) * self.scale)
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = Base()
+                self.lm_head = torch.nn.Linear(4, 8, bias=False)
+
+        torch.manual_seed(0)
+        model = Model()
+        fb_param = model.model.scale
+        mat_params = [model.model.embed.weight, model.lm_head.weight]
+        batch = {"input_ids": torch.randint(0, 8, (2, 6)), "labels": torch.randint(0, 8, (2, 6))}
+        seen_norms = []
+
+        class RecordingOpt(torch.optim.SGD):
+            def step(self, closure=None):
+                seen_norms.append(fb_param.grad.norm().item())
+                return super().step(closure)
+
+        fake_module = types.ModuleType("cut_cross_entropy")
+        fake_module.linear_cross_entropy = linear_cross_entropy
+        previous = sys.modules.get("cut_cross_entropy")
+        sys.modules["cut_cross_entropy"] = fake_module
+        try:
+            res = train_step(
+                model,
+                torch.optim.SGD(mat_params, lr=0.0),
+                mat_params + [fb_param],
+                [batch],
+                0,
+                1,
+                collect_norms=True,
+                fallback_optimizer=RecordingOpt([fb_param], lr=0.01),
+                fallback_params=[fb_param],
+                fallback_clip_norm=0.05,
+            )
+        finally:
+            if previous is None:
+                sys.modules.pop("cut_cross_entropy", None)
+            else:
+                sys.modules["cut_cross_entropy"] = previous
+        self.assertGreater(float(res["grad_norm"]), 0.05)
+        self.assertAlmostEqual(seen_norms[0], 0.05, places=5)
 
     def test_cce_causal_lm_loss_uses_hidden_states_without_full_logits(self):
         captured = {}
