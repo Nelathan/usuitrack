@@ -23,7 +23,10 @@ classifiers = [
 keywords = ["pytorch", "torch", "optimizer", "muon", "low-rank", "fine-tuning", "pretraining"]
 
 [project.urls]
+Homepage = "https://github.com/Nelathan/usuitrack"
 Repository = "https://github.com/Nelathan/usuitrack"
+Documentation = "https://github.com/Nelathan/usuitrack/blob/main/docs/SPEC.md"
+Issues = "https://github.com/Nelathan/usuitrack/issues"
 
 [dependency-groups]
 dev = ["pytest>=8.0"]
