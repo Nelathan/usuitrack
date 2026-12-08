@@ -537,6 +537,9 @@ which is a total count. No read makes an extra pass over a full matrix.
 | `grad_moment_cosine` | cosine of this step's unit projected gradient against `M_{t-1}` *before* the blend. Measures the balance of `lr * sharpness` against momentum's edge-of-stability ceiling `2(1 + beta) / (1 - beta)`: positive when flat-direction descent dominates, mildly negative when sharp channels oscillate at the edge of stability while flat directions continue descending (normal at plateau `lr`; decay clears the floor). Higher `lr` or lower `beta` shifts it more negative. |
 | `projected_grad_norm` | `||G_o Q||` per matrix. Invisible to UsuiTrack's step, but marks outlier batches that affect the fallback optimizer. |
 | `nonfinite_grads` | total count of matrix gradients with non-finite raw norm sanitized since the last pop. |
+| `moment_participation` | mean normalized participation ratio `(tr(M^T M))^2 / (r ||M^T M||_F^2)` in `(0, 1]` of the blended moment `M_t`: reads rank utilization inside the frame (near `1/r` when collapsed onto one mode, toward `1` when coherent momentum fills all `r` planes). |
+| `aim_orthogonal_share` | `||H||_F / ||A||_F = sin(phi)` in `[0, 1]` on tracked matrices: fraction of the persistence aim `A_t = G_o^T M_{t-1}` lying outside `Q` (`0` when `A_t = 0`). |
+| `transport_speed` | per-plane Grassmann turn `||Q_+ - Q(Q^T Q_+)||_F / sqrt(r)` per step on tracked matrices: equals `sin(eta)` when all `r` planes move, lower when `H` is rank-deficient or zero. |
 
 `usuitrack.diagnostics.READS` carries a one-line guide for every key. Custom
 diagnostics can subclass `usuitrack.diagnostics.Diagnostics` and override its

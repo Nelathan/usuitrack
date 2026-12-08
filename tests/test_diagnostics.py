@@ -77,3 +77,37 @@ def test_reads_keys_match_emitted_diagnostics():
     opt.step()
     drained = opt.pop_diagnostics()
     assert set(drained) == set(READS)
+
+
+def test_tracker_health_reads_measure_participation_aim_share_and_speed():
+    torch.manual_seed(0)
+    w = torch.nn.Parameter(torch.randn(128, 96))
+    opt = UsuiTrack([w], lr=1e-3, rank_fraction=0.25, diagnostics=True)
+    r = opt.state[w]["frame"].shape[1]
+    assert r == 32
+
+    # Step 1: M_0 = 0 so A_1 = 0, frame holds still (speed = 0, aim_orthogonal_share = 0),
+    # and a rank-1 gradient produces a rank-1 moment with participation = 1 / r.
+    u = torch.randn(128, 1)
+    v = torch.randn(1, 96)
+    w.grad = u @ v
+    opt.step()
+    d1 = opt.pop_diagnostics()
+    assert d1["aim_orthogonal_share"] == pytest.approx(0.0, abs=1e-6)
+    assert d1["transport_speed"] == pytest.approx(0.0, abs=1e-6)
+    assert d1["moment_participation"] == pytest.approx(1.0 / r, rel=1e-4)
+
+    # Step 2: M_1 is rank-1, so A_2 = G_2^T M_1 is rank-1 and turns 1 of r planes (~sin(eta) / sqrt(r)).
+    w.grad = torch.randn_like(w)
+    opt.step()
+    d2 = opt.pop_diagnostics()
+    assert 0.0 < d2["aim_orthogonal_share"] <= 1.0
+    assert d2["transport_speed"] == pytest.approx(math.sin(0.07) / math.sqrt(r), rel=5e-2)
+    assert d2["moment_participation"] > 1.0 / r
+
+    # Step 3: M_2 is now full-rank, so A_3 = G_3^T M_2 moves all r planes (~sin(eta)).
+    w.grad = torch.randn_like(w)
+    opt.step()
+    d3 = opt.pop_diagnostics()
+    assert 0.0 < d3["aim_orthogonal_share"] <= 1.0
+    assert d3["transport_speed"] == pytest.approx(math.sin(0.07), rel=5e-2)

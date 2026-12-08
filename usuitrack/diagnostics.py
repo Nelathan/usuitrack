@@ -50,6 +50,20 @@ READS = {
         "Matrix gradients that arrived with NaN or Inf since the last read. Those entries "
         "are zeroed and the step proceeds; any count is worth finding upstream."
     ),
+    "moment_participation": (
+        "Mean normalized participation ratio (tr(M^T M))^2 / (r ||M^T M||_F^2) in (0, 1] "
+        "of the blended moment: reads rank utilization inside the frame (near 1/r when "
+        "collapsed onto one mode, toward 1 when coherent momentum fills all r planes)."
+    ),
+    "aim_orthogonal_share": (
+        "||H||_F / ||A||_F = sin(phi) in [0, 1] on tracked matrices: fraction of the "
+        "persistence aim A = G_o^T M_{t-1} lying outside Q. Low when Q holds the coherent "
+        "signal; high when chasing out-of-span signal or single-batch noise."
+    ),
+    "transport_speed": (
+        "Per-plane Grassmann turn ||Q_+ - Q(Q^T Q_+)||_F / sqrt(r) per step on tracked "
+        "matrices: equals sin(eta) when all r planes move, lower when H is rank-deficient or zero."
+    ),
 }
 
 WEIGHT_READS = {
@@ -251,9 +265,20 @@ class Diagnostics:
         dims = (-2, -1)
         cosine = (unit_grad * before).sum(dim=dims) / torch.linalg.vector_norm(before, dim=dims).clamp_min(1e-12)
         self.add_each("grad_moment_cosine", cosine, params)
+        # `after` is `[b, p, r]` with `r <= p`, so `after.mT @ after` is the short-side `[b, r, r]` Gram.
+        gram = after.mT @ after
+        trace = gram.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+        gram_frob_sq = gram.square().sum(dim=dims)
+        participation = (trace.square() / gram_frob_sq.clamp_min(1e-30)) / after.shape[-1]
+        self.add_each("moment_participation", participation, params)
 
     def frame_move(self, params: list[Tensor], before: Tensor, moved: Moved) -> None:
-        """Per frame update: the stored frames before, and `Moved` after; a hook the release reads nothing from."""
+        """Per frame update: the stored frames before, and `Moved` after."""
+
+        self.add_each("aim_orthogonal_share", moved.aim_orthogonal_share, params)
+        start, end = before.float(), moved.frame.float()
+        speeds = torch.linalg.vector_norm(end - start @ (start.mT @ end), dim=(-2, -1)) / math.sqrt(end.shape[-1])
+        self.add_each("transport_speed", speeds, params)
 
     def update(self, params: list[Tensor], update_norm: Tensor) -> None:
         square = update_norm.square().sum()

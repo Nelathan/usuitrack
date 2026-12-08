@@ -104,6 +104,8 @@ class Moved(NamedTuple):
     rotation: Tensor
     """`[r, r]`, fp32: the in-span rotation between the old and new frames as
     stored, which the moment is carried by (SPEC step 7)."""
+    aim_orthogonal_share: Tensor
+    """`||H||_F / ||A||_F` (`sin(phi)`) in `[0, 1]`, `0` when `A = 0`."""
 
 
 def follow(stored: Tensor, aim: Tensor, eta: float = 0.07) -> Moved:
@@ -142,4 +144,5 @@ def follow(stored: Tensor, aim: Tensor, eta: float = 0.07) -> Moved:
     # rounding measured sqrt(2) more in-span rotation.
     new = (q @ c_t + u_h @ (tan_eta * c_t)).to(stored.dtype)
     rotation = retract(q.mT @ new.float())
-    return Moved(new, rotation)
+    aim_orthogonal_share = (h_norm / a_norm.clamp_min(1e-30)).squeeze(-1).squeeze(-1)
+    return Moved(new, rotation, aim_orthogonal_share)
