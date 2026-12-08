@@ -1,35 +1,33 @@
 # UsuiTrack specification
 
-Current matrix-update design. This document specifies only the selected
-basis-tracking path; see the [README](../README.md) for results and usage.
+Algorithmic and runtime contract for UsuiTrack. See [README.md](../README.md) for
+results and usage.
 
 ## Read these traps first
 
 - **Basis != subspace.** `Q` and `QH` span the same subspace, but coordinates in
   those frames differ.
 - **Left is right on the transpose, not with renamed shapes.** Every frame
-  operation takes the matrix oriented so the frame sits on its columns, `G` for
-  `right` and `G^T` for `left`, and derives once.
+  operation orients the matrix so the frame sits on its columns (`G` for `right`,
+  `G^T` for `left`) and derives once.
 - **Overlap reprojection != parallel transport.** Reprojection preserves the
-  least-squares part of a fixed ambient vector. UsuiTrack carries momentum with
-  its moving frame, so its stored coordinates do not change at refresh.
-- **A healthy polar output can hide a sick input.** Newton--Schulz restores
-  semi-orthogonal scale after weak directions have already become noise-dominated.
-- **`side="auto"` knows shape, not architecture.** It cannot infer a transformer's
-  residual-facing axis; a param group's `side` says it where it matters.
-- **`ndim == 2` is a shape gate, not the precondition.** Lookup tables pass it
-  and break the method, for reasons no numerical guard can see. See "Parameter
-  eligibility".
-- **The requirement is that frame motion can anneal; raw sigma is one mechanism
-  for that, not the rule itself.** What the tracker owes is the ability to settle
-  -- motion that falls as the frame approaches its equilibrium. Two specific
-  scalar normalizations (by `sigma_max`, by the tangent's Frobenius norm) were
-  tried and reverted for failing that. Do not read those two results as a ban on
-  every reweighting of the tangent's spectrum, and do not read raw `sigma` as the
-  goal.
-- **Passing tests over a mechanism that never fires is not evidence.** Guards
-  and code paths that no configuration reaches will pass every test they have.
-- **Exact implementation of a formula does not validate the formula's premise.**
+  least-squares part of a fixed ambient vector and shrinks energy by `cos(theta)`.
+  UsuiTrack carries momentum with its moving frame via the orthogonal rotation of
+  the stored overlap, preserving its singular spectrum.
+- **A healthy polar output can hide a sick input.** Newton-Schulz restores
+  semi-orthogonal scale even after weak directions have become noise-dominated.
+- **A tracked side is a rule, not architecture.** `right` puts every frame on
+  its matrix's input and `auto` on its shorter side; neither knows a
+  transformer's residual-facing axis. A param group's `side` declares it where it
+  matters.
+- **`ndim in (2, 3)` is a shape gate, not the precondition.** Lookup tables pass
+  the shape check and break the method, for reasons no numerical guard can see.
+  See "Parameter eligibility".
+- **Energy is not persistence.** Same-batch gradient energy `G^T G` squares batch
+  noise (`E[G^T G] = E[G]^T E[G] + Cov(G)`) and pins the frame onto high-variance
+  chatter and sharp curvature walls. Crossing today's gradient with yesterday's
+  moment `G_t^T M_{t-1}` cancels batch variance and actively repels bouncing
+  directions off the frame.
 
 ## Coordinates
 
@@ -37,296 +35,187 @@ Let a matrix parameter and gradient be
 
 $$W,G\in\mathbb R^{m\times n},\qquad 1\le r\le\min(m,n).$$
 
+A contiguous 3D parameter $W\in\mathbb R^{k\times m\times n}$ ($1 \le k \le 65535$)
+is treated as $k$ independent $m\times n$ matrices stepped together in one block:
+rank, side, polar map, step size, and `norm_bounds` apply per $m\times n$ slice,
+and its state tensors carry the leading dimension $k$.
+
 Rank is not configured per matrix. One model-wide `rank_fraction` `c`
-(default `0.05`) sizes every matrix by its shape:
+(default `0.05`) sizes every matrix by its shape, with `s = min(m, n)` its
+shorter side:
 
-$$r=\min\!\left(\max\!\left(1,\ \operatorname{round}(c\sqrt{mn})\right),\ \max\!\left(1,\ \lfloor\min(m,n)/2\rfloor\right)\right).$$
+$$r_c=\min\!\left(32\max\!\left(1,\ \operatorname{round}(c\sqrt{mn}/32)\right),\ 256\right),\qquad
+r=\begin{cases}s & 2r_c\ge s\\ r_c & \text{otherwise,}\end{cases}$$
 
-The rank sets the subspace, not the step: the step is sized against the
-weight's own norm (step 8), so `rank_fraction` decides which directions a matrix
-moves in and, where the moment fills its rank, never how far (step 7). On LFM the rule matches or beats a
-per-role rank sized from measured live planes, with no measurement of its own
-(`FACTS.md` on `lab`, "Rank is a fraction of the matrix's size"). Matrices of one shape
-share one rank.
+halves rounding up. The step of 32 matches the CUDA polar kernel's tile (step 4),
+which pads `r x r` to multiples of 32 up to `r = 96`, so a rank between steps
+would pay for planes it does not track. Above 96, batched GEMMs run unpadded on
+the same rank grid. The ceiling of 256 bounds the `r x r` frame and polar work.
 
-The cap has two structural reasons, neither of them numerical. A gradient of shape `[m,n]`
-has rank at most `min(m,n)`, so a wider basis tracks directions the gradient
-cannot populate; half leaves an orthogonal complement for the Oja residual at
-every step. And narrow modules are bottlenecks -- they carry the residual
-stream through a small waist, so a large update there destabilizes every block
-downstream, independently of how well-conditioned the step was.
+Under the default `"trust"` step rule, rank sets the subspace rather than the
+step magnitude: the step is sized against `||W||_F` (step 5), so `rank_fraction`
+chooses which directions a matrix moves in and — wherever the moment fills its
+rank — never how far. Matrices of one shape share one rank.
 
-At `c = 0.05` the cap binds on no shape of LFM's or Anima's; at `0.1`, on
-Anima's `(2048, 68)` patch embedding, which asks for 37 planes and runs at 34.
-The default is the smaller: on LFM3 `0.1` buys capture and no loss under
-either aim (`ARCHIVE.md` on `lab`, "a live aim does not make a larger rank pay").
+**The full space.** A matrix whose `r_c` reaches half its shorter side steps in
+all of it, `r = s`, oriented to the shorter side regardless of `side`. It has no
+frame: steps 6 and 7's frame rotation do not run, `Z = G_o` is the oriented
+gradient itself, the moment is `[max(m, n), s]`, and step 5 writes `O` oriented
+back with no lift. Half the shorter side sits near the memory crossover where
+tracked state (`(m + n) r`) approaches full-space state (`m n`), catches narrow
+projections (`s <= 64` at `r = 32`), and avoids flipping wide MLPs onto
+full-weight moments and `O(s^3)` full-Gram polars. Because `r_c <= 256`, every
+side past 512 stays subspace-tracked, and every tracked rank is strictly under
+half of `s` so the frame always has room to turn.
 
-`Q:[d,r]`, `Q^T Q = I`, is a frame on one side of the matrix, `d = n` for
-`right` and `d = m` for `left`. Orient the gradient so that side is its columns,
-`G_o = G` (right) or `G^T` (left), `[p,d]`; then for both sides
+`Q:[d, r]`, `Q^T Q = I`, is an orthonormal frame on one side of the matrix, with
+`d = n` for `right` and `d = m` for `left`. Orient the gradient so that side is
+its columns, `G_o = G` (`right`) or `G^T` (`left`), `[p, d]`; then for both sides
 
 $$\Pi_Q(G)=G_oQ:[p,r],\qquad \Lambda_Q(Z)=\text{orient}^{-1}(ZQ^\top):[m,n].$$
 
-The moment lives in `[p,r]`, the frame in `[d,r]`; every formula below is the
-right case, and left is it on the transpose.
+The moment lives in `[p, r]` and the frame in `[d, r]`. Every formula below is
+written in the oriented coordinates (matching `right`); `left` is the transpose.
 
-`side="auto"` tracks the shorter side, `right` for `m >= n`: a shape guess, not
-an architectural one (see the trap above). A param group can fix `side` to
-`left` or `right`; tracking the residual stream on every weight is one such
-assignment, measured on LFM and Anima (`docs/NOTES.md` on `lab`).
+`side="right"` (default) tracks every matrix's input side. `side="auto"` tracks
+the shorter side (`right` for `m >= n`), a shape heuristic rather than an
+architectural choice. Any param group can set `"right"`, `"left"`, or `"auto"`
+independently.
 
-Every `eigh`, Gram, and tangent computation upcasts fp16/bf16 inputs to
-fp32 first. The basis is the one piece of state everything else is built
-on; a half-precision eigendecomposition doesn't just cost this step's
-accuracy, it corrupts the tracked frame for every step after it.
+Every Gram, aim, and frame computation upcasts fp16/bf16 inputs to fp32 first.
+Because the basis carries every future projection, half-precision rounding in
+frame geometry would accumulate error across steps.
+
+### Frame initialization
+
+A matrix in its full space has no frame. Every subspace-tracked matrix draws its
+initial frame `Q` when its param group is added, on the parameter's device (so
+move the model to its target device before constructing the optimizer), as the QR
+of a `[d, r]` Gaussian from a private per-device generator seeded at `0`. Draws
+follow parameter order and never shift PyTorch's global RNG stream.
+
+On the first nonzero step, `M_0 = 0` yields `A_1 = 0`, holding `Q` still while
+step 3 populates `M_1`; the frame begins tracking from the next nonzero step on.
+Because no first-step full-gradient fit runs, Molegrad never materializes `G` on
+any step, and zero or non-finite early gradients require no special case.
 
 ## One matrix step
 
+Every step executes in exact order below (phase one: steps 1–2; phase two: steps
+3–7):
+
 ```text
 raw gradient G
-  -> sanitize
-  -> stable EIGH initialization on the first step
-  -> held-frame projected gradient Z
-  -> Rayleigh-normalized one-state Oja tangent
-  -> release full gradient; retain rank-sized pending work
-  -> unit Frobenius norm Z/||Z||_F
-  -> projected EMA M of the unit gradient
-  -> Aurora leverage balance of M (normalization)
-  -> Newton-Schulz polar map of M (orthogonalization)
-  -> unit scale 1/sqrt(r)
-  -> lift through the held frame Q, scaled by ||W||_F
-  -> parameter update
-  -> exact Oja frame move
-  -> rotate M by the stored-frame overlap; commit it once
+  1. sanitize G
+  2. project Z = G_o Q and form persistence aim A = G_o^T M_{t-1}; release G
+  3. accumulate projected EMA M_t of unit-norm Z / ||Z||_F
+  4. compute balanced polar direction O_t = unit_polar(M_t) (Aurora + 5-step NS)
+  5. scale by ||W||_F (trust) or shape (fixed), lift through Q, write & clamp W
+  6. move frame Q -> Q_+ by angle eta along polar(H), H = A - Q(Q^T A)
+  7. rotate M_t by stored-frame overlap R_s = retract(Q^T Q_+) and commit M_+
 ```
 
-The moment is the last thing written, and everything above it reads the held
-frame `Q`. The lift is through `Q`, not `Q_+`: the frame moves after the
-parameter update, so no step lifts through a frame it did not measure in.
+The entire weight update reads one held frame `Q_t`. The frame moves only after
+`W` is written, so no step lifts an update through a frame it did not measure in.
 
 ### 1. Sanitize
 
-Let `G` replace each non-finite entry with zero. The incoming gradient's
-Frobenius norm, taken before the replacement, is measured for telemetry and
-applied to nothing.
+Replace each non-finite entry of `G` with zero. The incoming gradient's Frobenius
+norm is measured before replacement for diagnostics and applied to nothing.
 
-**There is no gradient clipping, because no consumer can see the magnitude.**
-The Oja tangent is exactly invariant to a uniform rescale (step 4: `action` and
-`rayleigh` are both quadratic in `G` and divide). The update normalizes each
-step's projected gradient to unit Frobenius norm *before* the average (step 5),
-so a per-step rescale -- which is exactly what a clip is -- cannot reach the
-moment either. A blip batch contributes one unit of weight like every other
+**There is no gradient clipping, because no consumer sees gradient magnitude.**
+The frame's horizontal tangent is normalized by its Frobenius norm before
+Newton-Schulz (step 6), so scaling `G` by any positive scalar leaves frame motion
+unchanged. Step 3 normalizes each step's projected gradient to unit Frobenius
+norm *before* blending into the EMA, so a per-step rescale cannot reach the
+moment either. An outlier batch contributes one unit of weight like any other
 step. Pinned by `test_the_update_is_invariant_to_gradient_scale`.
 
-### 2. Initialize the frame
+### 2. Project and aim
 
-Normalize `A = G_o / ||G_o||_F` and form the symmetrized side Gram `K = A^T A`.
-`Q` is its top-`r` eigenvector frame. There is no retry: a failing `eigh` fails.
-An exactly zero gradient produces the deterministic EIGH frame of the zero
-Gram. The fitting step moves no frame; the moment and weight step as usual.
+Using the held frame `Q_t` and the previous step's held moment `M_{t-1}: [p, r]`:
 
-### 3. Project in the held frame
+$$Z_t = \Pi_{Q_t}(G_t) = G_o Q_t \in \mathbb R^{p\times r},\qquad
+A_t = G_o^\top M_{t-1} \in \mathbb R^{d\times r}.$$
 
-Using the held frame before the current Oja move,
+A full-space matrix sets `Z_t = G_o` and `A_t = None`. Once `Z_t` and `A_t` are
+formed, `G` is no longer needed and may be freed immediately.
 
-$$Z_t=\Pi_{Q_t}(G_t).$$
+**Why `G_t^T M_{t-1}` works (causal mechanism).** A tracker aimed at same-batch
+gradient energy `G_t^T G_t Q` asks *"where is the gradient largest right now?"*
+Because the same batch appears twice, its expectation is
+`E[G_t^T G_t] Q = (E[G]^T E[G] + Cov(G)) Q`: batch noise squares into a permanent
+positive bias, and sharp valley walls where updates bounce carry large gradient
+energy despite making little net progress. The frame locks onto those high-variance
+walls while quieter persistent directions in `Q_perp` are starved.
 
-### 4. Track with one-state Oja
+Crossing today's gradient with yesterday's moment asks *"where does today's
+gradient agree with the recent persistent trend?"* Two causal consequences follow:
 
-On every step after the fit, reuse the held-frame projection to form the
-covariance action
+1. **Zero variance bias.** Because `M_{t-1}` depends only on previous batches, it
+   is independent of batch `t`'s noise, so
+   `E[G_t^T M_{t-1}] = E[G]^T E[M_{t-1}]`. Zero-mean batch chatter cancels in
+   expectation instead of occupying slots in `Q`.
+2. **Signed repulsion off bouncing walls.** Because `G_t^T M_{t-1}` is signed
+   (not positive semidefinite like `G^T G`), any sharp direction that overshoots
+   flips sign (`<Z_t, M_{t-1}> < 0`) and pushes `Q` off that wall into calmer,
+   persistent bulk directions. The frame sweeps the weight matrix's bulk instead
+   of locking onto its top-`r` edge and tolerates higher learning rates with less
+   oscillation.
 
-$$A=G_o^\top Z,$$
+Because both `Z_t` and `A_t` are strictly linear in `G_o`, micro-batches
+accumulate into the exact full-batch `Z` and `A` without holding `G`, and
+Molegrad computes both identically from activations and output gradients
+("Molegrad"). Moreover, `M_{t-1}` is already an EMA over `~1 / (1 - beta)` steps,
+so the aim is denoised without keeping any extra frame-moment state; a tracked
+matrix holds only `frame` and `moment`.
 
-and form the symmetrized Rayleigh matrix and horizontal tangent
+### 3. Accumulate momentum
 
-$$R=\operatorname{sym}(Q^\top A),\qquad
-\Delta=\frac{A-QR}{\operatorname{mean}(\operatorname{diag}R)}.$$
+The moment integrates the projected gradient at unit Frobenius norm in fp32:
 
-The denominator is floored at `1e-12`. With
+$$M_t = \beta M_{t-1} + (1 - \beta)\frac{Z_t}{\|Z_t\|_F},\qquad \beta = 0.95.$$
 
-$$\Delta^\top\Delta=V\operatorname{diag}(\sigma_i^2)V^\top,$$
+There is no EMA bias correction, and none is needed: step 4's polar map discards
+`M_t`'s overall scale, so an early moment steps as far as a warmed-up one.
 
-the frame does **not** move along `Delta` itself. Two transforms sit between the
-aim and the geodesic, and they are one design: every live plane turns by the
-same constant angle, and the spectrum decides nothing about the motion.
+**Average first, orthogonalize once.** A batch's singular spectrum carries signal:
+strong planes align with the expected gradient while noise planes stay small.
+Averaging before orthogonalizing keeps that weighting so `M_t` estimates the
+expected gradient; orthogonalizing each batch before averaging would give every
+batch's noise planes full length. Normalizing `Z_t` removes only the batch's
+scalar magnitude so no single batch dominates the EMA.
 
-**Polar tangent.** `Delta` is replaced by its polar factor
+**What the moment does.** On a noisy gradient stream the EMA reduces variance by
+`sqrt((1 + beta) / (1 - beta))` (`6.2x` at `beta = 0.95`) at the cost of
+staleness as weights travel. It does not replace batch size: a batch averages
+samples at one parameter point, while the moment averages gradients from points
+the run has already left. Higher `beta` increases staleness when travel is large,
+so `beta` and the `lr` schedule interact directly.
 
-$$\operatorname{polar}(\Delta)=\Delta V\operatorname{diag}(1/\sigma_i)V^\top,$$
+### 4. Balanced polar direction
 
-with numerically dead planes -- `sigma_i <= sqrt(r eps) sigma_max`, the Gram's
-own backward error -- held at zero rather than divided by, preserving the
-identity that a zero-singular plane does not move. The zero reaches the angle,
-not merely the tangent column: a dead plane handed a live angle would contract
-the frame's component along that eigenvector against a tangent term that is
-zero, which is not a rotation. This is the same distrust of magnitude the weight update already applies:
-Newton-Schulz discards the projected moment's singular values because direction
-survives a noisy batch and magnitude does not, and the tangent's singular values
-only decide how motion is divided between planes. It costs two `[r,r]` matmuls
-and reuses the eigendecomposition the geodesic already needs.
+Two operations, applied in order and kept distinct by name. **Aurora leverage
+balancing** is a diagonal row rescale that redistributes force across rows
+without orthogonalizing. **Newton-Schulz orthogonalization** equalizes singular
+values so step magnitude belongs to `lr` alone. UsuiTrack takes only the
+rectangular direction map from Aurora, owning momentum, basis motion, scaling,
+and `lr` itself.
 
-**The turn is constant.** Every live plane turns by exactly `eta`, and nothing
-scales it. Bare polar has no fixed point -- it turns by `eta` forever, whether or
-not the frame has arrived -- and no measurement has ever supplied one. The
-spectrum cannot: under this transform it is a smooth power law, `sigma^2 ~
-k^{-1.5}` across four decades, with no edge separating signal from noise. It is
-not scaled by time either; `docs/NOTES.md` on `lab` records the sensors that
-were tried and why none is in.
+For a rectangular moment `M_t`, orient it tall (`A:[p, q]`, `p >= q`), scale each
+row to unit norm with `D_ii = 1 / max(||A_{i,:}||_2, 1e-7)`, and apply
+Newton-Schulz:
 
-$$\eta=0.02,$$
+$$P = \operatorname{NS}(DA),$$
 
-not scheduled. The frame is in effect an average of its aims over the last
-`~1/eta` basis updates, and the aim -- the leading eigenspace of `G^T G` --
-moves as the model does, fastest early. `eta` sets the trade between lag (a long
-memory holds where the gradient was) and noise (a short one follows each
-batch). The energy aim is a low-variance target, so lag costs only while it
-moves: on LFM `0.02` and `0.04` tie on both losses at 1k, the smaller turn lags
-early (capture 0.750 against 0.760 after warmup) and captures the same from
-mid-run, and it moves the frame half as far per update, so it follows half as
-much batch noise (`FACTS.md` on `lab`). Once the aim
-settles the turn stops mattering -- a smaller late turn buys nothing -- so a
-schedule would add a term and no gain. EIGH initialization already places the
-frame on the first gradient's leading eigenspace rather than at random, so the
-geodesic maintains a fit rather than searching for one. With `ell_i = 1` on
-live planes and `0` on dead ones, the frame update is the exact geodesic along
-the polar tangent:
+transposed back (one balancing pass; the diagonal is not retained). Square
+matrices skip balancing and run `NS(M_t)` directly.
 
-$$Q_{raw}=\left[(QV)\operatorname{diag}(\cos(\eta\,\ell_i))
-+(\Delta V)\operatorname{diag}
-\left(\frac{\ell_i\sin\eta}{\sigma_i}\right)\right]V^\top.$$
+`NS` divides by Frobenius norm, orients its input wide (`rows <= cols`), and
+applies five per-step-tuned quintic Newton-Schulz iterations (see `README.md`,
+"Credits"):
 
-Tangent-Gram eigendecompositions of one rank share one batched `eigh`: on a
-small `[r,r]` matrix it is launch-overhead-bound. Nothing larger is stacked
-across matrices. With `S=Q_raw^T Q_raw`, one near-identity step using
-the converged steady-state coefficient triple from Amsel, Persson, Musco, and
-Gower, ["The Polar Express"](https://arxiv.org/abs/2505.16932) (2025),
-retracts before storage:
-
-$$Q_+=Q_{raw}(aI+bS+cS^2).$$
-
-The frame is stored round-to-nearest: it moves by a real angle every update,
-so there is no sub-ulp step to lose, and stochastic rounding measured `sqrt(2)`
-more in-span rotation. UsuiTrack stores no target frame or second tracker
-state. A matrix with no gradient on a step is skipped: its frame, moment and
-weight hold.
-
-### 5. Accumulate momentum
-
-The moment integrates the projected gradient at unit Frobenius norm:
-
-$$M_t=\beta M_{t-1}+(1-\beta)\frac{Z_t}{\|Z_t\|_F},\qquad \beta=0.95.$$
-
-There is no EMA bias correction, and none is needed: the polar map of step 7
-discards the moment's size, so an undersized early moment steps as far as a
-full one.
-
-**The average runs on gradients, and the polar map runs once, on the average.**
-A batch's spectrum is information the average needs: the planes a batch
-carries strongly are the planes the expected gradient carries, and its noise
-planes are small. Averaging first keeps that weighting, so `M` estimates the
-expected gradient; a polar map ahead of the average would hand every noise
-plane of every batch full length, and the average of polar factors is not the
-polar factor of the average. The normalization takes out only the batch's
-overall size, so no one batch owns the memory by being large -- a clip's job,
-without a threshold -- and `||M||` stays a persistence read on a constant-norm
-stream (`moment_persistence`, a lab read). The step's size does not follow it (step 8).
-
-**What the moment is for.** Late in an LFM run at bs16 the stream is white --
-`moment_persistence` within `1e-3` of zero -- so there the moment is a variance
-reducer, not a persistence extractor: it buys `sqrt((1+beta)/(1-beta))` in
-signal fraction, 6.2x at `beta = 0.95`, and pays in staleness as the mean
-drifts under the moving parameters. Early in a run it is not white: the
-dominant planes persist while the loss falls fast, and the moment holds them.
-Source damage grows with `beta`: forgetting follows memory length and travel.
-`0.95` holds target against `0.98` under a decaying `lr` on LFM and forgets
-less; `docs/FACTS.md` on `lab` carries the arms. The staleness half is set by
-how far the parameters move, so `beta` and the schedule are read together.
-
-The moment is no substitute for batch. A batch averages its samples at one
-parameter point; the moment averages gradients taken at points the parameters
-have since left. At equal samples the larger batch wins, and raising `beta` to
-match a smaller batch's sample memory makes it worse, not better.
-
-### 6. Transport momentum through frame motion
-
-The whole step reads one frame. The held frame `Q_t` supplies the projection,
-the Oja tangent, and the lift back to parameter space; the geodesic runs after
-the parameter update, so `Q_{t+1}` is never used to lift an update that `Q_t`
-measured. Ordering the geodesic first would rotate every step's own gradient by
-however far the tracker had just turned -- a systematic error scaling with the
-step size, and one that falls entirely on the current gradient rather than on
-the accumulated history it is correct for.
-
-The geodesic chooses an ambient rotation `R` with `Q_+ = RQ`. UsuiTrack defines
-momentum as moving with that frame:
-
-$$MQ^\top\mapsto MQ_+^\top.$$
-
-Thus its stored coordinates and singular spectrum are unchanged:
-
-$$M_+=M.$$
-
-This is parallel transport along the selected lifted Oja path. Multiplication by the
-old/new frame overlap would answer a different question: represent the surviving
-projection of a fixed old ambient vector. It contracts each rotated plane by a
-principal-angle cosine before the balanced polar map.
-
-`M_+ = M` holds for the geodesic, which gives `Q^T Q_+ = V\cos\theta V^\top`,
-exactly symmetric. It does not hold for the frame that is *stored*: rounding the
-geodesic's result into bf16 rotates the frame's columns inside the span they
-already had, and that rotation moves the subspace not at all while scrambling the
-moment one-for-one. So the overlap is read back from the frames **as stored**,
-its orthogonal polar factor `R_s` taken, and the moment corrected by it:
-
-$$M_+=MR_s.$$
-
-Only the rotation is applied, never the full overlap -- the symmetric part is the
-principal-angle contraction above, which parallel transport is right to discard.
-An exact step returns `R_s = I`, so the correction fires only on the deviation
-between the frame computed and the frame kept.
-
-The correction is why the moment is committed last. This step's projected
-gradient is measured in `Q_t`, blends into a moment in `Q_t`, and the parameter
-update lifts through `Q_t`; the moment moves to `Q_{t+1}` only once nothing is
-left to read in the old coordinates. Rotating before the blend would add a `Q_t`
-gradient onto a `Q_{t+1}` moment. Because the rotation must come last, the moment
-stays fp32 from its accumulation through the polar map to that commit, and the
-step rounds it exactly once -- stochastically in bf16, since a rotation is a
-rearrangement whose systematic rounding would accumulate against the coordinates
-it exists to preserve; to nearest in any other dtype.
-
-### 7. Balanced polar direction
-
-Two operations from two lineages, applied in order and worth keeping apart by
-name. The **leverage balancing** is
-[Aurora](https://github.com/tilde-research/aurora-release) (Tilde Research): a
-diagonal row rescale that changes how force is distributed across rows and
-orthogonalizes nothing. The **orthogonalization** is the Newton-Schulz polar
-map of the Muon lineage, and it is the step that discards `M`'s singular values
-so that the step's size is `lr`'s alone. Both are reimplemented from the
-methods; neither is a runtime dependency. UsuiTrack takes only the rectangular
-direction map from Aurora, per the decision note at the end of this section.
-
-Balancing acts on `M_t`, the moment after this step's blend. For a rectangular tensor, orient it as
-`A:[p,q]`, `p >= q`, transposing if needed. With the row scaling
-`D_ii = 1/||A_{i,:}||_2` (floored at `1e-7`), the direction is
-
-$$P=\operatorname{NS}(DA),$$
-
-transposed back: one leverage-balancing iteration, whose diagonal update is
-never applied. Square tensors skip balancing and use `NS(M)` directly.
-
-`NS` first divides by Frobenius norm and orients its input with rows no greater
-than columns. Five default Newton-Schulz polynomial steps apply, using the
-per-step-tuned quintic schedule from the Muon optimizer lineage (the batched
-implementation credited by [HeavyBall](https://github.com/HomebrewML/HeavyBall)'s
-source to GitHub users `@scottjmaddox` and `@YouJiacheng`, descending from
-[Keller Jordan's Muon](https://github.com/KellerJordan/Muon)). Values ported
-directly into this optimizer; not a runtime dependency:
-
-$$H_k=X_kX_k^\top,\qquad
-X_{k+1}=(a_kI+b_kH_k+c_kH_k^2)X_k.$$
+$$H_k = X_k X_k^\top,\qquad X_{k+1} = (a_k I + b_k H_k + c_k H_k^2) X_k$$
 
 with
 
@@ -339,291 +228,381 @@ k    a         b         c
 4    2.8366   -3.0525    1.2012
 ```
 
-The result `O_t` is an approximate leverage-balanced polar direction, not an
-exact SVD polar factor: at five iterations its orthogonality residual is ~1e-2.
-A moment that fills its `r` planes has a polar factor of norm `sqrt(r)`;
-scaled by `1/sqrt(r)`, its step is a unit. One that fills only `k` of them,
-a frame wider than the gradient's rank, has norm about `sqrt(k)`: five
-iterations leave a plane far below the top near zero.
+Every iterate has the form `X_0 C_k` where `C_k` is a polynomial in the
+short-side Gram `G = X_0^T X_0` (tall orientation). Tracking `M = C^T G C`, each
+iteration updates `P = a I + b M + c M^2`, `C <- P C`, `M <- P^2 M`, because all
+factors commute. Forming `G` and the closing product `X_0 C` are the only `O(p r^2)`
+passes, and both run in exact IEEE fp32 (bypassing 10-bit TF32, whose rounding
+can push tiny Gram eigenvalues negative and blow up the quintic polynomial). On
+CUDA for `r <= 96`, the `r x r` loop runs as one Triton program per matrix
+(`usuitrack/gram.py`, tf32x3 dots); above `r = 96` and off CUDA, batched fp32
+GEMMs run the same loop, verified equivalent by tests.
 
-**Decision (projected balancing):** Aurora's balancing chooses direction inside
-the retained update space. UsuiTrack, not Aurora, owns momentum, basis motion,
-scale, and LR.
+The output is scaled by `1 / sqrt(r)` (`r = min(M_t.shape)`):
 
-### 8. Scale, lift, and update
+$$O_t = \frac{1}{\sqrt{r}}\,\operatorname{balanced\_polar}(M_t).$$
 
-The step is sized against the weight it lands on. `O_t` is a unit and the lift
-is an isometry, so
+At five iterations the orthogonality residual is `~1e-2`. A moment that fills all
+`r` planes produces `||O_t||_F = 1`; one that fills only `k < r` planes produces
+`||O_t||_F ≈ sqrt(k / r)`, because five iterations leave near-zero singular
+values near zero.
 
-$$U_t=\|W_{t-1}\|_F\,\Lambda_{Q_t}(O_t),\qquad
-\frac{\|U_t\|_F}{\|W_{t-1}\|_F}=1$$
+### 5. Scale, lift, and write
 
-for a moment that fills its rank, and `sqrt(k/r)` for one that fills `k` of
-`r` planes (step 7).
+A param group's `step_rule` chooses how `O_t` is scaled before lifting back to
+parameter space (for full-space matrices, the lift is just un-orienting `O_t`):
 
-The learning rate is the relative change per step -- one unit in every module,
-whatever its shape, rank or size: LAMB's trust ratio (You et al. 2019, arXiv
-1904.00962), taken against a unit direction rather than the update's own norm.
-The moment decides where each module steps and never how far, so `lr` reads
-directly as `relative_step`, and LoRA-scale learning rates (`1e-5` to `2e-4`)
-are in the right range. A run that should slow down gets that from the
-trainer's `lr` schedule, which the optimizer does not own; a linear decay to a fifth of the peak beat a constant `lr` on LFM
-(`docs/FACTS.md` on `lab`).
+- **`"trust"` (default):** Scales against the current weight's Frobenius norm
+  (LAMB trust ratio taken on a unit direction):
 
-**Why the weight's norm and not its shape.** A scale read from shape -- Muon's
-`sqrt(max(1, m/n))`, or the polar factor's own `sqrt(r)` -- fixes the update's
-norm whatever the weight's, so the update's RMS per element grows as the matrix
-shrinks: the module with fewest parameters takes the largest relative step. In
-a diffusion transformer those are the input and output projections, the
-bottlenecks the rank cap exists for (above). Against `||W||`, the update's RMS
-is a fixed fraction of the weight's own.
+  $$U_t = \|W_{t-1}\|_F\,\Lambda_{Q_t}(O_t),\qquad \frac{\|U_t\|_F}{\|W_{t-1}\|_F} = \|O_t\|_F.$$
 
-**Limit.** A matrix with `||W|| = 0` never moves. A zero-initialized matrix
-needs a non-zero init or the fallback optimizer.
+  `lr` (`alpha`) is the relative step per matrix across every module regardless
+  of shape, rank, or size. Because a zero weight (`||W||_F = 0`) would never move
+  under `"trust"`, `add_param_group` refuses any zero matrix in a trust group.
+- **`"fixed"`:** Scales by the stored `[m, n]` matrix shape instead:
 
-With decoupled weight decay `lambda` (default `0`), and `U_t` sized from the
-weight before the decay,
+  $$U_t = \sqrt{\max(1, m/n)\,r}\;\Lambda_{Q_t}(O_t),\qquad \|U_t\|_F = \sqrt{\max(1, m/n)\,r}\,\|O_t\|_F.$$
 
-$$W_t=(1-\alpha\lambda)W_{t-1}-\alpha U_t.$$
+  This is Muon's aspect factor times `sqrt(r)` (the polar factor's norm). `lr` is
+  then an absolute step size, allowing zero-initialized layers (e.g., adaLN-zero
+  output projections) and from-scratch pretraining weights to move from the first
+  nonzero gradient. Under `"fixed"`, `rank_fraction` affects step magnitude as
+  well as subspace width.
 
-Matrix parameters retain no full-size first or second moment.
+**Why `"trust"` uses `||W||` rather than shape.** A shape-only scale fixes the
+update's norm regardless of `||W||`, so per-element RMS grows on narrow or small
+projections (such as input/output bottlenecks), making the smallest modules take
+the largest relative steps. Scaling by `||W||` holds the update's RMS at a fixed
+fraction of each weight's own RMS across the model.
 
-**Rounding.** `W`, the lift and the update are accumulated in fp32 and written
-back once: stochastically for bf16, to nearest for fp16, exactly for fp32. A
-LoRA-scale `alpha` puts `alpha * U` well under a bf16 ulp -- measured at ~1/76
-ulp on a 2B DiT at a relative step below `2e-5` -- and round-to-nearest then
-discards every step. `U` is never cast to `W`'s dtype on the way in; a single
-rounding happens at the write, with weight decay folded into the same
-accumulator so it is not rounded twice. See `usuitrack/stochastic.py`.
+**Parameter update and `norm_bounds`.** There is no weight decay on matrices;
+`norm_bounds = (low, high)` (default `(None, None)`) controls weight norm
+directly per `[m, n]` matrix (per slice for a 3D stack):
 
-Stochastic rounding keeps the expectation and pays in variance. A coordinate
-whose update `u` is below its ulp moves by a whole ulp with probability
-`|u| / ulp`, so after `N` steps the weights sit a random walk of variance
-`N |u| ulp` per coordinate away from the path the updates describe. The walk
-grows as `sqrt(N)` and the path at most as `N`, but at a small step the walk
-wins for a long time: at Anima's `relative_step` of `3.7e-6` it is
-several times the fp32 travel after 350 steps, and ~90% of matrix coordinates do
-not move at all in a 50-step window. **Distance from base weights on a bf16 model is
-therefore a read of the walk, not of learning**, until the update approaches a
-ulp. `docs/FACTS.md` on `lab` carries the measurement.
+$$\tilde W_t = W_{t-1} - \alpha U_t,\qquad
+W_t = \tilde W_t\,\frac{\operatorname{clamp}(\|\tilde W_t\|_F,\ \mathrm{low},\ \mathrm{high})}{\|\tilde W_t\|_F}.$$
+
+`None` leaves a side open. A write inside `[low, high]` is unchanged; a zero
+write has no direction and stays zero, while a floor lifts the first nonzero
+write. `low == high` pins the Frobenius norm so `"trust"` keeps a constant
+relative step throughout training. `norm_bounds` is configuration, not checkpoint
+state (`load_state_dict` keeps the configured bounds). Diagnostics read the
+update before clamping.
+
+**Rounding and CUDA write.** `W`, the lift, and the update accumulate in fp32 and
+write back once: stochastically for bf16, round-to-nearest for fp16, exact for
+fp32 (`usuitrack/stochastic.py`). Small relative updates sit well below a bf16
+ulp, where round-to-nearest discards steps outright.
+
+On CUDA, `usuitrack/write.py` executes the write as one two-pass Triton kernel
+per block through a table of weight pointers (no stacking copy): the measure pass
+computes `||W||^2` (and `<W, L>`, `||L||^2` under `norm_bounds`, giving the clamp
+factor from `||W - sL||^2 = ||W||^2 - 2s<W, L> + s^2||L||^2` without a third
+pass); the write pass reads and writes `W` once, forming the lift `L` in
+registers in TF32 (whose error is far below bf16 stochastic rounding) and drawing
+Philox rounding bits from a seed taken from torch's CUDA generator per block. Off
+CUDA, eager PyTorch runs the same math and tests enforce equivalence.
+
+Stochastic rounding preserves expectation at the cost of variance: a sub-ulp
+update `u` moves by one ulp with probability `|u| / ulp`, producing a `sqrt(N)`
+random walk of variance `N |u| ulp` per coordinate. At small `relative_step` on a
+bf16 model, `||W_t - W_0||` therefore measures the rounding walk rather than
+coherent learning until updates approach an ulp.
+
+### 6. Move the frame
+
+Full-space matrices have no frame and skip steps 6 and 7's rotation. For a
+tracked matrix, extract the exact Grassmann horizontal component of the
+persistence aim `A_t` (strictly orthogonal to `Q_t`), normalize it to avoid fp32
+underflow on tiny gradients, take its polar factor, and re-project into `Q_perp`:
+
+$$H_t = A_t - Q_t(Q_t^\top A_t),\qquad
+U_H = \operatorname{polar}\!\left(\frac{H_t}{\|H_t\|_F}\right),\qquad
+U_H \leftarrow U_H - Q_t(Q_t^\top U_H).$$
+
+`U_H` is zeroed whenever `||H_t||_F <= 1e-5 ||A_t||_F` (guarding both `A_1 = 0`
+on step 1 and fp32 roundoff when `A_t` lies wholly inside `Q_t`). The tangent
+polar uses `FOLLOW_SCHEDULE`: step 4's five Newton-Schulz iterations plus one
+converged Polar Express retraction step `(1.875, -1.25, 0.375)` on the exact IEEE
+fp32 `r x r` Gram. Re-projecting `U_H` removes any small in-span component
+amplified on a spiky or rank-deficient `H_t`.
+
+Step `Q_t` by `eta = 0.07` radians along the Grassmann geodesic toward `U_H`,
+`T = Q_t + tan(eta) U_H`. Because `G_T = T^T T` lies within `tan^2(eta) ≈ 0.005`
+of identity, one Polar Express retraction on the exact IEEE fp32 `r x r` Gram
+closes the move to `< 1e-7` orthonormality error in fp32 with no eigendecomposition
+and no host sync:
+
+$$G_T = Q_t^\top Q_t + \tan(\eta)\,(Q_t^\top U_H + U_H^\top Q_t) + \tan^2(\eta)\,U_H^\top U_H,$$
+$$C_T = 1.875 I - 1.25 G_T + 0.375 G_T^2,\qquad
+Q_+ = Q_t C_T + U_H(\tan(\eta)\,C_T).$$
+
+Including `Q_t^T Q_t` and `Q_t^T U_H` corrects bf16 drift in `Q_t` on every step;
+including `U_H^T U_H` handles rank-deficient tangents (planes where `U_H = 0`
+have eigenvalue `1` in `G_T` and hold still at `Q_t`). `Q_+` is stored
+round-to-nearest in the parameter dtype (stochastic rounding adds in-span
+rotation drift). A matrix that receives no gradient on a step is skipped: its
+frame, moment, and weight hold.
+
+### 7. Transport and commit momentum
+
+The moment rides with the moving frame. In the shared subspace, its coordinates
+are transported onto `Q_+` by the orthogonal rotation of the overlap between the
+held and newly stored frames:
+
+$$M_+ = M_t R_s,\qquad R_s = \operatorname{retract}(Q_t^\top Q_+).$$
+
+Only the orthogonal polar factor `R_s` is applied — never the raw overlap `Q_t^T Q_+`,
+whose symmetric part would apply a principal-angle cosine contraction and bleed
+momentum energy. Stored coordinates and singular values therefore pass through
+the frame move unchanged.
+
+For an exact fp32 horizontal geodesic step, `Q_t^T Q_+ = C_T` is symmetric
+positive definite so `R_s = I`. Rounding `Q_+` into bf16 breaks that symmetry and
+twists coordinates inside the span; `R_s` removes that bf16 twist.
+
+Because `M_t` must be blended in `Q_t`, used to write `W` through `Q_t`, and
+rotated only once `Q_+` is stored, `M_t` stays fp32 from step 3 through step 7
+and rounds into storage exactly once — stochastically in bf16 (so rotation
+rounding does not accumulate a directional bias), round-to-nearest in other
+dtypes.
 
 ## Two-phase execution
 
-For each matrix, phase one runs exactly once after its full gradient is complete:
+Phase one (steps 1–2) consumes `G` and retains only rank-sized `Z_t`, `A_t`, and
+the raw norm sentinel (`Prepared`). Phase two (steps 3–7) runs inside `step()`,
+one block at a time, so no fp32 moment outlives its block. Neither the frame nor
+the moment mutates before `step()`.
 
-1. sanitize `G`;
-2. read `Z_t` and, after initialization, form `Delta_t` in the held frame `Q_t`;
-3. retain `Z_t` and the optional `Delta_t`, then release `G`.
+- **Default (`release_matrix_grads=False`):** Both phases run in `step()` on
+  whatever gradient accumulated in `param.grad`.
+- **Layerwise release (`release_matrix_grads=True`):** Each matrix registers a
+  `register_post_accumulate_grad_hook` that runs phase one as soon as each
+  micro-batch gradient finishes and sets `param.grad = None`. Because `Z_t` and
+  `A_t` are linear in `G`, multiple micro-batch backwards sum into the pending
+  `Prepared` buffers identically to summing `G` (`grad_capture` is omitted when
+  multiple micro-batches accumulate, since `||sum G_i||` is unknown after each
+  `G_i` is freed). Gradient clipping and gradient-norm logging in an external
+  trainer see only fallback parameters. Full-space matrices retain `Z = G_o`,
+  which is the same size as `G`.
 
-Phase one does not move the basis, update the moment, or update the parameter:
-the moment is rotated and committed after the frame moves (step 6), so it is
-written only in `step()`. Phase two runs in `step()`: it blends each unit `Z_t`
-into `M_t`, applies the balanced polar map to each `M_t`, lifts each `O_t`
-through `Q_t`, updates `W`, then takes the tangent-Gram eigendecompositions,
-batched by rank, and moves each frame to `Q_{t+}`.
+If a training loop bails out before `step()` (e.g., an OOM retry), calling
+`zero_grad()` clears pending prepared work and emits a warning with the dropped
+count. Nothing needs rolling back.
 
-Without `release_matrix_grads`, both phases run in `step()`, on whatever
-gradient has accumulated, so gradient accumulation works. With it, the
-optimizer registers a `register_post_accumulate_grad_hook` per matrix that runs
-phase one as soon as that matrix's gradient is complete and frees it. That
-takes exactly one backward per `step()`: a second gradient for a pending matrix
-raises rather than overwrite or sum into rank-sized work it can no longer
-reconstruct. Gradient clipping and norm logging in a trainer see no matrix
-gradients in this mode.
+## Blocks
 
-The split is deliberately not a transaction, and cannot be made one at this
-memory budget: phase one exists so that `G` is freed the moment it is consumed,
-and holding it until `step()` is the cost the design avoids. So state commits
-in two places: phase one commits the projected work and, on a first step, the
-fitted frame; phase two commits the moment, the frame and the weight. Normal
-completion of a step still requires `step()`, not `zero_grad()`. But a caller
-that must bail out mid-step regardless (an OOM-retry loop, say) is allowed to:
-`zero_grad()` drops any pending prepared update rather than rejecting the
-call, with a warning naming how many. Nothing needs rolling back: neither the
-moment nor the frame moves before `step()`, so what is dropped is the gradients
-themselves, plus a frame fitted on a first step.
+Matrices in a param group with identical `(device, dtype, side, shape)` are
+grouped in parameter order into blocks (`Block`), closing a block whenever adding
+the next parameter would exceed `BLOCK_BYTES` (256 MiB estimated transient work)
+or `BLOCK_MEMBERS` (65535 slices, matching CUDA's third grid axis). Each block
+allocates one contiguous `[b, ...]` buffer per state tensor (`moment`, and
+`frame` for tracked blocks), and each parameter's `optimizer.state[param]` entry
+is a view into that buffer.
+
+Phase two runs as batched kernels over block buffers, so kernel launch count
+scales with distinct matrix shapes rather than matrix count. Partial steps (where
+only a subset of a block received gradients) gather active members and scatter
+state back; untouched members hold their weights and state. Because batched
+kernels sum in a different order than solo calls, fp32 results agree to `~1e-5`
+relative rather than bitwise.
 
 ## Molegrad
 
-`Molegrad(model, optimizer)` is an opt-in path that never forms `G`.
-Every tracked matrix must be the weight of a plain `nn.Linear`, bias allowed;
-the weight is frozen for autograd, so no `dW` GEMM runs. With `X:[T,n]` the
-Linear's input and `delta:[T,m]` the gradient at its output, `G = delta^T X`,
-and the Linear's backward returns, as gradients of storage-free leaves, what
-phase one would have read from `G`:
+`Molegrad(model, optimizer, *, custom=())` eliminates weight-gradient GEMMs for
+all **subspace-tracked** matrices by freezing their weights for autograd and
+producing `Z` and `A` directly from layer activations and output gradients. Every
+tracked (`not full`) parameter in `optimizer` must be one of:
 
-| | right | left |
+- `nn.Linear.weight` (optional 1D bias supported),
+- `StackedLinear(k, in, out, bias=True).weight` — `k` independent linear maps
+  sharing one input (`[..., in] -> [..., k, out]`, e.g., fused QKV or SwiGLU
+  gate/up; its 2D `[k, out]` bias belongs in the fallback optimizer),
+- `GroupedLinear(E, in, out).weight` — `E` independent linear maps over ragged
+  token groups via `F.grouped_mm` (`[T, in], offs:[E] -> [T, out]`, e.g., MoE
+  experts; bias-free), or
+- a raw 3D `[k, out, in]` `nn.Parameter` passed via `custom=[...]` and called
+  through `mole.stacked_linear(x, weight, bias=None)` or
+  `mole.grouped_linear(x, weight, offs)` (preserving existing `state_dict` keys).
+
+Full-space matrices (narrow linears and full-space 3D stacks such as grouped
+convs) remain unwrapped on standard PyTorch autograd; calling
+`mole.stacked_linear` or `mole.grouped_linear` on a full-space parameter
+dispatches to standard autograd automatically.
+
+With input `X:[T, n]` and output gradient `delta:[T, m]`, `G = delta^T X`. Each
+wrapped backward emits exact `Z` and `A` as gradients on storage-free leaves
+(batched `bmm` for `StackedLinear`, `F.grouped_mm` for `GroupedLinear`):
+
+| | `right` | `left` |
 |---|---|---|
-| `Z` (step 3), exact | `delta^T (X Q)` | `X^T (delta Q)` |
-| diagonal aim, replacing step 4's `A` | `X^T (||delta_t||^2 * X Q)` | `delta^T (delta Q)` |
-| `G P`, 16 Gaussian probes | `delta^T (X P)` | `delta^T (X P)` |
+| `Z` (step 2), exact | `delta^T (X Q)` | `X^T (delta Q)` |
+| `A` (step 2), exact | `X^T (delta M)` | `delta^T (X M)` |
 
-**The diagonal aim.** Step 4 aims at `G`'s own Gram, `G^T G = X^T (delta
-delta^T) X` on the right; its cross-token terms need `G`, and the token
-diagonal does not. Each token's row of `X` weighted by `||delta_t||^2` keeps
-that diagonal, which is the selection the loss makes between tokens: rows past
-the last supervised token have `delta_t = 0`, so it is also the mask. On the
-left the aim is `delta^T delta Q`, which captures as much as `G`'s Gram. On
-LFM3 the two aims tie on loss through 1k steps (`FACTS.md` on `lab`, "S2 ties
-`G` through 1k steps"); the `G` path keeps step 4's. The diagonal aim has
-energy in every frame direction, so more planes are live and more of the frame
-turns: 0.996 against 0.845 on LFM3.
+Both leaves are linear in `G` and include all cross-token terms with no
+approximation, so micro-batch accumulation and multi-step trajectories match the
+`G` path. Because `G` is never formed, `grad_capture` is omitted under Molegrad;
+non-finite streams are detected from `Z`'s pre-sanitized norm and recorded in
+`nonfinite_grads`.
 
-`||G||_F^2` is estimated as `||G P||_F^2 / 16`, unbiased; across a model's
-matrices it reads `||G||` to within 1% (`FACTS.md` on `lab`, "Training without
-`dW`"), so `grad_capture` reads the same under molegrad as on the `G` path.
-Like step 1's norm it is telemetry and the non-finite flag, and applied to
-nothing. All three leaves are token sums, so micro-batches accumulate exactly.
-
-A matrix with no frame fits it in its first backward from that micro-batch's
-`G`, formed and freed inside the backward; under accumulation that is the
-first micro-batch's gradient, not the step's, sanitized as in step 1. The
-frame lives only in optimizer state, which the modules read again after every
-load. `step()` collects the leaves itself; a closure would run its backward
-after that, so it raises. `zero_grad()` and a load drop leaves no step
-consumed, with the same warning as pending work.
-
-No `weight.grad` ever exists for a tracked matrix: gradient clipping,
-`GradScaler`, gradient-norm logging and anything else that reads it see only
-the fallback parameters. A tracked weight used outside its Linear, as a
-functional call, gets no gradient there and is not detected. The leaves are
-placed with the weights when it is built, so the model has its device and
-dtype by then. Refused with the reason, rather than trained wrong: a Linear
-subclass (its own forward would be replaced), a weight shared with another
-module, a tracked matrix that is not a Linear's weight, a Linear called more
-than once in the backward that fits its frame (each call fits its own), and
-more than one process (the leaves are not all-reduced).
+**Runtime contract:**
+- Held `Q` and `M` are read at backward time (not saved at forward), so
+  activation checkpointing and in-place state updates stay exact.
+- `step()` collects leaves directly; passing a `closure` to `step()` raises.
+- `zero_grad()` and `load_state_dict()` clear unconsumed leaves with a warning.
+- Tracked weights never receive `weight.grad`; external gradient clippers,
+  `GradScaler`, and grad-norm loggers see only unwrapped full-space and fallback
+  parameters.
+- Place the model on its target device and dtype before calling `Molegrad(...)`.
+- Refused loudly rather than trained silently wrong: `nn.Embedding` weights (even
+  if full-space), `StackedLinear.bias` in `UsuiTrack`, subclasses of
+  `nn.Linear`/`StackedLinear`/`GroupedLinear`, tied/shared tracked weights,
+  unbound tracked parameters, and multi-process distributed groups (leaves are
+  not all-reduced). A tracked weight used outside its wrapped module or bound
+  functional helper receives no gradient and is not detected.
 
 ## Parameter eligibility
 
-`ndim == 2` is the structural gate `add_param_group` enforces, and it is not the
-precondition the method has. UsuiTrack tracks a subspace of a **shared linear
-map**: it assumes a weight's rows (or columns) are coordinates in one common
-space, so a basis fitted from a few batches means something for all of them.
-One family passes the shape test and breaks that assumption. The failure is not
-numerical, so no guard in the update path can catch it; it was found as a run
-going non-finite thousands of steps in.
+`add_param_group` enforces the structural gate:
+- `param.ndim in (2, 3)` with no zero-length dimension,
+- for 3D stacks, `param.shape[0] <= 65535`,
+- no `float64` tensors on CUDA (unsupported by the CUDA write kernel),
+- valid `side`, `step_rule`, and `norm_bounds`, and no zero matrix under `"trust"`.
+- Sparse gradients raise `RuntimeError` in `_prepare`.
 
-**Lookup tables.** `nn.Embedding` weights, and any matrix whose rows are
-independent per-token vectors. There is no shared map, and the gradient is
-row-sparse: most rows go untouched for thousands of steps, while the basis only
-ever sees the rows a batch lights up. Observed on a 32128x1024 vocabulary table: non-finite mid-run
-with a finite gradient and a healthy loss, while the updates it did receive were
-~3e-7 per element against weights of order 1e-2..1e2 -- below bf16 resolution,
-so it carried the risk without training. Muon-lineage optimizers exclude
-embedding tables for the same reason.
-
-AdaLN/FiLM modulation linears are shared linear maps and are eligible, though
-their output scales another layer's. Their input is one conditioning vector per
-sample rather than per token, so a step's gradient has rank at most the batch
-size.
-
-Lookup tables are named consistently within an architecture and are not cheaply
-detectable at runtime, so the caller names them. The integration owns that
-policy; the library owns the structural rule.
+The mathematical precondition is stricter: **UsuiTrack assumes a shared linear
+map** whose rows (or columns) share one coordinate space. **Lookup tables**
+(`nn.Embedding` and any per-token row table) pass the 2D shape gate but violate
+this assumption — their gradients are row-sparse, most rows stay untouched for
+thousands of steps while the basis chases only active batch rows, causing
+mid-run instability and sub-ulp corruption. Route all lookup tables (and 2D
+`StackedLinear.bias`) to the fallback optimizer. AdaLN/FiLM modulation linears
+are shared linear maps and are eligible (note that per-sample conditioning caps
+their gradient rank at the batch size).
 
 ## Fallback path
 
-Callers own a separate optimizer for everything UsuiTrack does not take --
-non-2D parameters and the excluded families above -- matching the standard Muon
-split. The tested
-reference configuration uses AdamW with fp32 first/second moments, LR `1e-4`,
-`betas=(0.9,0.99)`, `eps=1e-8`, and zero weight decay; nothing about UsuiTrack
-requires that specific choice. For bf16 models, `StochasticAdamW` is provided
-as a drop-in: the fallback set holds the smallest-stepping weights in a model
-(norm gains, biases), so leaving it on round-to-nearest cancels out what
-stochastic rounding buys on the matrix side. It is not a memory optimization --
-`torch.optim.AdamW` already stores moments in the parameter dtype -- it moves
-the moment recurrences and the parameter update into fp32 accumulators that are
-rounded once, instead of rounding on every in-place bf16 op. Sparse gradients
-raise.
+Everything excluded from `UsuiTrack` (1D/4D tensors, biases, norms, embeddings,
+`StackedLinear.bias`) belongs in a separate optimizer. For bf16 models,
+`StochasticAdamW` is provided as a drop-in companion: fallback parameters (norm
+gains, biases) take the smallest per-element steps in a model and stall under
+bf16 round-to-nearest.
 
-## Persistent state
+`StochasticAdamW` stores parameters and both moments in the parameter's dtype
+(matching `torch.optim.AdamW`'s memory footprint), but runs the moment
+recurrences and parameter update in fp32 accumulators rounded once via
+`copy_stochastic_` for bf16. Sparse gradients raise. On CUDA, contiguous
+bf16/fp16/fp32 tensors execute in a single Triton launch per `(device, dtype)`
+(`usuitrack/adamw.py`), drawing Philox rounding bits per block; off CUDA and for
+non-contiguous or fp64 tensors, eager PyTorch runs the same math.
 
-| matrix state | right shape | left shape | dtype |
+## Persistent state and checkpointing
+
+| matrix state | `right` shape | `left` shape | dtype |
 |---|---|---|---|
-| `frame` | `[n,r]` | `[m,r]` | parameter dtype |
-| `moment` | `[m,r]` | `[n,r]` | parameter dtype |
+| `frame` | `[n, r]` | `[m, r]` | parameter dtype |
+| `moment` | `[m, r]` | `[n, r]` | parameter dtype |
 
-That is the whole per-matrix state; the side is resolved from the group each
-step. Projections and Oja tangents are transient pending work. Fallback parameters retain AdamW's fp32 first moment, second
-moment, and step tensor in their separate optimizer.
+Full-space matrices store `moment` alone (`[max(m, n), s]`). 3D `[k, m, n]`
+parameters prepend `k` to each shape. State tensors are views into their block's
+buffers; `Z` and `A` are transient pending work. Fallback parameters hold
+AdamW's first moment, second moment (in parameter dtype under `StochasticAdamW`
+and `torch.optim.AdamW`), and step tensor in the fallback optimizer.
 
+**`load_state_dict` contract:**
+- Configured `norm_bounds` are preserved across loads (configuration, not state).
+- Pending prepared work and unconsumed Molegrad leaves are cleared.
+- State is repacked into fresh blocks and Molegrad modules rebind to the new
+  state views automatically.
+- Loading a checkpoint that contains a tracked `frame` for a matrix now stepping
+  in its full space raises `ValueError`.
+- Any tracked parameter absent from a loaded checkpoint receives a fresh random
+  orthonormal frame.
 
 ## Diagnostics
 
-Optional, off by default, and inert when off: the optimizer calls no event and
-takes no reduction beyond the raw gradient norm phase one always records. `diagnostics=True` installs a `Diagnostics`; drain
-with `pop_diagnostics()`, which returns a plain dict of floats. Reads accumulate
-on-device as 0-dim tensors; `pop` makes the one device-to-host transfer, so a
-drained value is the mean over every matrix and step since the last drain, and
-the intended cadence is the caller's logging cadence. `nonfinite_grads` is a
-total, because a rare event averaged against a quiet window reads as zero.
+### Per-step diagnostics (`diagnostics=True`)
 
-No read makes its own pass over a full matrix. Each is a reduction of a
-rank-sized tensor or of a norm the step already took: the update's norm is read
-in frame coordinates, `||U|| = ||O|| ||W||`, since the lift is an isometry, and
-non-finite gradients are counted from the raw norm.
+Off by default with zero overhead when off. Enabling `diagnostics=True`
+accumulates reads on-device as 0-dim tensors; `pop_diagnostics()` performs one
+device-to-host transfer per device and returns a `dict[str, float]`. Every key
+is the mean over matrices and steps since the last pop, except `nonfinite_grads`
+which is a total count. No read makes an extra pass over a full matrix.
 
 | key | what it measures |
 |---|---|
-| `relative_step` | `sqrt(sum ||alpha U||^2) / sqrt(sum ||W||^2)` over every matrix of the step, against the weights after it, before rounding. `lr` whenever every matrix stepped and every moment fills its rank (step 8); below it by the rank the moments leave empty |
-| `grad_capture` | `||G_o Q|| / ||G||`: the share of the gradient's magnitude the frame catches. Reads the basis rather than the model |
-| `grad_moment_cosine` | this step's unit projected gradient against the moment *before* the blend, so the reading is not self-referential. Positive: the step under-travels and the gradient keeps its direction; negative: it overshoots |
-| `tangent_live_fraction` | the share of planes with `sigma_i > sqrt(r eps) sigma_max` (step 4). Below `1` the aim is rank-collapsed against the rank it was given: the rank is too large for what this batch size resolves |
-| `projected_grad_norm` | `||G_o Q||`. The step is blind to it; bursts mark outlier batches the fallback optimizer is not blind to |
-| `nonfinite_grads` | matrix gradients whose raw norm was non-finite and were sanitized |
+| `relative_step` | mean per-step `sqrt(sum ||alpha U||^2)` (read before `norm_bounds` clamping and rounding) divided by `sqrt(sum ||W||^2)` at `pop_diagnostics()` time. Equals `lr` when every matrix uses `"trust"` and fills its rank; drops by `sqrt(k / r)` for rank-deficient moments. `"fixed"` groups report their shape-sized step over `||W||`. |
+| `grad_capture` | `||G_o Q|| / ||G||` on tracked matrices when full `G` is available (single-backward `G` path; omitted under Molegrad, full-space matrices, and multi-micro-batch `release_matrix_grads`). |
+| `grad_moment_cosine` | cosine of this step's unit projected gradient against `M_{t-1}` *before* the blend. Measures the balance of `lr * sharpness` against momentum's edge-of-stability ceiling `2(1 + beta) / (1 - beta)`: positive when flat-direction descent dominates, mildly negative when sharp channels oscillate at the edge of stability while flat directions continue descending (normal at plateau `lr`; decay clears the floor). Higher `lr` or lower `beta` shifts it more negative. |
+| `projected_grad_norm` | `||G_o Q||` per matrix. Invisible to UsuiTrack's step, but marks outlier batches that affect the fallback optimizer. |
+| `nonfinite_grads` | total count of matrix gradients with non-finite raw norm sanitized since the last pop. |
 
-`usuitrack.diagnostics.READS` carries a one-line reading guide per key. A
-subclass adds reads by overriding the event methods; the lab's
-`experiments/lab_diagnostics.py` is one, with frame-motion, spectrum and
-per-role reads.
+`usuitrack.diagnostics.READS` carries a one-line guide for every key. Custom
+diagnostics can subclass `usuitrack.diagnostics.Diagnostics` and override its
+per-block event hooks (`gradient`, `moment`, `frame_move`, `update`, `step_end`),
+assigning the instance to `optimizer.diagnostics`.
+
+### On-demand weight geometry (`weight_reads`)
+
+`optimizer.weight_reads(roles=None, reference_norms=None)` (or
+`usuitrack.diagnostics.weight_reads(param_groups, ...)`) inspects the shape of
+the tracked weights at eval time with zero cost during `step()`. For every 2D
+matrix and 3D slice, it forms the shorter-side fp32 Gram `G = W W^T` (or `W^T W`,
+side `s = min(m, n)`), computes `sigma_max^2` via exact `eigvalsh` for `s <= 64`
+and 30-step seeded Lanczos above `s = 64`, and performs one host transfer per
+device:
+
+| key | definition |
+|---|---|
+| `weights/norm` | global Frobenius norm `sqrt(sum ||W||_F^2)` across all tracked matrices/slices. |
+| `weights/norm_ratio` | global Frobenius norm divided by `reference_norms` (`{param: ||W_0||}`) when provided, else by each group's upper `norm_bounds` ceiling when all groups define one; omitted otherwise. |
+| `weights/stable_rank` | mean normalized stable rank `(||W||_F^2 / sigma_max^2) / s` across slices; sensitive to top-singular-value spikes. |
+| `weights/participation` | mean exact normalized participation ratio `(trace(G)^2 / ||G||_F^2) / s = (sum sigma_i^2)^2 / (s sum sigma_i^4)`; reads bulk spectral spread without SVD even when `sigma_max` spikes. |
+
+Passing `roles={param: role_name}` adds per-role `stable_rank/<role>`,
+`participation/<role>`, and (when anchored) `norm_ratio/<role>`.
+`usuitrack.diagnostics.WEIGHT_READS` documents the global keys.
 
 ## Decisions and reasons
 
-These choices define the current design; they are redesignable.
-
 1. **One-sided projection:** retains a rank-limited update without a square core
    or second basis.
-2. **Side by shape, overridable:** `auto` tracks the shorter side; a param
-   group fixes `side` where the architecture knows better.
-3. **Side-Gram `eigh` initialization:** directly solves the one-sided target,
-   in fp32, on the sanitized and symmetrized Gram, with no retry.
-4. **One-state full-gradient basis tracking:** the live frame follows the Oja
-   covariance action on every step, with a constant geodesic step
-   `eta = 0.02` and no second basis.
-5. **Moving-frame momentum:** identity coordinates preserve the projected
-   moment's spectrum through the chosen frame rotation.
-6. **No second moment on the full gradient:** the tangent and the moment both
-   read the sanitized gradient directly. A frame fitted on `G` is the leading
-   eigenspace of `G^T G`, so the Oja residual is zero there and the tracker
-   converges when the gradient's principal subspace stops moving; any two-sided
-   rescale is a congruence rather than a similarity and destroys that property.
-7. **Average first, orthogonalize once, and no gradient clip:** the moment
-   averages unit-norm projected gradients, so a batch's spectrum weights the
-   average while its overall size never reaches it, and every consumer is
-   scale-invariant. That retires the clip. The polar map runs once, on the
-   moment, so the step is the expected gradient's direction at unit size. On
-   LFM under the same decaying lr it ties averaging polar factors with a
-   cautious mask on target (`FACTS.md`): the order is chosen for the estimate
-   it makes, not for loss.
-8. **Balanced polar direction, step relative to the weight:** direction belongs
-   to projected geometry; size belongs to the weight it lands on, so `lr` is one
-   relative unit across the fleet, and only the schedule changes it (see
-   step 8).
-9. **Separate AdamW fallback:** non-matrix tensors remain trainable under a
-   separate optimizer, with their full state exposed rather than hidden in the
-   matrix claim.
+2. **Input side by default, overridable per group:** one uniform rule across
+   models, overridable where architecture motivates tracking the output side.
+3. **Random orthonormal initialization at group build:** eliminates first-step
+   full-gradient fits so Molegrad never materializes `G` on any step and avoids
+   step-0 batch-variance lock-in.
+4. **Persistence aim with a Grassmann geodesic:** turning `Q` by `eta = 0.07` rad
+   along `polar(H)` of `A_t = G_o^T M_{t-1}` cancels `Cov(G)` variance bias,
+   repels overshooting walls, needs no `eigh`, no host sync, and no frame-moment
+   buffers, and is exact under Molegrad and micro-batch accumulation.
+5. **Moving-frame momentum transport:** rotating `M_t` by the stored overlap's
+   orthogonal factor `R_s` preserves coordinates and singular values through
+   frame motion and removes bf16 rounding twist.
+6. **No full-size second moment:** reading sanitized `G` directly preserves
+   linearity in `G` (exact Molegrad and micro-batch accumulation) and gauge
+   equivariance (`Q -> Q H`) without ambient-sized buffers.
+7. **Average first, orthogonalize once, no gradient clipping:** unit-norm
+   projected gradients let each batch's spectrum weight the EMA while keeping
+   both frame motion and update size invariant to gradient scale.
+8. **Balanced polar direction, `"trust"` / `"fixed"` step sizing:** direction
+   comes from projected geometry (Aurora + Newton-Schulz); magnitude comes from
+   `||W||_F` (fine-tuning) or matrix shape (pretraining / zero-init), with
+   optional `norm_bounds` instead of weight decay.
+9. **Separate fallback optimizer:** non-matrix and lookup-table parameters stay
+   explicit in their own optimizer (`StochasticAdamW` for bf16) rather than
+   hidden behind the matrix state budget.
 
 ## Identities and edge behavior
 
-| condition | consequence required by this design |
+| condition | required consequence |
 |---|---|
-| gauge change `Q -> QH` with matching coordinate change | same ambient update |
-| transpose problem and swap left/right | transposed projected and ambient update |
-| Oja covariance action lies inside the current subspace | zero frame motion |
-| Oja tangent is rank-deficient | zero singular planes remain fixed |
-| full rank | projection/lift loses no component; balancing can still alter direction |
-| any shape, rank or weight scale, every step agreeing | `||U||_F / ||W||_F = 1`, so the relative step is `alpha` |
-| gradient rescaling away from epsilon floors | Oja tangent, moment and update unchanged |
-| geodesic frame rotation | stored moment coordinates and singular values unchanged, up to the stored-frame rotation correction |
+| gauge change `Q -> Q H` with matching coordinate change | identical ambient update |
+| transpose problem and swap `left`/`right` | transposed projected and ambient update |
+| persistence aim lies inside the current subspace | zero frame motion |
+| persistence aim leaves `k` directions outside the span | at most `k` planes move |
+| full space (`2 r_c >= min(m, n)`) | projection/lift loses no component; balancing can still alter direction |
+| any shape, rank, or weight scale, full-rank moment, `"trust"` rule | `||U||_F / ||W||_F = 1`, so relative step equals `lr` |
+| positive scalar gradient rescaling away from epsilon floors | aim, moment, and update unchanged |
+| frame move | stored moment carried by `R_s`; singular values unchanged |

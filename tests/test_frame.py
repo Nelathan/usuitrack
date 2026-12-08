@@ -1,11 +1,12 @@
 import math
 
+import pytest
 import torch
 
 from usuitrack import frame
 
 # RANK_FRACTION is chosen so (ROWS, COLS) runs at exactly RANK, below the cap.
-ROWS, COLS, RANK = 256, 128, 16
+ROWS, COLS, RANK = 256, 160, 32
 RANK_FRACTION = RANK / math.sqrt(ROWS * COLS)
 
 
@@ -14,91 +15,127 @@ def _horizontal_tangent(q: torch.Tensor) -> torch.Tensor:
     return tangent - q @ (q.mT @ tangent)
 
 
-def test_fit_is_orthonormal_and_deterministic_on_zero():
-    q = frame.fit(torch.randn(ROWS, COLS), RANK)
+def test_draw_is_orthonormal_and_leaves_training_random_stream_alone():
+    """Random frames come from a private generator, so training's random stream never shifts."""
+    torch.manual_seed(0)
+    untouched = torch.rand(4)
+    torch.manual_seed(0)
+    gen = torch.Generator().manual_seed(0)
+    q = frame.draw(COLS, RANK, gen, torch.float32)
     assert tuple(q.shape) == (COLS, RANK)
     torch.testing.assert_close(q.mT @ q, torch.eye(RANK), atol=1e-5, rtol=0)
-    zero = torch.zeros(ROWS, COLS)
-    torch.testing.assert_close(frame.fit(zero, RANK), frame.fit(zero, RANK), rtol=0, atol=0)
+    assert torch.equal(torch.rand(4), untouched)
 
 
-def test_tangent_is_horizontal():
-    """Oja's tangent has no component along the frame, so the geodesic turns
-    strictly into the complement. Taken on a gradient the frame was not fitted
-    on: a fitted frame is a fixed point, which would make this vacuous."""
+def test_follow_is_blind_to_the_aims_scale():
+    """The horizontal tangent is normalized before Newton-Schulz, so a gradient
+    of tiny entries (a matrix behind a gate still near zero) turns the frame
+    like any other."""
     torch.manual_seed(0)
-    q = frame.fit(torch.randn(ROWS, COLS), RANK)
-    _projected, tangent = frame.project_and_aim(torch.randn(ROWS, COLS), q)
-    assert float((q.mT @ tangent).abs().max()) < 1e-3 * float(tangent.abs().max())
-
-
-def test_a_fitted_frame_is_a_fixed_point_of_its_own_gradient():
-    """A frame fitted on `G` is the leading eigenspace of `G^T G`, so the Oja
-    action lands inside it: the tracker stops when the gradient's principal
-    subspace stops moving."""
-    torch.manual_seed(0)
+    q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
     gradient = torch.randn(ROWS, COLS)
-    _projected, tangent = frame.project_and_aim(gradient, frame.fit(gradient, RANK))
-    assert float(tangent.abs().max()) < 1e-5
+    moment = torch.randn(ROWS, RANK)
+    _projected, aim = frame.project_and_aim(gradient, q, moment)
+    _projected, tiny = frame.project_and_aim(1e-12 * gradient, q, moment)
+    _projected, huge = frame.project_and_aim(1e12 * gradient, q, moment)
+    ref = frame.follow(q, aim).frame
+    torch.testing.assert_close(frame.follow(q, tiny).frame, ref, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(frame.follow(q, huge).frame, ref, rtol=1e-4, atol=1e-5)
 
 
-def _turn(q, tangent, eta):
-    (spectrum,) = frame.tangent_spectra([tangent])
-    return frame.turn(q, tangent, spectrum, eta)
-
-
-def test_tangent_spectra_match_each_gram_alone_across_ranks():
-    """Same-rank Grams share one `eigh`; grouping is bookkeeping, not maths.
-    Not bitwise: batched and solo calls round differently at the ulp level."""
-    torch.manual_seed(0)
-    tangents = [torch.randn(COLS, rank) for rank in (RANK, RANK + 2, RANK, RANK + 2)]
-    for tangent, (eigenvalues, vectors) in zip(tangents, frame.tangent_spectra(tangents), strict=True):
-        gram = tangent.mT @ tangent
-        torch.testing.assert_close(eigenvalues, torch.linalg.eigvalsh(gram), rtol=1e-5, atol=1e-4)
-        torch.testing.assert_close(vectors @ torch.diag(eigenvalues) @ vectors.mT, gram, rtol=1e-5, atol=1e-3)
-
-
-def test_turn_stays_on_the_stiefel_manifold_and_turns_each_plane_by_eta():
+def test_a_frame_spanning_a_low_rank_gradient_is_a_fixed_point():
+    """When `G` lies wholly inside `Q`, `G^T (G Q)` lands inside `Q` and the frame holds."""
     torch.manual_seed(0)
     q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
-    tangent = _horizontal_tangent(q)
-    for eta in (0.01, 0.2):
-        turned = _turn(q, tangent, eta)
-        torch.testing.assert_close(turned.frame.mT @ turned.frame, torch.eye(RANK), atol=1e-4, rtol=0)
-        moved = (turned.frame - q @ (q.mT @ turned.frame)).norm() / math.sqrt(RANK)
-        assert float(moved) == math.sin(eta) or abs(float(moved) / math.sin(eta) - 1) < 2e-3
+    gradient = torch.randn(ROWS, RANK) @ q.mT
+    projected, aim = frame.project_and_aim(gradient, q, gradient @ q)
+    assert projected.shape == (ROWS, RANK)
+    moved = frame.follow(q, aim)
+    assert float((moved.frame - q @ (q.mT @ moved.frame)).norm()) < 1e-4
+    torch.testing.assert_close(moved.frame, q, atol=1e-3, rtol=0)
 
 
-def test_dead_planes_hold_still():
-    """A tangent of rank 2 turns two planes; the rest of the frame stays put."""
+def test_the_followed_frame_is_orthonormal_however_far_the_moment_has_grown():
+    """Newton-Schulz alone lands a few percent off orthonormal; the retraction finishes it."""
     torch.manual_seed(0)
     q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
-    low_rank = _horizontal_tangent(q)[:, :2] @ torch.randn(2, RANK)
-    turned = _turn(q, low_rank, 0.05)
-    assert int(turned.live.sum()) == 2
-    moved = turned.frame - q @ (q.mT @ turned.frame)
-    assert torch.linalg.matrix_rank(moved, atol=1e-4) == 2
+    for scale in (0.05, 1.0, 3.0):
+        moved = frame.follow(q, scale * torch.randn(COLS, RANK))
+        torch.testing.assert_close(moved.frame.mT @ moved.frame, torch.eye(RANK), atol=1e-3, rtol=0)
 
 
-def test_stored_rotation_is_identity_in_fp32_and_fires_in_bf16():
-    """The moment's correction fires on the in-span turn storage adds, and only then."""
+def test_planes_the_aim_does_not_leave_hold_still():
+    """A moment with two directions outside the span moves two planes; the rest of the frame stays put."""
     torch.manual_seed(0)
     q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
-    tangent = _horizontal_tangent(q)
-    exact = _turn(q, tangent, 0.02)
-    torch.testing.assert_close(exact.rotation, torch.eye(RANK), atol=1e-5, rtol=0)
+    low_rank = 0.1 * _horizontal_tangent(q)[:, :2] @ torch.randn(2, RANK)
+    moved = frame.follow(q, low_rank).frame
+    away = moved - q @ (q.mT @ moved)
+    assert float(away.norm()) > 1e-2
+    assert torch.linalg.matrix_rank(away, atol=1e-4) == 2
 
-    rounded = _turn(q.bfloat16(), tangent, 0.02)
-    rotation = rounded.rotation
-    torch.testing.assert_close(rotation.mT @ rotation, torch.eye(RANK), atol=1e-4, rtol=0)
+
+def test_a_horizontal_move_carries_no_rotation_until_bf16_storage_adds_one():
+    """A horizontal moment moves the frame with a symmetric overlap, so there is
+    no in-span rotation to carry the moment by in fp32; bf16 storage adds one.
+    Taken at a per-step angle of ~0.02, the size the twin moves by: the
+    rotation comes from one retraction of the overlap, exact only at small angles."""
+    torch.manual_seed(0)
+    q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
+    horizontal = 0.002 * _horizontal_tangent(q)
+    torch.testing.assert_close(frame.follow(q, horizontal).rotation, torch.eye(RANK), atol=1e-4, rtol=0)
+
+    rotation = frame.follow(q.bfloat16(), horizontal).rotation
+    torch.testing.assert_close(rotation.mT @ rotation, torch.eye(RANK), atol=1e-3, rtol=0)
     assert float((rotation - rotation.mT).abs().max()) > 1e-4
 
 
-def test_rank_is_a_fraction_of_the_size_capped_at_half_the_smaller_side():
-    """Anima's patch embedding is the case the cap exists for: (2048, 68) asks
-    for 37 planes at 0.1 and can carry a rank-68 gradient at most, so it runs at 34."""
-    assert frame.rank(torch.Size((1024, 1024)), 0.1) == 102
-    assert frame.rank(torch.Size((4608, 1024)), 0.1) == 217
-    assert frame.rank(torch.Size((1024, 4608)), 0.1) == 217
-    assert frame.rank(torch.Size((2048, 68)), 0.1) == 34
+def test_the_frame_settles_on_a_held_gradients_leading_eigenspace():
+    """Followed under one gradient with the persistence aim `G^T M`, from a
+    random start, the frame converges to the top `r` eigenspace of its Gram."""
+    torch.manual_seed(0)
+    spectrum = torch.cat([torch.full((RANK,), 3.0), torch.linspace(1.0, 0.1, COLS - RANK)])
+    basis = torch.linalg.qr(torch.randn(COLS, COLS))[0]
+    gradient = torch.randn(ROWS, COLS) @ basis @ torch.diag(spectrum) @ basis.mT
+    top = torch.linalg.eigh(gradient.mT @ gradient).eigenvectors[:, -RANK:]
+    q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
+    moment = torch.zeros(ROWS, RANK)
+    for _ in range(250):
+        projected, aim = frame.project_and_aim(gradient, q, moment)
+        moment = 0.9 * moment + 0.1 * projected / projected.norm()
+        moved = frame.follow(q, aim)
+        q = moved.frame
+        moment = moment @ moved.rotation
+    assert float((top.mT @ q).norm().square()) / RANK > 0.99
+
+
+def test_follow_stays_orthonormal_over_many_bf16_and_rank_deficient_steps():
+    """The exact `r x r` Gram `G_T` corrects bf16 drift every step and keeps
+    zero planes of a rank-deficient aim orthonormal without leakage."""
+    torch.manual_seed(0)
+    q = torch.linalg.qr(torch.randn(COLS, RANK))[0].bfloat16()
+    for _ in range(50):
+        low_rank = torch.randn(COLS, 8) @ torch.randn(8, RANK)
+        q = frame.follow(q, low_rank).frame
+    err = (q.float().mT @ q.float() - torch.eye(RANK)).norm() / math.sqrt(RANK)
+    assert float(err) < 5e-3
+
+
+def test_rank_is_a_fraction_of_the_size_to_the_nearest_32_capped_at_256_or_the_full_space():
+    """A rank of half the shorter side or more takes all of it: (2048, 64) asks for 32 planes at 0.05,
+    reaching half of 64, and steps in its 64; (4608, 768) stays tracked at 192 at 0.1. The ceiling
+    keeps a side past 512 tracked."""
+    assert frame.rank(torch.Size((1024, 1024)), 0.1) == 96
+    assert frame.rank(torch.Size((1024, 1024)), 0.05) == 64
+    assert frame.rank(torch.Size((4608, 1024)), 0.1) == 224
+    assert frame.rank(torch.Size((1024, 4608)), 0.05) == 96
+    assert frame.rank(torch.Size((8192, 8192)), 0.05) == 256
+    assert frame.rank(torch.Size((2048, 64)), 0.05) == 64
+    assert frame.rank(torch.Size((2048, 68)), 0.05) == 32
+    assert frame.rank(torch.Size((64, 64)), 0.05) == 64
+    assert frame.rank(torch.Size((96, 96)), 0.05) == 32
+    assert frame.rank(torch.Size((8192, 128)), 0.05) == 128
+    assert frame.rank(torch.Size((8192, 160)), 0.05) == 64
+    assert frame.rank(torch.Size((4608, 768)), 0.1) == 192
+    assert frame.rank(torch.Size((20000, 520)), 0.5) == 256
     assert frame.rank(torch.Size((64, 1)), 0.1) == 1
