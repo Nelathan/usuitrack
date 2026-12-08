@@ -96,6 +96,23 @@ Skipping `R_s` transport correction on bf16 (`f3d5plbc`) diverged past step 700 
 
 Optimum on `1.4B` sits cleanly at `5e-5`–`1e-4` (`4x` below `275m`'s `4e-4`): `1e-4` wins mean target (`1.6644`), `5e-5` edges median `p50` (`1.6566`), cuts source drift by `-0.0257`, and stays cosine-positive throughout. `2e-4` and `4e-4` overheat on the plateau (`4e-4` burns `+0.220` source in 500 steps and anneals `+0.044` worse than `1e-4`, ruling out a valley crossing).
 
+### Packed zero-leakage (`synth_packed`) Olmicro-275M & Olmicro-1.4B vs. memory-matched LoRA (2026-12-07–08)
+
+`--batching synth_packed` (`1 x 16384`, online BFD `window=64`, `99.57%` fill, `21.08` docs/step, `15,008.6` supervised tok/step `+22.7%` vs right-padded, zero cross-doc leakage via `fla` `cu_seqlens` + compiled `flex_attention` `BlockMask`), 1k WSD (100 warmup + 100 linear decay to `0.0`), seed 1, RTX 4070 SUPER bf16.
+
+- **2×2 cross-eval diagnostic (`olmicro-275m-base`, 100 steps, `lr=4e-4`, seed 1):** Training `synth_packed` beats training `synth_right_padded_no_mask` on *both* eval sets (`val_rp`: `2.3878` vs `2.3941`, `-0.0063`; `val_pk`: `2.4257` vs `2.4324`, `-0.0067`). Full 1k packed `olmicro-275m` (`5qle1949`, `lr=4e-4`, `0.568 s/step`, `26,407` sup tok/s, `2.55 GiB` peak): target `2.8646 -> 2.2648`, source `2.7735 -> 3.0035` (`+0.2300`), `weights/norm_ratio = 1.00293`, `weights/participation` rose on all 15/15 roles (`0.42362 -> 0.42487`).
+- **`olmicro-1.4b-base` (`fa0993b`) head-to-head vs. state-matched LoRA (`r=52`, `alpha=52`):** Target starts at `2.1760`, source (packed FinePDFs/DCLM/FineWeb-Edu) at `2.3471`. Matrix+fallback state: UsuiTrack `365.8 MB` (`363.3 + 2.5 MB`) vs LoRA `r=52` `363.1 MB` (`360.5 + 2.5 MB`, `0.75%` match). `nonfinite_grads = 0` on all UsuiTrack arms.
+
+| arm (`olmicro-1.4b`, packed 1k WSD) | wandb | @100 | @200 | @500 | **final target @1k** | **source @1k (`Δ`)** | peak alloc (steady bwd) | state | **s/step** |
+|---|---|---:|---:|---:|---:|---|---:|---:|---:|
+| LoRA `r=52`, `lr=1e-4` | `syop9l1m` | 1.8259 | 1.7898 | 1.7466 | 1.7277 | 2.4710 (`+0.1239`) | 7.40 GB (`7.40`) | 363.1 MB | 3.25 |
+| LoRA `r=52`, `lr=2e-4` | `fhm2tpty` | 1.8119 | 1.7656 | 1.7278 | 1.7183 | 2.5057 (`+0.1586`) | 7.75 GB (`7.40`) | 363.1 MB | 3.25 |
+| LoRA `r=52`, `lr=4e-4` | `ibevmc3t` | 1.7959 | 1.7522 | 1.7201 | 1.7333 | 2.5646 (`+0.2175`) | 7.75 GB (`7.40`) | 363.1 MB | 3.26 |
+| **UsuiTrack + `Molegrad`, `lr=5e-5`** | `axzujhbj` | 1.7957 | 1.7161 | 1.7144 | **1.7076** | **2.4804 (`+0.1333`)** | 7.51 GB (`7.11`) | 365.8 MB | **2.95** |
+| **UsuiTrack + `Molegrad`, `lr=1e-4`** | `99gib87c` | **1.7528** | **1.6960** | **1.7031** | **1.7069** | 2.5010 (`+0.1539`) | **7.24 GB** (`7.11`) | 365.8 MB | **2.95** |
+
+LoRA's LR optimum is bracketed at `2e-4` (`4e-4` overheats after step 500 and raises source drift to `+0.2175`). At matched optimizer bytes, UsuiTrack + `Molegrad` beats LoRA's best arm on every metric simultaneously: target loss (`-0.0114` at `1e-4`, `-0.0107` at `5e-5`, already `-0.056` to `-0.070` ahead by step 200), source retention (`-0.0253` less drift at `5e-5`, `-0.0047` less at `1e-4`), step speed (`2.95` vs `3.25 s/step`, `10%` faster, `5,081` vs `4,617` sup tok/s), and steady backward VRAM (`7.11` vs `7.40 GB`). Weight norms held within `+0.03%` of init (`norm_ratio = 1.00008` at `5e-5`, `1.00026` at `1e-4`).
+
 ---
 
 ## Kernel & step performance (V2 & fast-step)
