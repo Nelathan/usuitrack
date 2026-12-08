@@ -1,4 +1,4 @@
-![UsuiTrack — Thin Subspace Momentum • Polar Frame Tracking](assets/banner.jpg)
+![UsuiTrack — Thin Subspace Momentum • Polar Frame Tracking](https://raw.githubusercontent.com/Nelathan/usuitrack/main/assets/banner.jpg)
 
 # UsuiTrack
 
@@ -78,6 +78,9 @@ trades `0.91x` backward speed for an `8x` smaller gradient buffer.
 ## Install
 
 ```bash
+uv add usuitrack
+# or: pip install usuitrack
+# or directly from GitHub:
 uv add git+https://github.com/Nelathan/usuitrack
 ```
 
@@ -126,7 +129,7 @@ Both the frame tangent and each step's projected gradient are normalized before
 entering the tracker or moment, making matrix updates invariant to gradient
 scale (non-finite entries are zeroed).
 
-See [`examples/`](examples) for standalone PyTorch, Hugging Face `Trainer`, and
+See [`examples/`](https://github.com/Nelathan/usuitrack/tree/main/examples) for standalone PyTorch, Hugging Face `Trainer`, and
 Unsloth full-finetuning loops.
 
 ## Usage
@@ -245,8 +248,8 @@ Top-level exports: `UsuiTrack`, `Molegrad`, `StackedLinear`, `GroupedLinear`,
 
 ## How it works
 
-[`docs/SPEC.md`](docs/SPEC.md) is the authoritative mathematical and runtime
-specification. [`docs/LEGEND.md`](docs/LEGEND.md) is the mountain-pass fable
+[`docs/SPEC.md`](https://github.com/Nelathan/usuitrack/blob/main/docs/SPEC.md) is the authoritative mathematical and runtime
+specification. [`docs/LEGEND.md`](https://github.com/Nelathan/usuitrack/blob/main/docs/LEGEND.md) is the mountain-pass fable
 behind the name and intuition.
 
 - **Thin state, random init:** Each tracked `[m, n]` matrix keeps only an
@@ -306,4 +309,4 @@ dependencies beyond PyTorch:
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+MIT. See [`LICENSE`](https://github.com/Nelathan/usuitrack/blob/main/LICENSE).
