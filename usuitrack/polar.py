@@ -12,7 +12,7 @@ import math
 import torch
 from torch import Tensor
 
-# Per-step-tuned quintic schedule of the Muon lineage (SPEC step 4 credits it).
+# Per-step-tuned quintic schedule of the Muon lineage (see README Credits).
 NEWTON_SCHULZ_COEFFICIENTS = (
     (4.0848, -6.8946, 2.9270),
     (3.9505, -6.3029, 2.6377),

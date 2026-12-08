@@ -52,8 +52,8 @@ line I was already carrying?*
 A_t = G_t^T M_{t-1}
 ```
 
-Random gravel has no memory from the corner before, so it cancels out. Worse —
-or better — if a tire starts bouncing hard off a sharp wall, the sign flips and
+Random gravel has no memory from the corner before, so it cancels out. Even
+better: if a tire starts bouncing hard off a sharp wall, the sign flips and
 `A_t` *pushes* the line off the guardrail and back into the smooth, persistent
 center of the lane.
 
@@ -68,7 +68,7 @@ cannot hijack a hundred clean corners.
 The expensive habit is braking between hairpins.
 
 Turn the frame, lift your momentum back into ambient space, and re-project it
-onto the new heading — every rotating plane charges a cosine toll. You bled
+onto the new heading. Every rotating plane charges a cosine toll. You bled
 your speed just to point the nose, and now you're asking a small engine to
 rebuild it from scratch.
 
@@ -93,15 +93,15 @@ Four wet cups. Not a ripple over the rim.
 Inside the thin frame, the moment has direction, not balance. Tall matrices
 load one axle harder than the other by shape alone.
 
-First comes **Aurora** — the limited-slip differential, balancing the rows so no
-single axle hogs the torque. Then **Newton-Schulz** — a five-gear close-ratio
+First comes **Aurora**, the limited-slip differential, balancing the rows so no
+single axle hogs the torque. Then **Newton-Schulz**, a five-gear close-ratio
 box on the short-side Gram, turning raw torque into pure orthogonal geometry
 with no heavy SVD in the trunk.
 
 Finally, the write matches the chassis: under `"trust"`, every module steps by
 the same fraction of its own weight (`lr = ||dW|| / ||W||`). In bf16, a clean
-step is often a fraction of a single ulp — round-to-nearest would throw the
-whole run in the ditch — so the write rolls stochastic dice and lands the exact
+step is often a fraction of a single ulp. Round-to-nearest would throw the whole
+run in the ditch, so the write rolls stochastic dice and lands the exact
 expectation without stalling.
 
 Biases, norms, and embeddings ride behind in an ordinary support van called

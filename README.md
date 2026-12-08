@@ -2,15 +2,19 @@
 
 # UsuiTrack
 
-A PyTorch matrix optimizer that keeps a moving rank-`r` basis and projected
-moment instead of full-size Adam moments. Built for full-parameter fine-tuning,
-continued pretraining, and from-scratch pretraining on consumer GPUs, where
-AdamW's two full-size moments per matrix crowd out model size and batch size.
+**Full-weight matrix optimization at LoRA memory, faster than LoRA, with less
+forgetting.**
 
-UsuiTrack updates full weights directly every step without freezing a low-rank
-adapter. Its tracked subspace moves continuously with the gradient's persistent
-directions, and `Molegrad` skips weight-gradient GEMMs entirely by projecting
-activations and output gradients straight into the rank-`r` basis.
+For each `[m, n]` matrix, UsuiTrack stores only two thin tensors: a moving
+rank-`r` orthonormal frame (`[n, r]`) and a projected first moment (`[m, r]`).
+Pairing it with `Molegrad` computes both directly from activations and output
+gradients, saving the full weight gradient `G` (`[m, n]`) and one to two
+full-size optimizer moments — or, at the same byte budget as LoRA, updating the
+full weight matrix every step while rotating the active subspace along
+persistent gradient directions.
+
+Built in PyTorch and Triton for full fine-tuning, continued pretraining, and
+from-scratch pretraining on consumer GPUs.
 
 ## Results
 
@@ -84,12 +88,13 @@ PyTorch.
 
 ## Quickstart
 
-Give `UsuiTrack` all 2D and stacked 3D linear weights (`[m, n]` or `[k, m, n]`)
-and route everything else — biases, norms, 1D/4D parameters, and `nn.Embedding`
-lookup tables — to `StochasticAdamW` (bf16-safe fallback). Place the model on
-its target device and dtype first, then attach `Molegrad`:
+Pass all 2D and stacked 3D linear weights (`[m, n]` or `[k, m, n]`) to
+`UsuiTrack`, and put biases, norms, 1D/4D parameters, and `nn.Embedding` lookup
+tables in `StochasticAdamW`. Place the model on its target device and dtype
+first, then attach `Molegrad`:
 
 ```python
+import torch
 from torch import nn
 from usuitrack import Molegrad, StochasticAdamW, UsuiTrack
 
@@ -117,10 +122,9 @@ matrix_opt.zero_grad()
 other_opt.zero_grad()
 ```
 
-There is **no gradient clipping** for `UsuiTrack`: both the frame tangent and
-each step's projected gradient are normalized before entering the tracker or
-moment, so scalar gradient spikes cannot affect the matrix update. Non-finite
-entries are zeroed.
+Both the frame tangent and each step's projected gradient are normalized before
+entering the tracker or moment, making matrix updates invariant to gradient
+scale (non-finite entries are zeroed).
 
 See [`examples/`](examples) for standalone PyTorch, Hugging Face `Trainer`, and
 Unsloth full-finetuning loops.
@@ -129,18 +133,17 @@ Unsloth full-finetuning loops.
 
 ### Gradient paths
 
-- **`Molegrad(model, matrix_opt)` (recommended):** Freezes subspace-tracked
-  weights for autograd and computes exact `Z` and persistence aim `A` directly
-  from activations and output gradients — zero `dW` GEMMs, exact micro-batch
-  accumulation, and no `weight.grad` allocated. Full-space matrices (narrow
+- **`Molegrad(model, matrix_opt)` (recommended):** Computes exact `Z` and
+  persistence aim `A` straight from activations and output gradients on
+  subspace-tracked layers, skipping `dW` GEMMs and full `G` buffers while
+  preserving exact micro-batch accumulation. Full-space matrices (narrow
   projections or full-space 3D stacks such as grouped convs) stay on standard
   autograd automatically.
 - **Layerwise gradient release (`release_matrix_grads=True`):** For custom
   layers `Molegrad` cannot wrap. Consumes and frees each `param.grad` in a
   backward hook as soon as it finishes, accumulating micro-batches linearly into
   rank-sized pending work.
-- **Standard `G` path (default without `Molegrad`):** Runs both phases inside
-  `step()` on `param.grad`.
+- **Standard `G` path:** Runs both phases inside `step()` on `param.grad`.
 
 ### 3D stacks (`StackedLinear`, `GroupedLinear`, and `custom=`)
 
@@ -150,7 +153,7 @@ SwiGLU gate/up) and `GroupedLinear` (ragged MoE experts via `F.grouped_mm`)
 automatically. Keep `StackedLinear.bias` (`[k, out]`, 2D) in the fallback
 optimizer.
 
-To keep existing `state_dict` keys on raw 3D `nn.Parameter`s, bind them with
+To preserve existing `state_dict` keys on raw 3D `nn.Parameter`s, bind them with
 `custom=` and invoke them through the returned handle:
 
 ```python
@@ -169,7 +172,7 @@ out = mole.grouped_linear(tokens, moe.expert_weight, group_offsets)
 - **Rank (`rank_fraction=0.05`):** Sized per matrix as
   `rank_fraction * sqrt(m * n)` rounded to the nearest multiple of `32` (min
   `32`, max `256`). Any matrix where `2 * r >= min(m, n)` steps in its full
-  space with no frame (`r = min(m, n)`).
+  space (`r = min(m, n)`).
 - **Side (`side="right"`):** Tracks every matrix's input side by default. Set
   `side="left"` or `side="auto"` (shorter side) per param group where needed.
 - **Learning rate and schedule:** Under the default `"trust"` rule, `lr` is the
@@ -182,16 +185,15 @@ out = mole.grouped_linear(tokens, moe.expert_weight, group_offsets)
 
 ### Fine-tuning (`trust`) vs. Pretraining & zero-init (`fixed` + `norm_bounds`)
 
-- **Fine-tuning (`step_rule="trust"`, default):** Sizes every step against
-  `||W||_F`. Refuses zero-initialized matrices because `||W|| = 0` would never
-  move.
+- **Fine-tuning (`step_rule="trust"`, default):** Scales every step against
+  `||W||_F`. Requires nonzero initial weights.
 - **Pretraining and zero-initialized layers (`step_rule="fixed"` +
-  `norm_bounds`):** Sizes every step by matrix shape
+  `norm_bounds`):** Scales every step by matrix shape
   (`lr * sqrt(max(1, m/n) * r)`), moving zero-initialized projections (such as
   adaLN-zero outputs) from step 1. `norm_bounds=(low, high)` radially clamps
-  each `[m, n]` matrix (or 3D slice) after every write, replacing weight decay.
-  For `1 / sqrt(fan_in)` pretraining init, group by `fan_out` with ceiling
-  `sqrt(fan_out)`:
+  each `[m, n]` matrix (or 3D slice) after every write to control weight scale
+  directly. For `1 / sqrt(fan_in)` pretraining init, group by `fan_out` with
+  ceiling `sqrt(fan_out)`:
 
 ```python
 import math
@@ -214,16 +216,16 @@ optimizer can mix `"trust"` weights and `"fixed"` zero-init layers.
 
 ### Diagnostics and weight geometry
 
-- **Per-step diagnostics (`diagnostics=True`):** Zero overhead when off.
-  Accumulates `relative_step`, `grad_moment_cosine`, `projected_grad_norm`,
-  `nonfinite_grads` (and `grad_capture` on single-backward `G`-path runs) on
-  device; `matrix_opt.pop_diagnostics()` performs one host transfer at your
-  logging cadence. See `usuitrack.diagnostics.READS`.
-- **On-demand weight geometry (`weight_reads`):** Zero cost during `step()`.
-  Call `matrix_opt.weight_reads(roles=..., reference_norms=...)` at eval time
-  for global and per-role `weights/norm`, `weights/norm_ratio`, normalized
+- **Per-step diagnostics (`diagnostics=True`):** Accumulates `relative_step`,
+  `grad_moment_cosine`, `projected_grad_norm`, `nonfinite_grads` (and
+  `grad_capture` on single-backward `G`-path runs) on device;
+  `matrix_opt.pop_diagnostics()` performs one host transfer at your logging
+  cadence. See `usuitrack.diagnostics.READS`.
+- **On-demand weight geometry (`weight_reads`):** Call
+  `matrix_opt.weight_reads(roles=..., reference_norms=...)` at eval time for
+  global and per-role `weights/norm`, `weights/norm_ratio`, normalized
   `weights/stable_rank`, and exact shorter-side Gram `weights/participation`
-  without full SVD (`usuitrack.diagnostics.WEIGHT_READS`).
+  using Gram + Lanczos (`usuitrack.diagnostics.WEIGHT_READS`).
 
 ### API summary
 
@@ -238,7 +240,7 @@ Top-level exports: `UsuiTrack`, `Molegrad`, `StackedLinear`, `GroupedLinear`,
 | `side` | `"right"` | Tracked axis: `"right"` (input), `"left"` (output), or `"auto"` (shorter). |
 | `step_rule` *(group key)* | `"trust"` | `"trust"` (scale by `||W||_F`) or `"fixed"` (scale by shape). |
 | `norm_bounds` *(group key)* | `(None, None)` | Optional `(low, high)` radial Frobenius norm clamp per matrix/slice. |
-| `release_matrix_grads` | `False` | Free each `param.grad` in backward hooks when not using `Molegrad`. |
+| `release_matrix_grads` | `False` | Free each `param.grad` in backward hooks when using the `G` path. |
 | `diagnostics` | `False` | Enable on-device per-step reads drained by `pop_diagnostics()`. |
 
 ## How it works
@@ -247,45 +249,60 @@ Top-level exports: `UsuiTrack`, `Molegrad`, `StackedLinear`, `GroupedLinear`,
 specification. [`docs/LEGEND.md`](docs/LEGEND.md) is the mountain-pass fable
 behind the name and intuition.
 
-- **Thin basis, random init:** Each tracked matrix stores only an orthonormal
-  frame `Q: [d, r]` (drawn randomly at group build) and a projected first moment
-  `M: [p, r]` in the parameter dtype — no second moment and no frame-moment
-  buffers.
-- **Persistence aim & Grassmann geodesic:** Instead of tracking same-batch
-  gradient energy `G^T G` (which squares batch noise `Cov(G)` and locks onto
-  sharp bouncing walls), each step crosses today's gradient with yesterday's
-  moment: `A_t = G_o^T M_{t-1}`. Zero-mean batch noise cancels in expectation,
-  overshooting walls flip sign and push `Q` off them into persistent bulk
-  directions, and strict linearity in `G` makes `Molegrad` and micro-batch
-  accumulation exact. Taking the horizontal tangent `H = A - Q(Q^T A)` and
-  stepping `eta = 0.07` rad along `polar(H)` closes with one exact IEEE-fp32
-  `r x r` Gram retraction (no `eigh`, no host sync).
+- **Thin state, random init:** Each tracked `[m, n]` matrix keeps only an
+  orthonormal frame `Q: [n, r]` (drawn randomly at group build) and a projected
+  first moment `M: [m, r]` in the parameter dtype.
+- **Persistence aim & Grassmann geodesic:** Each step crosses today's gradient
+  with yesterday's moment (`A_t = G_o^T M_{t-1}`). Zero-mean batch noise cancels
+  in expectation, overshooting curvature walls flip sign and push `Q` into
+  persistent bulk directions, and strict linearity in `G` makes `Molegrad` and
+  micro-batch accumulation exact. Stepping `eta = 0.07` rad along the polar
+  horizontal tangent `polar(A - Q(Q^T A))` closes in one exact IEEE-fp32 `r x r`
+  Gram retraction.
 - **Moving-frame transport:** The weight update lifts through the held frame
   `Q_t` before `Q` moves. Once `Q_+` is stored, `M_t` rotates by the orthogonal
   polar factor `R_s` of the stored overlap `Q_t^T Q_+`, preserving coordinates
   and singular values while correcting bf16 rounding twist.
 - **Balanced polar direction:** The moment averages unit-norm projected
-  gradients first, then runs one leverage-balancing row rescale
-  ([Aurora](https://github.com/tilde-research/aurora-release)) followed by a
-  5-step quintic Newton-Schulz polar map (Muon lineage; see `docs/SPEC.md` step
-  4 for credits) on the exact IEEE-fp32 short-side Gram.
+  gradients first, then runs one Aurora leverage-balancing row rescale followed
+  by a 5-step quintic Newton-Schulz polar map on the exact IEEE-fp32 short-side
+  Gram.
 - **Trust / fixed sizing & bf16 stochastic rounding:** Updates accumulate in
-  fp32 and round once on write — stochastically for bf16 (via Triton Philox on
-  CUDA), preventing sub-ulp updates from being discarded by round-to-nearest.
-  `StochasticAdamW` applies the same rule to fallback tensors.
-
-The framing of what small-batch, noisy-gradient training actually needs from an
-optimizer owes a debt to Martin Marek's
-[batch-size study](https://github.com/martin-marek/batch-size).
+  fp32 and round once on write — stochastically for bf16 via Triton Philox on
+  CUDA, keeping sub-ulp updates unbiased. `StochasticAdamW` applies the same
+  rule to fallback tensors.
 
 ## Scope and limits
 
-- Single-GPU only (no DDP, FSDP, or multi-process all-reduce for `Molegrad`
-  leaves).
-- Not tested under `autocast`/`GradScaler` or `torch.compile` of `step()`.
-- `float64` parameters are unsupported on CUDA (CPU works).
+- Single-GPU only (DDP/FSDP and multi-process `Molegrad` leaf all-reduce are
+  unimplemented).
+- Untested under `autocast`/`GradScaler` and `torch.compile` of `step()`.
+- CUDA kernels support `bfloat16`, `float16`, and `float32` (`float64` runs on
+  CPU).
 - Measured on Ada (`RTX 4070 SUPER`); the CUDA write's register lift uses TF32
   (Ampere+ hardware).
+
+## Credits
+
+All algorithms below are reimplemented directly with zero external runtime
+dependencies beyond PyTorch:
+
+- **Leverage balancing:** [Aurora](https://github.com/tilde-research/aurora-release)
+  (Tilde Research).
+- **Newton-Schulz quintic schedule:** [Muon](https://github.com/KellerJordan/Muon)
+  (Keller Jordan) and the per-step-tuned batched coefficients from
+  [HeavyBall](https://github.com/HomebrewML/HeavyBall) (`@scottjmaddox`,
+  `@YouJiacheng`).
+- **Stiefel retraction:** Amsel et al. (2025),
+  [*The Polar Express*](https://arxiv.org/abs/2505.16932).
+- **Trust ratio:** You et al. (2019),
+  [*Large Batch Optimization for Deep Learning (LAMB)*](https://arxiv.org/abs/1904.00962).
+- **bf16 stochastic rounding & `StochasticAdamW`:** Zamirai et al. (2020),
+  [*Revisiting BFloat16 Training*](https://arxiv.org/abs/2010.06192),
+  [Nerogar's fast PyTorch rounding](https://github.com/pytorch/pytorch/issues/120376#issuecomment-1974828905),
+  and [torchastic](https://github.com/lodestone-rock/torchastic).
+- **Small-batch optimization framing:** Martin Marek's
+  [batch-size study](https://github.com/martin-marek/batch-size).
 
 ## License
 

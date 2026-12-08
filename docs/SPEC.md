@@ -195,15 +195,12 @@ so `beta` and the `lr` schedule interact directly.
 
 ### 4. Balanced polar direction
 
-Two operations from two lineages, applied in order and kept distinct by name.
-**Leverage balancing** comes from
-[Aurora](https://github.com/tilde-research/aurora-release) (Tilde Research): a
-diagonal row rescale that redistributes force across rows without
-orthogonalizing. **Orthogonalization** is the Newton-Schulz polar map from the
-Muon lineage, which equalizes singular values so step magnitude belongs to `lr`
-alone. Both are reimplemented directly with no runtime dependency; UsuiTrack
-takes only the rectangular direction map from Aurora, owning momentum, basis
-motion, scaling, and `lr` itself.
+Two operations, applied in order and kept distinct by name. **Aurora leverage
+balancing** is a diagonal row rescale that redistributes force across rows
+without orthogonalizing. **Newton-Schulz orthogonalization** equalizes singular
+values so step magnitude belongs to `lr` alone. UsuiTrack takes only the
+rectangular direction map from Aurora, owning momentum, basis motion, scaling,
+and `lr` itself.
 
 For a rectangular moment `M_t`, orient it tall (`A:[p, q]`, `p >= q`), scale each
 row to unit norm with `D_ii = 1 / max(||A_{i,:}||_2, 1e-7)`, and apply
@@ -215,10 +212,8 @@ transposed back (one balancing pass; the diagonal is not retained). Square
 matrices skip balancing and run `NS(M_t)` directly.
 
 `NS` divides by Frobenius norm, orients its input wide (`rows <= cols`), and
-applies five quintic Newton-Schulz steps using the per-step-tuned Muon-lineage
-schedule (credited in [HeavyBall](https://github.com/HomebrewML/HeavyBall) to
-`@scottjmaddox` and `@YouJiacheng`, descending from
-[Keller Jordan's Muon](https://github.com/KellerJordan/Muon)):
+applies five per-step-tuned quintic Newton-Schulz iterations (see `README.md`,
+"Credits"):
 
 $$H_k = X_k X_k^\top,\qquad X_{k+1} = (a_k I + b_k H_k + c_k H_k^2) X_k$$
 
@@ -258,8 +253,7 @@ A param group's `step_rule` chooses how `O_t` is scaled before lifting back to
 parameter space (for full-space matrices, the lift is just un-orienting `O_t`):
 
 - **`"trust"` (default):** Scales against the current weight's Frobenius norm
-  (LAMB's trust ratio, You et al. 2019, arXiv 1904.00962, taken on a unit
-  direction):
+  (LAMB trust ratio taken on a unit direction):
 
   $$U_t = \|W_{t-1}\|_F\,\Lambda_{Q_t}(O_t),\qquad \frac{\|U_t\|_F}{\|W_{t-1}\|_F} = \|O_t\|_F.$$
 
@@ -330,8 +324,7 @@ U_H \leftarrow U_H - Q_t(Q_t^\top U_H).$$
 `U_H` is zeroed whenever `||H_t||_F <= 1e-5 ||A_t||_F` (guarding both `A_1 = 0`
 on step 1 and fp32 roundoff when `A_t` lies wholly inside `Q_t`). The tangent
 polar uses `FOLLOW_SCHEDULE`: step 4's five Newton-Schulz iterations plus one
-converged Polar Express retraction step `(1.875, -1.25, 0.375)` (Amsel et al.
-2025, ["The Polar Express"](https://arxiv.org/abs/2505.16932)) on the exact IEEE
+converged Polar Express retraction step `(1.875, -1.25, 0.375)` on the exact IEEE
 fp32 `r x r` Gram. Re-projecting `U_H` removes any small in-span component
 amplified on a spiky or rank-deficient `H_t`.
 
