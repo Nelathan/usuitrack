@@ -249,9 +249,9 @@ def pop_optimizer_diagnostics(optimizer: torch.optim.Optimizer) -> dict[str, flo
     pop = getattr(optimizer, "pop_diagnostics", None)
     if pop is None:
         return {}
-    # A `<read>/<role>` key is one series per role class; under `opt/` it would
+    # A `<read>/<role>` key is one series per role class; under `usui/` it would
     # bury the fleet reads, so each read keeps its own section.
-    return {key if "/" in key else f"opt/{key}": value for key, value in pop().items()}
+    return {key if "/" in key else f"usui/{key}": value for key, value in pop().items()}
 
 
 def matrix_role(name: str) -> str:
@@ -1761,7 +1761,7 @@ def run_optimizer(
         "final_weight_participation": final_weights.get("weights/participation", float("nan")),
         "last_measured_train_loss": scalar(measured_losses[-1]),
         "last_logged_grad_norm": last_finite_scalar(measured_grad_norms),
-        **{f"last_logged_{key.removeprefix('opt/')}": value for key, value in last_diagnostics.items()},
+        **{f"last_logged_{key.removeprefix('usui/')}": value for key, value in last_diagnostics.items()},
         "measured_elapsed_seconds": measured_elapsed,
         "measured_train_elapsed_seconds": training_elapsed,
         "measured_eval_elapsed_seconds": eval_elapsed,
@@ -1821,8 +1821,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--beta", type=float, default=0.95)
     parser.add_argument("--role-reads", nargs="*", default=[], help="UsuiTrack reads to also log per role class, from lab_diagnostics.ROLE_READS")
     parser.add_argument("--seed", type=int, default=0, help="seed torch's RNG. Stochastic rounding draws from it on every bf16 parameter write, so without this a run is not reproducible; measured run-to-run spread without a seed was 3e-4 on target loss and 2e-3 on source")
-    parser.add_argument("--basis-lag-diagnostic", action="store_true", help="add the lab snapshot reads: transport_lag and transport_curve, the reads that need a frame snapshot. The only reads that can show the frame has converged rather than orbiting; costs one [d,r] snapshot per sampled matrix")
-    parser.add_argument("--basis-lag-interval", type=int, default=5, help="how many basis updates back the lag snapshot sits")
+    parser.add_argument(
+        "--basis-lag-diagnostic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="add the lab snapshot reads: transport_lag and transport_curve, the reads that need a frame snapshot. The only reads that distinguish coherent drift, random walk, and orbiting; default ON (--no-basis-lag-diagnostic disables)",
+    )
+    parser.add_argument("--basis-lag-interval", type=int, default=10, help="how many basis updates back the lag snapshot sits")
     parser.add_argument("--activation-checkpointing", action=argparse.BooleanOptionalAction, default=True, help="model gradient checkpointing; default ON (bs16@seq1024 OOMs a 12GB card without it); --no-activation-checkpointing to disable")
     parser.add_argument(
         "--torch-compile",

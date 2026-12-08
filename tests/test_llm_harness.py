@@ -9,7 +9,7 @@ import torch
 from usuitrack import UsuiTrack
 
 from experiments.llm_train import BackwardMemoryTrace, DEFAULT_LORA_ALPHA, DEFAULT_LORA_RANK, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, DEFAULT_SOURCE_HF_DATASET, build_parser, build_usuitrack_param_groups, evaluate_loss, install_packed_isolation, install_state_matched_lora, maybe_compile_training_model, packed_text_limit, partition_usuitrack_params, prepare_for_training, select_trainable_params, split_micro_batches, validate_gradient_release_contract, validate_lora_optimizer_state_dtype, wandb_log
-from experiments.llm_train import DEFAULT_FALLBACK_BETAS, DEFAULT_FALLBACK_GRAD_CLIP_NORM, apply_lr_schedule, cce_causal_lm_loss, full_lm_examples, gradient_norm_statistics, is_degenerate_loop, make_packed_batches, make_right_padded_batches, make_synth_packed_batches, masked_prefix_and_body, measure_weight_reads, parquet_table_to_texts, synth_masked_examples, train_step
+from experiments.llm_train import DEFAULT_FALLBACK_BETAS, DEFAULT_FALLBACK_GRAD_CLIP_NORM, apply_lr_schedule, cce_causal_lm_loss, full_lm_examples, gradient_norm_statistics, is_degenerate_loop, make_packed_batches, make_right_padded_batches, make_synth_packed_batches, masked_prefix_and_body, measure_weight_reads, parquet_table_to_texts, pop_optimizer_diagnostics, synth_masked_examples, train_step
 
 
 def assert_param_membership(test_case, param, params, expected: bool) -> None:
@@ -144,14 +144,24 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
                 self.calls.append((data, step))
 
         run = Run()
-        wandb_log(run, {"eval/target_loss": 1.0, "eval/source_loss": None, "opt/numeric_problem": float("nan")}, step=10)
+        wandb_log(run, {"eval/target_loss": 1.0, "eval/source_loss": None, "usui/numeric_problem": float("nan")}, step=10)
 
         self.assertEqual(len(run.calls), 1)
         data, step = run.calls[0]
         self.assertEqual(step, 10)
         self.assertEqual(data["eval/target_loss"], 1.0)
         self.assertNotIn("eval/source_loss", data)
-        self.assertTrue(math.isnan(data["opt/numeric_problem"]))
+        self.assertTrue(math.isnan(data["usui/numeric_problem"]))
+
+    def test_pop_optimizer_diagnostics_prefixes_fleet_reads_under_usui(self):
+        class Opt:
+            def pop_diagnostics(self):
+                return {"transport_speed": 0.07, "grad_moment_cosine/q_proj": 0.1}
+
+        self.assertEqual(
+            pop_optimizer_diagnostics(Opt()),
+            {"usui/transport_speed": 0.07, "grad_moment_cosine/q_proj": 0.1},
+        )
 
     def test_cli_defaults_encode_current_baseline(self):
         args = build_parser().parse_args([])
@@ -179,6 +189,9 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         self.assertEqual(args.lr_decay, "cosine")
         self.assertEqual(args.beta, 0.95)
         self.assertEqual(args.role_reads, [])
+        self.assertTrue(args.basis_lag_diagnostic)
+        self.assertFalse(build_parser().parse_args(["--no-basis-lag-diagnostic"]).basis_lag_diagnostic)
+        self.assertEqual(args.basis_lag_interval, 10)
         self.assertEqual(args.val_blocks, 8)
         self.assertEqual(args.retention_val_blocks, 8)
         self.assertEqual(args.wandb_log_every, 25)
