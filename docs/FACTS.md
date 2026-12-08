@@ -113,6 +113,41 @@ Optimum on `1.4B` sits cleanly at `5e-5`–`1e-4` (`4x` below `275m`'s `4e-4`): 
 
 LoRA's LR optimum is bracketed at `2e-4` (`4e-4` overheats after step 500 and raises source drift to `+0.2175`). At matched optimizer bytes, UsuiTrack + `Molegrad` beats LoRA's best arm on every metric simultaneously: target loss (`-0.0114` at `1e-4`, `-0.0107` at `5e-5`, already `-0.056` to `-0.070` ahead by step 200), source retention (`-0.0253` less drift at `5e-5`, `-0.0047` less at `1e-4`), step speed (`2.95` vs `3.25 s/step`, `10%` faster, `5,081` vs `4,617` sup tok/s), and steady backward VRAM (`7.11` vs `7.40 GB`). Weight norms held within `+0.03%` of init (`norm_ratio = 1.00008` at `5e-5`, `1.00026` at `1e-4`).
 
+### Post-persistence `beta × lr` grid & `lr_eff` scaling law (2026-12-08)
+
+Same packed 1k WSD setup (`--batching synth_packed`, `15,009` sup tok/step, `rank_fraction=0.05`, Molegrad ON, `--basis-lag-diagnostic --basis-lag-interval 10`). Because `unit_polar(M_t)` fixes per-step norm to `lr` while the EMA boosts coherent signal fraction by `sqrt((1 + beta) / (1 - beta))`, coherent displacement scales as **`lr_eff = lr * sqrt((1 + beta) / (1 - beta))`**.
+
+**`olmicro-275m-base` 4×3 grid (`beta ∈ {0.85, 0.90, 0.95, 0.98}` × `lr ∈ {2e-4, 4e-4, 8e-4}`, seed 1, `0.565–0.568 s/step`, `nonfinite_grads = 0`, sorted by `lr_eff`):**
+`source Δ` is **12/12 strictly monotonic** in `lr_eff` (`ρ = 1.000`), and target forms a clean bowl centered at `lr_eff ≈ 2.5e-3`. Windows: `e` = steps `100–250`, `p` = plateau `300–850`.
+
+| `beta` | `lr` | wandb | `lr_eff` (`×1e-3`) | `@100` | `@500` | **final `@1k`** | **source `Δ`** | `cos_e` | `cos_p` | `crv_p` | `norm_ratio` |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `0.85` | `2e-4` | `c5y5q0uf` | `0.70` | 2.4457 | 2.3499 | 2.3032 | `+0.1525` | `+0.0566` | `+0.0010` | 0.6846 | 1.00054 |
+| `0.90` | `2e-4` | `e1sksq6k` | `0.87` | 2.4417 | 2.3222 | 2.2853 | `+0.1572` | `+0.0600` | `-0.0042` | 0.6826 | 1.00065 |
+| `0.95` | `2e-4` | `mqntpgi4` | `1.25` | 2.4458 | 2.3161 | 2.2732 | `+0.1670` | `+0.0732` | `+0.0037` | 0.6780 | 1.00097 |
+| `0.85` | `4e-4` | `mzw36jo5` | `1.40` | 2.4188 | 2.3086 | 2.2723 | `+0.1801` | `+0.0130` | `-0.0058` | 0.6829 | 1.00141 |
+| `0.90` | `4e-4` | `kl7wm93b` | `1.74` | 2.4171 | 2.3036 | 2.2672 | `+0.1953` | `+0.0154` | `-0.0113` | 0.6801 | 1.00182 |
+| `0.98` | `2e-4` | `qhxiagzj` | `1.99` | 2.4636 | 2.3081 | 2.2650 | `+0.2082` | `+0.0548` | `+0.0007` | 0.6747 | 1.00176 |
+| **`0.95`** | **`4e-4`** | `8uuf33v9` | `2.50` | 2.4257 | 2.3016 | **2.2609** | `+0.2256` | `+0.0211` | `-0.0122` | 0.6753 | 1.00292 |
+| `0.85` | `8e-4` | `d3i61yom` | `2.81` | 2.4109 | 2.3014 | 2.2642 | `+0.2337` | `-0.0114` | `-0.0151` | 0.6823 | 1.00401 |
+| `0.90` | `8e-4` | `wyqa1unq` | `3.49` | 2.4116 | 2.3050 | 2.2695 | `+0.2638` | `-0.0113` | `-0.0161` | 0.6790 | 1.00546 |
+| `0.98` | `4e-4` | `6vzx5wr2` | `3.98` | 2.4492 | 2.3110 | 2.2734 | `+0.2873` | `+0.0220` | `-0.0113` | 0.6724 | 1.00584 |
+| `0.95` | `8e-4` | `7xdbmkjh` | `5.00` | 2.4274 | 2.3183 | 2.2875 | `+0.3361` | `-0.0061` | `-0.0157` | 0.6732 | 1.00954 |
+| `0.98` | `8e-4` | `igt815cb` | `7.96` | 2.4718 | 2.3606 | 2.3358 | `+0.4536` | `-0.0028` | `-0.0154` | 0.6689 | 1.02034 |
+
+**Matched-`lr_eff ≈ 2.50e-3` ridge on `olmicro-275m-base`:**
+`0.90 @ 5.7e-4` (`qyhb9dfp`, clean: `2.2612 / +0.2233`, `crv_p 0.6793`, `cos_p -0.0143`), `0.95 @ 4e-4` (`8uuf33v9` clean `2.2609 / +0.2256`; `dfmwxa6u` burst `max_pgn=20,869` → `2.2669 / +0.2298`, `crv_p 0.6750`), `0.98 @ 2.5e-4` (`lp639qqr` / `8nh8szws`, both hit bursts `2,101` / `6,024` → `2.2663 / 2.2655`, `+0.2306 / +0.2308`, straightest `crv_p 0.6731`, healthiest `cos_p -0.0066`), `0.99 @ 1.8e-4` (`dbq7suqu`, clean: `2.2652 / +0.2297`, `crv_p` reverses upward to `0.6772`, `lag_p` drops `0.2287 → 0.2258` — past the staleness knee at `τ = 100`). Note: `275M` exhibited occasional backward gradient bursts (`10^2–10^5×`) on normal prose batches (`11/16` packed runs plus right-padded `zonpa8jm`), poisoning unclipped fallback `StochasticAdamW(betas=(0.9, 0.99))` moments and costing `+0.004–+0.006` target / `+0.004` source (controlled clean-vs-burst pair `8uuf33v9` vs `dfmwxa6u` diverged `+0.010` at step 700 right on the burst).
+
+**Burst-free `olmicro-1.4b-base` packed verification at matched `lr_eff ≈ 0.625e-3` (`max_pgn ≤ 0.068`, `nonfinite_grads = 0` on all 3 arms):**
+
+| `beta` | `lr` | wandb | `lr_eff` (`×1e-3`) | `@100` | `@200` | `@300` | `@500` | `@900` | **final `@1k`** | **source `Δ`** | `cos_e` | `cos_p` | `crv_p` | `norm_ratio` |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `0.90` | `1.43e-4` | `y3k5gns7` | `0.623` | **1.7379** | 1.7032 | 1.7179 | 1.7072 | 1.7162 | 1.7112 | `+0.1557` | `+0.0415` | `+0.0030` | 0.6854 | 1.00032 |
+| `0.95` | `1.00e-4` | `99gib87c` | `0.624` | 1.7528 | **1.6960** | 1.7076 | 1.7031 | 1.7123 | 1.7069 | `+0.1539` | `+0.0542` | `+0.0073` | — | 1.00026 |
+| **`0.98`** | **`6.30e-5`** | `ibi64guv` | `0.627` | 1.7858 | 1.7042 | **1.6954** | **1.7018** | **1.7043** | **1.7030** | **`+0.1534`** | `+0.0693` | **`+0.0179`** | **0.6847** | **1.00020** |
+
+On burst-free `1.4B`, `lr_eff` matched `source Δ` within `0.002` across `0.90 → 0.98`, and **`beta = 0.98` strictly Pareto-dominated both `0.95` and `0.90`**: `-0.0039` target vs `0.95` (`-0.0082` vs `0.90`, `-0.0153` vs state-matched LoRA `r=52`), slightly better retention (`+0.1534`), tighter `norm_ratio` (`1.00020`), `6×` higher plateau `cos_p` (`+0.0179` vs `+0.0030`), and nearly half the plateau bounce (`1.695 → 1.704` vs `1.696 → 1.712`). Because `crv_p` barely shifted (`0.6854 → 0.6847`), the `1.4B` gain comes mainly from cutting raw `lr` by `2.27×` at constant coherent travel `lr_eff`, keeping sharp channels well below the stability ceiling while smoothing `M_{t-1}`.
+
 ---
 
 ## Kernel & step performance (V2 & fast-step)
