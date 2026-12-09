@@ -77,11 +77,15 @@ class Block:
         param, idx = self.params[member]
         return param if idx is None else param[idx]
 
-    def index(self, members: list[int]) -> Tensor | None:
-        """`None` for the whole block, which then reads its buffers as they are."""
+    def index(self, members: list[int]) -> slice | Tensor | None:
+        """`None` for the whole block, a `slice` for a contiguous sub-range (both zero-copy
+        views into buffers), or a cached index tensor for scattered subsets."""
 
         if len(members) == len(self.params):
             return None
+        first, last = members[0], members[-1]
+        if last - first + 1 == len(members) and all(m == first + i for i, m in enumerate(members)):
+            return slice(first, last + 1)
         key = tuple(members)
         if key not in self.indices:
             self.indices[key] = torch.tensor(members, device=self.params[0][0].device)
@@ -93,23 +97,23 @@ class Block:
             self.pointers[key] = torch.tensor(key, dtype=torch.int64, device=params[0].device)
         return self.pointers[key]
 
-    def take(self, name: str, index: Tensor | None) -> Tensor:
+    def take(self, name: str, index: slice | Tensor | None) -> Tensor:
         buffer = self.buffers[name]
         return buffer if index is None else buffer[index]
 
-    def put(self, name: str, index: Tensor | None, value: Tensor) -> None:
+    def put(self, name: str, index: slice | Tensor | None, value: Tensor) -> None:
         buffer = self.buffers[name]
-        if index is None:
-            buffer.copy_(value)
+        if index is None or isinstance(index, slice):
+            (buffer if index is None else buffer[index]).copy_(value)
         else:
             buffer[index] = value.to(buffer.dtype)
 
-    def put_rounded(self, name: str, index: Tensor | None, value: Tensor) -> None:
+    def put_rounded(self, name: str, index: slice | Tensor | None, value: Tensor) -> None:
         """`round_into` the block's buffer, stochastically for bf16."""
 
         buffer = self.buffers[name]
-        if index is None:
-            round_into(buffer, value)
+        if index is None or isinstance(index, slice):
+            round_into(buffer if index is None else buffer[index], value)
         else:
             rounded = buffer.new_empty(value.shape)
             round_into(rounded, value)
@@ -402,16 +406,28 @@ class UsuiTrack(Optimizer):
                         self._bind_state(param)
                     block, start, count = self._block_of[param]
                     parts.setdefault((block, prepared.exact_raw_norm), []).append((start, count, prepared))
-            for (block, _exact_raw_norm), entries in parts.items():
-                self._step_block(group, block, entries)
+            for key in list(parts):
+                block, _exact_raw_norm = key
+                self._step_block(group, block, parts.pop(key))
         if self.diagnostics is not None:
             self.diagnostics.step_end()
         return loss
 
     def _step_block(self, group: dict, block: Block, entries: list[tuple[int, int, Prepared]]) -> None:
         """Phase two for a block's members, batched: SPEC steps 3-7 (blend moment,
-        polar direction, write weights, move frame, transport and commit moment)."""
+        polar direction, write weights, move frame, transport and commit moment).
+        Oversized blocks (e.g. wide 3D MoE stacks) are chunked along the batch axis
+        so transient VRAM stays bounded by `BLOCK_BYTES`."""
 
+        total = sum(count for _start, count, _prepared in entries)
+        limit = max(1, BLOCK_BYTES // max(_work_bytes(block.slice(0), block.rank), 1))
+        if total <= limit:
+            self._step_chunk(group, block, entries)
+            return
+        for chunk in _chunk_entries(entries, limit):
+            self._step_chunk(group, block, chunk)
+
+    def _step_chunk(self, group: dict, block: Block, entries: list[tuple[int, int, Prepared]]) -> None:
         members = [i for start, count, _prepared in entries for i in range(start, start + count)]
         prepared = [item for _start, _count, item in entries]
         index = block.index(members)
@@ -420,13 +436,17 @@ class UsuiTrack(Optimizer):
         beta = group["beta"]
         moment, active = self._blend_moment(owners, block.take("moment", index), prepared, beta, block.full)
         frames = None if block.full else block.take("frame", index)
-        self._write_weights(group, block, slices, owners, unit_polar(moment), frames)
+        direction = unit_polar(moment)
+        self._write_weights(group, block, slices, owners, direction, frames)
+        del direction
         # The weights were lifted through the held frames; only now do they move (SPEC steps 6-7).
         # Full-space matrices have no frame (`aim is None`) and skip frame motion.
         if prepared[0].aim is not None:
             ema_weight = beta * block.take("ema_weight", index) + (1.0 - beta) * active
             eta = frame.follow_eta(moment, ema_weight, beta, TRACKER_ETA, TRACKER_ETA_MAX)
-            moved = frame.follow(frames, _batch([item.aim for item in prepared], 2), eta)
+            aims = _batch([item.aim for item in prepared], 2)
+            moved = frame.follow(frames, aims, eta)
+            del aims
             if self.diagnostics is not None:
                 self.diagnostics.frame_move(owners, frames, moved)
             # SPEC step 7: the frame is stored, the moment follows its in-span
@@ -440,15 +460,25 @@ class UsuiTrack(Optimizer):
         """SPEC step 3: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit.
         Returns `(moment, active)` where `active` (`[b]`, fp32) is `1` on nonzero projected gradients."""
 
-        projected = _batch([item.projected for item in prepared], 2).float()
-        projected_norm = torch.linalg.vector_norm(projected, dim=(-2, -1))
-        unit = projected / projected_norm.clamp_min(1e-12)[:, None, None]
-        before = held.float()
-        moment = beta * before + (1.0 - beta) * unit
-        if self.diagnostics is not None:
+        projected = _batch([item.projected for item in prepared], 2)
+        need_diag = self.diagnostics is not None
+        if held.is_cuda:
+            from .write import blend_moment
+
+            moment, projected_norm, cosine = blend_moment(held, projected, beta, need_cosine=need_diag)
+        else:
+            pf = projected.float()
+            projected_norm = torch.linalg.vector_norm(pf, dim=(-2, -1))
+            safe_norm = projected_norm.clamp_min(1e-12)
+            before = held.float()
+            cosine = None
+            if need_diag:
+                cosine = ((pf * before).sum(dim=(-2, -1)) / safe_norm) / torch.linalg.vector_norm(before, dim=(-2, -1)).clamp_min(1e-12)
+            moment = before.mul(beta).addcmul_(pf, ((1.0 - beta) / safe_norm)[:, None, None])
+        if need_diag:
             raw_norm = _batch([item.raw_norm for item in prepared], 0)
             self.diagnostics.gradient(params, projected_norm, raw_norm, exact_raw_norm=prepared[0].exact_raw_norm, full=full)
-            self.diagnostics.moment(params, unit, before, moment, beta)
+            self.diagnostics.moment(params, cosine, moment)
         return moment, (projected_norm > 0).float()
 
     def _write_weights(self, group: dict, block: Block, params: list[Tensor], owners: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
@@ -501,7 +531,42 @@ def _matrix_shape(param: Tensor) -> torch.Size:
 
 
 def _batch(tensors: list[Tensor], item_ndim: int) -> Tensor:
+    if len(tensors) == 1:
+        tensor = tensors[0]
+        return tensor.unsqueeze(0) if tensor.ndim == item_ndim else tensor
     return torch.cat([t.unsqueeze(0) if t.ndim == item_ndim else t for t in tensors], dim=0)
+
+
+def _slice_prepared(item: Prepared, lo: int, hi: int) -> Prepared:
+    return Prepared(
+        item.projected[lo:hi],
+        None if item.aim is None else item.aim[lo:hi],
+        item.raw_norm[lo:hi],
+        exact_raw_norm=item.exact_raw_norm,
+    )
+
+
+def _chunk_entries(entries: list[tuple[int, int, Prepared]], limit: int) -> list[list[tuple[int, int, Prepared]]]:
+    """Split block entries into sub-chunks of at most `limit` matrix slices, slicing
+    3D `Prepared` tensors as zero-copy views."""
+
+    chunks: list[list[tuple[int, int, Prepared]]] = []
+    current: list[tuple[int, int, Prepared]] = []
+    used = 0
+    for start, count, item in entries:
+        offset = 0
+        while offset < count:
+            take = min(limit - used, count - offset)
+            sub = item if take == count else _slice_prepared(item, offset, offset + take)
+            current.append((start + offset, take, sub))
+            offset += take
+            used += take
+            if used == limit:
+                chunks.append(current)
+                current, used = [], 0
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def _work_bytes(param: Tensor, rank: int) -> int:

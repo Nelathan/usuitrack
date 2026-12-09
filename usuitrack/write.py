@@ -97,3 +97,51 @@ def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Te
         seed = torch.randint(0, 2**31 - 1, (1,), device=direction.device, dtype=torch.int32)
         _write_pass[grid](pointers, rows, cols, alpha, sigma, seed, seed, **shape, **kind, WRITE=True, LIFT=True)
     return scale
+
+
+BLEND_BLOCK = 1024
+
+
+@triton.jit
+def _blend_pass(held, projected, scale, out, partials, beta, stride, num_chunks,
+                BLOCK: tl.constexpr, NEED_COSINE: tl.constexpr):
+    chunk = tl.program_id(0).to(tl.int64)
+    member = tl.program_id(1).to(tl.int64)
+    offsets = chunk * BLOCK + tl.arange(0, BLOCK)
+    inside = offsets < stride
+    base = member * stride + offsets
+    h = tl.load(held + base, mask=inside, other=0.0).to(tl.float32)
+    p = tl.load(projected + base, mask=inside, other=0.0).to(tl.float32)
+    m = beta * h + tl.load(scale + member) * p
+    tl.store(out + base, m, mask=inside)
+    if NEED_COSINE:
+        slot = (member * num_chunks + chunk) * 2
+        tl.store(partials + slot + 0, tl.sum(p * h))
+        tl.store(partials + slot + 1, tl.sum(h * h))
+
+
+def blend_moment(held: Tensor, projected: Tensor, beta: float, need_cosine: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
+    """SPEC step 3 on CUDA: `M = beta * held + (1 - beta) * projected / ||projected||_F`
+    in one fused pass, allocating only the fp32 output `moment` (1x instead of 6x fp32 copies).
+    When `need_cosine`, accumulates `<projected, held>` and `||held||^2` in the same pass
+    to return exact `grad_moment_cosine` without materializing fp32 `before` or `unit`."""
+
+    held_c = held.contiguous()
+    proj_c = projected.contiguous()
+    b = held_c.shape[0]
+    stride = held_c.numel() // b
+    projected_norm = torch.linalg.vector_norm(proj_c, dim=(-2, -1), dtype=torch.float32)
+    safe_proj_norm = projected_norm.clamp_min(1e-12)
+    scale = (1.0 - beta) / safe_proj_norm
+    out = torch.empty(held_c.shape, device=held_c.device, dtype=torch.float32)
+    chunks = triton.cdiv(stride, BLEND_BLOCK)
+    partials = torch.empty(b, chunks, 2, device=held_c.device, dtype=torch.float32) if need_cosine else scale
+    with torch.cuda.device(held_c.device):
+        _blend_pass[(chunks, b)](held_c, proj_c, scale, out, partials, beta, stride, chunks,
+                                 BLOCK=BLEND_BLOCK, NEED_COSINE=need_cosine)
+    cosine = None
+    if need_cosine:
+        dot_ph, norm_h_sq = partials.sum(dim=1).unbind(-1)
+        # Sequential division matches `(projected / ||projected||) . before / ||before||` without norm-product overflow.
+        cosine = (dot_ph / safe_proj_norm) / norm_h_sq.clamp_min(0.0).sqrt().clamp_min(1e-12)
+    return out, projected_norm, cosine

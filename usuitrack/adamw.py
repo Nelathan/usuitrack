@@ -28,6 +28,27 @@ def _round(value, bits):
     return ((value.to(tl.int32, bitcast=True) + (bits & 0xFFFF).to(tl.int32)) & -65536).to(tl.float32, bitcast=True)
 
 
+@triton.jit
+def _round_bf16(target, source, seed, numel, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    inside = offsets < numel
+    value = tl.load(source + offsets, mask=inside, other=0.0)
+    bits = tl.randint(tl.load(seed), offsets.to(tl.uint32))
+    tl.store(target + offsets, _round(value, bits).to(tl.bfloat16), mask=inside)
+
+
+def round_stochastic(target: Tensor, source: Tensor) -> None:
+    """Round contiguous fp32 `source` stochastically into contiguous bf16 `target` on CUDA,
+    in one pass with zero extra tensor allocations."""
+
+    numel = target.numel()
+    if numel == 0:
+        return
+    seed = torch.randint(0, 2**31 - 1, (1,), device=target.device, dtype=torch.int32)
+    with torch.cuda.device(target.device):
+        _round_bf16[(triton.cdiv(numel, BLOCK),)](target, source, seed, numel, BLOCK=BLOCK)
+
+
 # Not `params`: Triton 3.8's launcher cannot bind an argument of that name.
 @triton.jit
 def _adamw(weights, grads, avgs, squares, scalars, chunk_member, member_first, numels, seed,

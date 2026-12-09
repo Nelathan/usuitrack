@@ -45,6 +45,19 @@ def copy_stochastic_(target: Tensor, source: Tensor) -> None:
     probability equal to the fraction being discarded, which is stochastic
     rounding with no branching and no extra precision.
     """
+    if (
+        target.is_cuda
+        and source.device == target.device
+        and target.dtype is torch.bfloat16
+        and source.dtype is torch.float32
+        and target.shape == source.shape
+        and target.is_contiguous()
+        and source.is_contiguous()
+    ):
+        from . import adamw
+
+        adamw.round_stochastic(target, source)
+        return
     result = torch.randint_like(source, dtype=torch.int32, low=0, high=(1 << 16))
     result.add_(source.view(dtype=torch.int32))
     result.bitwise_and_(-65536)  # -65536 == 0xFFFF0000 as a signed int32

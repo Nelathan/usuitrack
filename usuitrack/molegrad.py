@@ -403,9 +403,9 @@ class Molegrad:
             # `z` comes from `X` and `delta`, so a non-finite stream makes its pre-sanitized
             # norm non-finite too; `grad_capture` is not reported without `G`.
             raw_norm = torch.linalg.vector_norm(z, dim=(-2, -1), dtype=torch.float32)
-            z = torch.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
-            aim = torch.nan_to_num(action, nan=0.0, posinf=0.0, neginf=0.0)
-            self.optimizer._pending[param] = Prepared(z, aim, raw_norm, exact_raw_norm=False)
+            z.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+            action.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+            self.optimizer._pending[param] = Prepared(z, action, raw_norm, exact_raw_norm=False)
 
     def _bind_param(self, weight: Tensor, group: dict) -> _Binding:
         shape = weight.shape[-2:]

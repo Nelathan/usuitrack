@@ -565,6 +565,60 @@ def test_a_block_steps_its_matrices_as_each_would_step_alone(monkeypatch, block_
             torch.testing.assert_close(value, solo[k].state[separate[k]][name], rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton blend runs on CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("need_cosine", [False, True])
+def test_cuda_blend_moment_matches_eager(dtype, need_cosine):
+    """Fused CUDA `blend_moment` matches eager fp32 blend and `grad_moment_cosine`, including zero slices."""
+    from usuitrack.write import blend_moment
+
+    torch.manual_seed(0)
+    held = torch.randn(4, 130, 64, device="cuda", dtype=dtype)
+    projected = torch.randn(4, 130, 64, device="cuda", dtype=dtype)
+    held[1].zero_()
+    projected[2].zero_()
+    beta = 0.95
+
+    out, pnorm, cos = blend_moment(held, projected, beta, need_cosine=need_cosine)
+
+    pf = projected.float()
+    ref_pnorm = torch.linalg.vector_norm(pf, dim=(-2, -1))
+    ref_unit = pf / ref_pnorm.clamp_min(1e-12)[:, None, None]
+    ref_before = held.float()
+    ref_out = beta * ref_before + (1.0 - beta) * ref_unit
+    torch.testing.assert_close(out, ref_out, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(pnorm, ref_pnorm, rtol=1e-5, atol=1e-6)
+    if need_cosine:
+        ref_cos = (ref_unit * ref_before).sum(dim=(-2, -1)) / torch.linalg.vector_norm(ref_before, dim=(-2, -1)).clamp_min(1e-12)
+        torch.testing.assert_close(cos, ref_cos, rtol=1e-5, atol=1e-6)
+    else:
+        assert cos is None
+
+
+def test_oversized_3d_stack_chunks_identically_under_small_block_bytes(monkeypatch):
+    """A 3D stack whose batch exceeds `BLOCK_BYTES` chunks inside `_step_block` and matches unchunked."""
+    import usuitrack.optimizer
+
+    torch.manual_seed(0)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    w_full = torch.nn.Parameter(torch.randn(7, 96, 128, device=device))
+    w_chunk = torch.nn.Parameter(w_full.detach().clone())
+    opt_full = UsuiTrack([w_full], lr=0.01, rank_fraction=RANK_FRACTION, diagnostics=True)
+    monkeypatch.setattr(usuitrack.optimizer, "BLOCK_BYTES", 1)
+    opt_chunk = UsuiTrack([w_chunk], lr=0.01, rank_fraction=RANK_FRACTION, diagnostics=True)
+    for _ in range(3):
+        g = torch.randn_like(w_full)
+        w_full.grad, w_chunk.grad = g.clone(), g.clone()
+        opt_full.step()
+        opt_chunk.step()
+    torch.testing.assert_close(w_chunk, w_full, rtol=1e-4, atol=1e-5)
+    for key in ("frame", "moment", "ema_weight"):
+        torch.testing.assert_close(opt_chunk.state[w_chunk][key], opt_full.state[w_full][key], rtol=1e-4, atol=1e-5)
+    d_full, d_chunk = opt_full.pop_diagnostics(), opt_chunk.pop_diagnostics()
+    for key in d_full:
+        assert d_chunk[key] == pytest.approx(d_full[key], rel=1e-4, abs=1e-5)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton write runs on CUDA")
 @pytest.mark.parametrize("full", [False, True])
 @pytest.mark.parametrize("side,bounds,fixed", [("right", (None, None), False), ("left", (None, 3.2), False), ("right", (3.3, 3.3), True)])

@@ -257,13 +257,11 @@ class Diagnostics:
             self.add_each("grad_capture", torch.where(finite, capture, 0.0), params)
         self.add_each("nonfinite_grads", (~finite).float(), params, total=True)
 
-    def moment(self, params: list[Tensor], unit_grad: Tensor, before: Tensor, after: Tensor, beta: float) -> None:
-        """`before` is the moment as it stood ahead of this step's blend, so the
-        cosine does not measure the gradient against itself."""
+    def moment(self, params: list[Tensor], cosine: Tensor, after: Tensor) -> None:
+        """`cosine` is the cosine of this step's unit projected gradient against
+        the moment as it stood ahead of the blend."""
 
-        # `unit_grad` has norm one up to the clamp, or is zero for a zero gradient.
         dims = (-2, -1)
-        cosine = (unit_grad * before).sum(dim=dims) / torch.linalg.vector_norm(before, dim=dims).clamp_min(1e-12)
         self.add_each("grad_moment_cosine", cosine, params)
         # `after` is `[b, p, r]` with `r <= p`, so `after.mT @ after` is the short-side `[b, r, r]` Gram.
         gram = after.mT @ after
