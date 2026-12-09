@@ -47,10 +47,9 @@ shorter side:
 $$r_c=32\max\!\left(1,\ \operatorname{round}(c\sqrt{mn}/32)\right),\qquad
 r=\begin{cases}s & 2r_c\ge s\\ r_c & \text{otherwise,}\end{cases}$$
 
-halves rounding up. The step of 32 matches the CUDA polar kernel's tile (step 4),
-which pads `r x r` to multiples of 32 up to `r = 96`, so a rank between steps
-would pay for planes it does not track. Above 96, batched GEMMs run unpadded on
-the same rank grid with no hard rank ceiling.
+halves rounding up. The step of 32 matches the CUDA polar and weight-write
+kernels' tiles, so a rank between steps would pay for planes it does not track,
+with no hard rank ceiling.
 
 Under the default `"trust"` step rule, rank sets the subspace rather than the
 step magnitude: the step is sized against `||W||_F` (step 5), so `rank_fraction`
@@ -236,9 +235,13 @@ iteration updates `P = a I + b M + c M^2`, `C <- P C`, `M <- P^2 M`, because all
 factors commute. Forming `G` and the closing product `X_0 C` are the only `O(p r^2)`
 passes, and both run in exact IEEE fp32 (bypassing 10-bit TF32, whose rounding
 can push tiny Gram eigenvalues negative and blow up the quintic polynomial). On
-CUDA for `r <= 96`, the `r x r` loop runs as one Triton program per matrix
-(`usuitrack/gram.py`, tf32x3 dots); above `r = 96` and off CUDA, batched fp32
-GEMMs run the same loop, verified equivalent by tests.
+CUDA, the `r x r` loop (and step 6's 2-step Polar Express retraction) runs in
+Triton (`usuitrack/gram.py`, `tf32x3` dots with exact diagonal symmetrization):
+for `r <= 64`, one program per matrix holds `M`, `P`, and `C` in registers with
+zero global scratch; for `r > 64`, multi-CTA upper-triangle symmetric tiles
+fuse `P = a I + b M + c M^2` into the `M^2` epilogue and mirror across the
+diagonal. Off CUDA, batched fp32 GEMMs run the same loop, verified equivalent
+by tests.
 
 The output is scaled by `1 / sqrt(r)` (`r = min(M_t.shape)`):
 
@@ -302,7 +305,8 @@ per block through a table of weight pointers (no stacking copy): the measure pas
 computes `||W||^2` (and `<W, L>`, `||L||^2` under `norm_bounds`, giving the clamp
 factor from `||W - sL||^2 = ||W||^2 - 2s<W, L> + s^2||L||^2` without a third
 pass); the write pass reads and writes `W` once, forming the lift `L` in
-registers in TF32 (whose error is far below bf16 stochastic rounding) and drawing
+registers using native bf16/fp16 Tensor Core dots (fp32 accumulate) on
+low-precision weights and TF32 on fp32 weights, and drawing
 Philox rounding bits from a seed taken from torch's CUDA generator per block. Off
 CUDA, eager PyTorch runs the same math and tests enforce equivalence.
 

@@ -84,8 +84,9 @@ uv add usuitrack
 uv add git+https://github.com/Nelathan/usuitrack
 ```
 
-Requires Python `>=3.11` and `torch>=2.1`. On CUDA, the weight write, small-rank
-polar loop (`r <= 96`), and fused `StochasticAdamW` run as Triton kernels
+Requires Python `>=3.11` and `torch>=2.1`. On CUDA, the weight write, moment
+blend, bf16 stochastic rounding, `r x r` polar/retraction loop (all ranks), and
+fused `StochasticAdamW` run as Triton kernels
 (bundled with PyTorch's Linux CUDA wheels); off CUDA everything runs in plain
 PyTorch.
 
@@ -282,8 +283,9 @@ behind the name and intuition.
 - Untested under `autocast`/`GradScaler` and `torch.compile` of `step()`.
 - CUDA kernels support `bfloat16`, `float16`, and `float32` (`float64` runs on
   CPU).
-- Measured on Ada (`RTX 4070 SUPER`); the CUDA write's register lift uses TF32
-  (Ampere+ hardware).
+- Measured on Ada (`RTX 4070 SUPER`); the CUDA write's register lift uses
+  native bf16/fp16 Tensor Core dots on low-precision weights and TF32 on fp32
+  weights (Ampere+ hardware).
 
 ## Credits
 

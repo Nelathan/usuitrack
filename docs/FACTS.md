@@ -180,6 +180,24 @@ Follow-up formula probes on shipped `969900d` (2026-12-09, `outputs/stage2_anato
 
 ## Kernel & step performance (V2 & fast-step)
 
+### V2 kernel & transient-VRAM overhaul (`52d2c32`..`623cdfe`, 2026-12-09)
+
+RTX 4070 SUPER (`torch 2.14.1+cu132`, `triton 3.8.0`, `allow_tf32="high"`, Molegrad pending leaves, bf16 weights). Four changes: (1) `frame.follow` `T = cos Q + sin U_H` (5→2 IEEE `[d, r]` matmuls) + in-place temporaries; (2) fused Triton `blend_moment` (6×→1× fp32 copies, fusing `grad_moment_cosine`), Triton `round_stochastic` (0 extra bytes), zero-copy single-entry `_batch`, block chunking of oversized 3D stacks to `BLOCK_BYTES`, and progressive `parts` draining; (3) `gram.py` v2 (in-register single-CTA `r<=64` with 0 scratch + multi-CTA upper-triangle symmetric `tf32x3` with fused `P = aI + bM + cM^2` epilogue and exact diagonal symmetrization for `r>64`, routing 2-step `_retract_gram` through it and retiring `KERNEL_RANK = 96`); (4) `write.py` v2 (`GROUP_M=8` L2 swizzle, native bf16/fp16 Tensor Core dots with fp32 accumulate on low-precision weights, 1-float unbounded partials).
+
+| workload | `step()` `diag=F` (before → after) | `step()` `diag=T` (before → after) | peak `step()` transient (before → after) |
+|---|---:|---:|---:|
+| `olmicro-275m c=0.05` (`r≤64`) | `8.62 → 6.56 ms` (**-24%**) | `11.39 → 8.28 ms` (**-27%**) | `120.0 → 53.5 MiB` (**-55%**) |
+| `olmicro-275m c=0.10` (`r≤128`) | `13.28 → 9.20 ms` (**-31%**) | — → `11.22 ms` | `240.0 → 109.0 MiB` (**-55%**) |
+| `olmicro-1.4b c=0.05` (`r=96,160`) | `82.84 → 59.17 ms` (**-29%**) | `98.59 → 66.42 ms` (**-33%**) | `330.9 → 177.5 MiB` (**-46%**) |
+| `nanodit-d768x24 c=0.10` (bounded, `r≤192`) | `38.84 → 26.19 ms` (**-33%**) | `49.36 → 29.88 ms` (**-40%**) | `344.0 → 157.1 MiB` (**-54%**) |
+| `27b-2layers c=0.05` (`r=256,480`) | `83.15 → 58.29 ms` (**-30%**) | `95.59 → 64.57 ms` (**-32%**) | `251.8 → 167.5 MiB` (**-33%**) |
+| `moe-1layer c=0.05` (`E=128, r=64,96`) | `42.75 → 30.29 ms` (**-29%**) | `52.30 → 34.90 ms` (**-33%**) | `482.0 → 177.9 MiB` (**-63%**) |
+
+- **`gram.py` v2 (5-step NS):** `16×32` `0.067 → 0.031 ms` (0 MiB scratch), `24×64` `0.259 → 0.077 ms` (0 MiB), `128×64` `0.529 → 0.210 ms`, `10×96` `0.668 → 0.284 ms`, `16×128` `0.787 → 0.278 ms`, `10×192` `0.796 → 0.447 ms`, `1×480` `0.891 → 0.551 ms`, `4×480` `1.517 → 1.193 ms` (expected larger gain on H100 where `tf32x3` Tensor Cores outpace SIMT FP32 ~5×). Exact diagonal-tile symmetrization (`0.5*(acc + acc^T)`) is required so tiny rounding asymmetry does not seed non-normal quintic amplification on ill-conditioned Grams (`sv_max`: `1.288 → 1.000016` on rank-1 + `3e-4` noise).
+- **`write.py` v2:** `2×(18432×5120, r=480)` `8.46 → 5.21 ms` (**-38%**) unbounded and `14.07 → 8.22 ms` (**-42%**) bounded; `1.4b` MLP bounded `4.97 → 3.04 ms` (**-39%**); lift `cos = 0.9999973` vs fp32 `O @ Q^T`.
+- **Real `olmicro-275m-base` 100-step packed parity (`outputs/olmicro_275m_packed_p100_kernel_v2_s1.log`):** `@50 2.5245` vs `2.5246`, `@100 2.4209` vs `2.4209`, `nonfinite_grads = 0`, `0.5554` vs `0.5691 s/step` (`-13.7 ms/step`), optimizer peak delta `173` vs `284 MiB` (`-111 MiB`), reserved peak `-185 MB`.
+- **Why Molegrad `action` (`G^T M`) stays fp32:** Probed on real `olmicro-275m` gradients across `K ∈ {1, 4, 16}` micro-batches. At `K=1`, bf16 `action` is bit-identical (`dQ cos = 1.0`). At `K=4` and `K=16`, `0.25–0.40%` bf16 accumulation error on `A` sits above `H`'s quiet singular values and gets amplified by `polar(H)` (`dQ cos p50 = 0.863 / 0.722`, min `0.607 / 0.421`). Reclaiming pending `action` VRAM on 27B/35B-A3B therefore requires stepping in the final backward hook (fast-step Ch. 4), not truncating `action` to bf16.
+
 ### V2 end-to-end `UsuiTrack.step()` benchmark: `FULL_SHARE` and `KERNEL_RANK` (2026-12-05)
 
 Real `UsuiTrack.step()` wall time (CUDA-synced median of 12–15 steps, Molegrad `_pending` leaves for tracked matrices, `side="right"`), across `olmicro-275m` (96 mats), `olmicro-1.4b` (192 mats), and `nanodit-d768x24` (149 mats).

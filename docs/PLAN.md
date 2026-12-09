@@ -106,13 +106,12 @@ The step is launch-bound on small, deep models. Decisions, chapters, baselines a
 FACTS "Blocks take nanodit's `step()` from 140 to about 62 ms") and 6 (the CUDA write); chapter 5's graph
 is dropped; chapter 4, the write in the last backward, is next, its seam shaped around tiny-dit's loop.
 
-- **V2. Rank/full-space/kernel-cap rules (`FULL_SHARE`, `KERNEL_RANK`):**
-  End-to-end `UsuiTrack.step()` benchmarked across `olmicro-275m`, `olmicro-1.4b`, and `nanodit-d768x24`
-  (FACTS, "V2 end-to-end `UsuiTrack.step()` benchmark"). Settled: `FULL_SHARE = 2` (full at `r >= s/2`,
-  2.2x faster and 1.76x less state than `4` on `olmicro-275m c=0.10`), `KERNEL_RANK = 96` (current
-  single-CTA `gram.py` loses from `r = 128` up), and `RANK_CAP` removed so large models scale freely
-  with `rank_fraction`. Open: a multi-CTA kernel for `r >= 128` (and kernel speed revisit), plus a
-  per-group full-rank override (e.g. for `ada`).
+- **V2. Rank/full-space/kernel-cap rules (`FULL_SHARE`, kernel speed & VRAM):**
+  Settled: `FULL_SHARE = 2` (full at `r >= s/2`, 2.2x faster and 1.76x less state than `4` on `olmicro-275m c=0.10`),
+  `RANK_CAP` removed so large models scale freely with `rank_fraction`, and `KERNEL_RANK = 96` retired (`gram.py` v2
+  covers all ranks with in-register `r<=64` + multi-CTA symmetric `r>64` + 2-step retraction; combined with `frame.follow`,
+  fused blend/rounding, chunked 3D blocks, and `write.py` v2, cutting `step()` by 24–40% and transient VRAM by 33–63%;
+  FACTS, "V2 kernel & transient-VRAM overhaul"). Open: a per-group full-rank override (e.g. for `ada`).
 
 ---
 
