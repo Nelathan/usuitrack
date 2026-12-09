@@ -1609,12 +1609,16 @@ def run_optimizer(
         if should_log_train:
             train_loss = scalar(torch.stack(loss_window).mean())
             loss_window.clear()
+            current_lr = optimizer.param_groups[0]["lr"]
             train_metrics = {
                 "train/loss": train_loss,
                 "train/grad_norm": scalar(step_result["grad_norm"]),
                 "train/grad_norm_median_tensor": scalar(step_result["grad_norm_median_tensor"]),
-                "train/lr": optimizer.param_groups[0]["lr"],
+                "train/lr": current_lr,
             }
+            if optimizer_name == "usuitrack":
+                beta = optimizer.param_groups[0]["beta"]
+                train_metrics["train/lr_eff"] = current_lr * math.sqrt((1.0 + beta) / (1.0 - beta))
             last_diagnostics = pop_optimizer_diagnostics(optimizer)
             train_metrics.update(last_diagnostics)
             wandb_log(
@@ -2001,7 +2005,11 @@ def main() -> None:
     if args.wandb_run:
         import wandb
 
-        wandb_run = wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=args.wandb_run, config=vars(args))
+        wandb_config = {
+            **vars(args),
+            "usuitrack_lr_eff": args.usuitrack_lr * math.sqrt((1.0 + args.beta) / (1.0 - args.beta)),
+        }
+        wandb_run = wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=args.wandb_run, config=wandb_config)
 
     try:
         for optimizer_name in [name.strip() for name in args.optimizers.split(",") if name.strip()]:
