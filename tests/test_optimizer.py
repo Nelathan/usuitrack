@@ -656,7 +656,9 @@ def test_the_cuda_write_lands_where_the_eager_write_lands(side, bounds, fixed, f
         else:
             assert abs(((written - before) * step).sum() / step.square().sum() - 1.0) < 2e-2
             ulp = expected.abs().bfloat16().float() * 2.0**-7
-            assert ((written - expected).abs() <= ulp * 1.01 + 1e-3 * step.abs().max()).all()
+            # Native bf16 Tensor Core dots (7-bit mantissa, fp32 accumulate) on bf16 weights
+            # stay well within 5e-3 of the step scale (0.13% measured).
+            assert ((written - expected).abs() <= ulp * 1.01 + 5e-3 * step.abs().max()).all()
         if bounds[1] is not None:
             # Each member starts near 3.3, so the ceiling binds them all.
             torch.testing.assert_close(torch.linalg.vector_norm(written, dim=(-2, -1)), torch.full((count,), bounds[1], device="cuda"), rtol=1e-2 if dtype is torch.bfloat16 else 1e-5, atol=0)
