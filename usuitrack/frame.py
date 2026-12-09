@@ -14,7 +14,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from .polar import NEWTON_SCHULZ_COEFFICIENTS, ieee_fp32, newton_schulz
+from .polar import NEWTON_SCHULZ_COEFFICIENTS, gram_polynomial, ieee_fp32, newton_schulz
 
 SIDES = ("auto", "left", "right")
 # Ranks come in multiples of the r x r polar kernel's tile, which pads to it anyway (SPEC "Coordinates").
@@ -23,9 +23,10 @@ RANK_STEP = 32
 # tracked state approaches full-space state, while keeping wide matrices tracked (SPEC "Coordinates").
 FULL_SHARE = 2
 
-# Polar Express's converged triple: one step pulls a near-orthonormal frame back
-# onto the Stiefel manifold (SPEC step 6).
+# Polar Express's converged triple: two steps pull a near-orthonormal frame back
+# onto the Stiefel manifold to fp32 precision (SPEC step 6).
 RETRACTION_COEFFICIENTS = (1.875, -1.25, 0.375)
+RETRACTION_SCHEDULE = (RETRACTION_COEFFICIENTS, RETRACTION_COEFFICIENTS)
 # The frame's polar: Newton-Schulz, then the retraction as one more iteration on the same Gram.
 FOLLOW_SCHEDULE = NEWTON_SCHULZ_COEFFICIENTS + (RETRACTION_COEFFICIENTS,)
 
@@ -77,22 +78,12 @@ def project_and_aim(grad: Tensor, frame: Tensor, moment: Tensor) -> tuple[Tensor
     return grad @ frame, grad.float().mT @ moment.float()
 
 
-def _polar_express_step(gram: Tensor) -> Tensor:
-    a, b, c = RETRACTION_COEFFICIENTS
-    correction = c * gram
-    correction.diagonal(dim1=-2, dim2=-1).add_(b)
-    correction = correction @ gram
-    correction.diagonal(dim1=-2, dim2=-1).add_(a)
-    return correction
-
-
 def _retract_gram(gram: Tensor) -> Tensor:
     """Two Polar Express retraction steps on a near-identity Gram `G = T^T T`,
     restoring orthonormality to fp32 precision (`~1e-6`) for geodesic angles up
     to `0.45`, including rank-deficient tangents and `Q^T Q_+` overlaps."""
 
-    c1 = _polar_express_step(gram)
-    return c1 @ _polar_express_step(c1.mT @ gram @ c1)
+    return gram_polynomial(gram, RETRACTION_SCHEDULE, normalize=False)
 
 
 def retract(frame: Tensor) -> Tensor:
