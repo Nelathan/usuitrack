@@ -111,7 +111,15 @@ is dropped; chapter 4, the write in the last backward, is next, its seam shaped 
   `RANK_CAP` removed so large models scale freely with `rank_fraction`, and `KERNEL_RANK = 96` retired (`gram.py` v2
   covers all ranks with in-register `r<=64` + multi-CTA symmetric `r>64` + 2-step retraction; combined with `frame.follow`,
   fused blend/rounding, chunked 3D blocks, and `write.py` v2, cutting `step()` by 24–40% and transient VRAM by 33–63%;
-  FACTS, "V2 kernel & transient-VRAM overhaul"). Open: a per-group full-rank override (e.g. for `ada`).
+  FACTS, "V2 kernel & transient-VRAM overhaul"). Open:
+  - Per-group full-rank override (e.g. for `ada`).
+  - **H100-scale `tf32x3` rectangular Gram & close (`tall.mT @ tall`, `tall @ C`):** Currently `22–25%` of `step()` in
+    SIMT `ieee_fp32` cuBLAS; modest gain on RTX 4070 SUPER, ~5x Tensor Core headroom on H100 for 27B/35B-A3B (`r = 256..480`).
+  - **27B / 35B-A3B pending Molegrad leaf VRAM (~7.5–8.5 GiB):** Real-gradient probe showed Molegrad `action` (`G^T M`)
+    must stay fp32 under `grad_accum > 1` (bf16 accumulation noise gets amplified by `polar(H)`; FACTS); reclaiming that
+    VRAM requires stepping blocks in the final backward hook (Chapter 4 above).
+  - **`diagnostics=True` overhead (`+3.7–7.2 ms`):** `diagnostics.frame_move` recomputes `start @ (start.mT @ end)` and
+    `diagnostics.moment` recomputes `after.mT @ after`; negligible on LLM runs, only noticeable on small `nanodit` steps.
 
 ---
 

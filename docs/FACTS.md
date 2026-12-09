@@ -180,18 +180,18 @@ Follow-up formula probes on shipped `969900d` (2026-12-09, `outputs/stage2_anato
 
 ## Kernel & step performance (V2 & fast-step)
 
-### V2 kernel & transient-VRAM overhaul (`52d2c32`..`623cdfe`, 2026-12-09)
+### V2 kernel & transient-VRAM overhaul (`52d2c32`..`HEAD`, 2026-12-09)
 
-RTX 4070 SUPER (`torch 2.14.1+cu132`, `triton 3.8.0`, `allow_tf32="high"`, Molegrad pending leaves, bf16 weights). Four changes: (1) `frame.follow` `T = cos Q + sin U_H` (5→2 IEEE `[d, r]` matmuls) + in-place temporaries; (2) fused Triton `blend_moment` (6×→1× fp32 copies, fusing `grad_moment_cosine`), Triton `round_stochastic` (0 extra bytes), zero-copy single-entry `_batch`, block chunking of oversized 3D stacks to `BLOCK_BYTES`, and progressive `parts` draining; (3) `gram.py` v2 (in-register single-CTA `r<=64` with 0 scratch + multi-CTA upper-triangle symmetric `tf32x3` with fused `P = aI + bM + cM^2` epilogue and exact diagonal symmetrization for `r>64`, routing 2-step `_retract_gram` through it and retiring `KERNEL_RANK = 96`); (4) `write.py` v2 (`GROUP_M=8` L2 swizzle, native bf16/fp16 Tensor Core dots with fp32 accumulate on low-precision weights, 1-float unbounded partials).
+RTX 4070 SUPER (`torch 2.14.1+cu132`, `triton 3.8.0`, `allow_tf32="high"`, Molegrad pending leaves, bf16 weights). Four changes: (1) `frame.follow` `T = cos Q + sin U_H` (5→2 IEEE `[d, r]` matmuls) + fused `addmm`/`baddbmm` horizontal projection and re-projection + in-place temporaries; (2) fused Triton `blend_moment` (6×→1× fp32 copies, fusing `grad_moment_cosine`), Triton `round_stochastic` (0 extra bytes), zero-copy single-entry `_batch`, block chunking of oversized 3D stacks to `BLOCK_BYTES`, and progressive `parts` draining; (3) `gram.py` v2 (in-register single-CTA `r<=64` with 0 scratch + multi-CTA upper-triangle symmetric `tf32x3` with fused `P = aI + bM + cM^2` epilogue and exact diagonal symmetrization for `r>64`, routing 2-step `_retract_gram` through it and retiring `KERNEL_RANK = 96`); (4) `write.py` v2 (`GROUP_M=8` L2 swizzle, native bf16/fp16 Tensor Core dots with fp32 accumulate on low-precision weights, 1-float unbounded partials).
 
 | workload | `step()` `diag=F` (before → after) | `step()` `diag=T` (before → after) | peak `step()` transient (before → after) |
 |---|---:|---:|---:|
-| `olmicro-275m c=0.05` (`r≤64`) | `8.62 → 6.56 ms` (**-24%**) | `11.39 → 8.28 ms` (**-27%**) | `120.0 → 53.5 MiB` (**-55%**) |
-| `olmicro-275m c=0.10` (`r≤128`) | `13.28 → 9.20 ms` (**-31%**) | — → `11.22 ms` | `240.0 → 109.0 MiB` (**-55%**) |
-| `olmicro-1.4b c=0.05` (`r=96,160`) | `82.84 → 59.17 ms` (**-29%**) | `98.59 → 66.42 ms` (**-33%**) | `330.9 → 177.5 MiB` (**-46%**) |
-| `nanodit-d768x24 c=0.10` (bounded, `r≤192`) | `38.84 → 26.19 ms` (**-33%**) | `49.36 → 29.88 ms` (**-40%**) | `344.0 → 157.1 MiB` (**-54%**) |
-| `27b-2layers c=0.05` (`r=256,480`) | `83.15 → 58.29 ms` (**-30%**) | `95.59 → 64.57 ms` (**-32%**) | `251.8 → 167.5 MiB` (**-33%**) |
-| `moe-1layer c=0.05` (`E=128, r=64,96`) | `42.75 → 30.29 ms` (**-29%**) | `52.30 → 34.90 ms` (**-33%**) | `482.0 → 177.9 MiB` (**-63%**) |
+| `olmicro-275m c=0.05` (`r≤64`) | `8.62 → 6.56 ms` (**-24%**) | `11.39 → 8.26 ms` (**-27%**) | `120.0 → 53.5 MiB` (**-55%**) |
+| `olmicro-275m c=0.10` (`r≤128`) | `13.28 → 9.04 ms` (**-32%**) | — → `10.53 ms` | `240.0 → 109.0 MiB` (**-55%**) |
+| `olmicro-1.4b c=0.05` (`r=96,160`) | `82.84 → 57.10 ms` (**-31%**) | `98.59 → 64.26 ms` (**-35%**) | `330.9 → 177.5 MiB` (**-46%**) |
+| `nanodit-d768x24 c=0.10` (bounded, `r≤192`) | `38.84 → 25.30 ms` (**-35%**) | `49.36 → 28.92 ms` (**-41%**) | `344.0 → 157.1 MiB` (**-54%**) |
+| `27b-2layers c=0.05` (`r=256,480`) | `83.15 → 56.69 ms` (**-32%**) | `95.59 → 62.99 ms` (**-34%**) | `251.8 → 167.5 MiB` (**-33%**) |
+| `moe-1layer c=0.05` (`E=128, r=64,96`) | `42.75 → 28.45 ms` (**-33%**) | `52.30 → 33.09 ms` (**-37%**) | `482.0 → 177.9 MiB` (**-63%**) |
 
 - **`gram.py` v2 (5-step NS):** `16×32` `0.067 → 0.031 ms` (0 MiB scratch), `24×64` `0.259 → 0.077 ms` (0 MiB), `128×64` `0.529 → 0.210 ms`, `10×96` `0.668 → 0.284 ms`, `16×128` `0.787 → 0.278 ms`, `10×192` `0.796 → 0.447 ms`, `1×480` `0.891 → 0.551 ms`, `4×480` `1.517 → 1.193 ms` (expected larger gain on H100 where `tf32x3` Tensor Cores outpace SIMT FP32 ~5×). Exact diagonal-tile symmetrization (`0.5*(acc + acc^T)`) is required so tiny rounding asymmetry does not seed non-normal quintic amplification on ill-conditioned Grams (`sv_max`: `1.288 → 1.000016` on rank-1 + `3e-4` noise).
 - **`write.py` v2:** `2×(18432×5120, r=480)` `8.46 → 5.21 ms` (**-38%**) unbounded and `14.07 → 8.22 ms` (**-42%**) bounded; `1.4b` MLP bounded `4.97 → 3.04 ms` (**-39%**); lift `cos = 0.9999973` vs fp32 `O @ Q^T`.

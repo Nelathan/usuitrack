@@ -39,14 +39,14 @@ the end of the log.
 2.7 GB peak).
 
 **Experiment knobs the release does not expose** — module constants such as
-`TRACKER_ETA`, `FULL_SHARE`, or `KERNEL_RANK` — are patched by a runner, never
+`TRACKER_ETA`, `FULL_SHARE`, or `BLOCK_BYTES` — are patched by a runner, never
 by adding an optimizer argument:
 
 ```python
 import sys; sys.path.insert(0, "/home/djg/Projects/usuitrack")
 import experiments.llm_train as train
-import usuitrack.frame
-usuitrack.frame.TRACKER_ETA = 0.05
+import usuitrack.optimizer
+usuitrack.optimizer.TRACKER_ETA = 0.05
 sys.argv = ["llm_train.py", *sys.argv[1:]]
 train.main()
 ```
