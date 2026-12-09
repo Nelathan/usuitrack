@@ -172,6 +172,10 @@ Across all four regimes (seed 1), white-noise-normalized linear coherence scalin
 | `olmicro-1.4b` packed 500p (`1e-4`) | **`follow_eta` (`mlin_norm`)** | **1.9007** | **1.7539** | **1.6972** | **1.6970** | **1.7039** | **1.7039** | **`+0.1192`** |
 | `olmicro-1.4b` packed 500p (`1e-4`) | `mquad_norm` | 1.9009 | 1.7562 | 1.6991 | 1.6991 | 1.7044 | 1.7044 | **`+0.1182`** |
 
+Follow-up formula probes on shipped `969900d` (2026-12-09, `outputs/stage2_anatomy_275m_s1.log`, `stage2_elsa_screen.log`, `olmicro_275m_packed_p500_s2_*_s1.log`):
+- **Hard `polar(H)` beats Tikhonov bounded singular values** $F_\lambda(H) = H(H^\top H + \lambda^2 \sigma_{\text{rms}}^2 I)^{-1/2}$ everywhere. `H` is heavy-tailed (`max / p50 ≈ 40–250×`), yet all four singular-value quartiles carry positive next-step forward signal (`1.25–59×` random energy on `275M` plateau). Even gentle $\lambda = 0.15$ starved ~85% of planes during startup (`275M @50: 2.5372 vs 2.5246`, `@500: 2.3039 vs 2.3022`) and degraded noisy `elsa bs=16` monotonically (`0.1675 → 0.1713 → 0.1738`), even with plateau RMS speed matched.
+- **Flooring `eta_t` at `0.07` (`min=0.07`) is unnecessary.** Across all 80 tracked `275M` matrices on plateau, `eta_t` stays tightly in `[0.062, 0.076]` (`p50 = 0.068–0.070`); flooring tied `shipped` to 4 decimals on `275M` (`2.3022` vs `2.3022`) and `elsa bs=16` (`0.1675`), and slightly trailed on `elsa bs=256` (`0.0180` vs `0.0178`).
+
 ---
 
 ## Kernel & step performance (V2 & fast-step)
