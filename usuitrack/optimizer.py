@@ -20,8 +20,10 @@ from .diagnostics import Diagnostics, weight_reads as _weight_reads
 from .polar import unit_polar
 from .stochastic import round_into
 
-# The frame's Grassmann geodesic angle per step, in radians (SPEC step 6).
+# The frame's Grassmann geodesic angle per step, in radians (SPEC step 6):
+# base cruise angle at the moment's white-noise floor, and ceiling on coherent signal.
 TRACKER_ETA = 0.07
+TRACKER_ETA_MAX = 0.30
 
 # How a param group sizes its write (SPEC step 5): against the weight's norm, or
 # by the matrix's shape alone.
@@ -272,6 +274,7 @@ class UsuiTrack(Optimizer):
             block.buffers = {"moment": torch.zeros(total, other, block.rank, device=device, dtype=dtype)}
             if not block.full:
                 block.buffers["frame"] = torch.zeros(total, length, block.rank, device=device, dtype=dtype)
+                block.buffers["ema_weight"] = torch.zeros(total, device=device, dtype=torch.float32)
         state = self.state[param]
         slot = start if param.ndim == 2 else slice(start, start + count)
         for name, buffer in block.buffers.items():
@@ -304,6 +307,12 @@ class UsuiTrack(Optimizer):
                     raise ValueError(f"UsuiTrack: the checkpoint tracks a frame for a {tuple(param.shape)} matrix that now steps in its full space; this optimizer is left half-loaded")
                 if "frame" in loaded:
                     self._hold_frame(param, loaded["frame"])
+                    if "ema_weight" in loaded:
+                        self.state[param]["ema_weight"].copy_(loaded["ema_weight"])
+                    else:
+                        # Legacy checkpoint without ema_weight: treat non-zero loaded moments as warmed up.
+                        warmed = (loaded["moment"].abs().amax(dim=(-2, -1)) > 0).to(torch.float32)
+                        self.state[param]["ema_weight"].copy_(warmed)
                 else:
                     self._bind_state(param)
                 self.state[param]["moment"].copy_(loaded["moment"])
@@ -408,23 +417,28 @@ class UsuiTrack(Optimizer):
         index = block.index(members)
         slices = [block.slice(member) for member in members]
         owners = [block.params[member][0] for member in members]
-        moment = self._blend_moment(owners, block.take("moment", index), prepared, group["beta"], block.full)
+        beta = group["beta"]
+        moment, active = self._blend_moment(owners, block.take("moment", index), prepared, beta, block.full)
         frames = None if block.full else block.take("frame", index)
         self._write_weights(group, block, slices, owners, unit_polar(moment), frames)
         # The weights were lifted through the held frames; only now do they move (SPEC steps 6-7).
         # Full-space matrices have no frame (`aim is None`) and skip frame motion.
         if prepared[0].aim is not None:
-            moved = frame.follow(frames, _batch([item.aim for item in prepared], 2), TRACKER_ETA)
+            ema_weight = beta * block.take("ema_weight", index) + (1.0 - beta) * active
+            eta = frame.follow_eta(moment, ema_weight, beta, TRACKER_ETA, TRACKER_ETA_MAX)
+            moved = frame.follow(frames, _batch([item.aim for item in prepared], 2), eta)
             if self.diagnostics is not None:
                 self.diagnostics.frame_move(owners, frames, moved)
             # SPEC step 7: the frame is stored, the moment follows its in-span
             # rotation, then is rounded once.
             block.put("frame", index, moved.frame)
+            block.put("ema_weight", index, ema_weight)
             moment = moment @ moved.rotation
         block.put_rounded("moment", index, moment)
 
-    def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float, full: bool) -> Tensor:
-        """SPEC step 3: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit."""
+    def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float, full: bool) -> tuple[Tensor, Tensor]:
+        """SPEC step 3: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit.
+        Returns `(moment, active)` where `active` (`[b]`, fp32) is `1` on nonzero projected gradients."""
 
         projected = _batch([item.projected for item in prepared], 2).float()
         projected_norm = torch.linalg.vector_norm(projected, dim=(-2, -1))
@@ -435,7 +449,7 @@ class UsuiTrack(Optimizer):
             raw_norm = _batch([item.raw_norm for item in prepared], 0)
             self.diagnostics.gradient(params, projected_norm, raw_norm, exact_raw_norm=prepared[0].exact_raw_norm, full=full)
             self.diagnostics.moment(params, unit, before, moment, beta)
-        return moment
+        return moment, (projected_norm > 0).float()
 
     def _write_weights(self, group: dict, block: Block, params: list[Tensor], owners: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
         """SPEC step 5: `W -= lr size lift(O)` for each member, norm-clamped and rounded once

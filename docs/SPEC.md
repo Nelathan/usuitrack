@@ -111,7 +111,7 @@ raw gradient G
   3. accumulate projected EMA M_t of unit-norm Z / ||Z||_F
   4. compute balanced polar direction O_t = unit_polar(M_t) (Aurora + 5-step NS)
   5. scale by ||W||_F (trust) or shape (fixed), lift through Q, write & clamp W
-  6. move frame Q -> Q_+ by angle eta along polar(H), H = A - Q(Q^T A)
+  6. move frame Q -> Q_+ by coherence-scaled angle eta_t along polar(H), H = A - Q(Q^T A)
   7. rotate M_t by stored-frame overlap R_s = retract(Q^T Q_+) and commit M_+
 ```
 
@@ -168,7 +168,7 @@ accumulate into the exact full-batch `Z` and `A` without holding `G`, and
 Molegrad computes both identically from activations and output gradients
 ("Molegrad"). Moreover, `M_{t-1}` is already an EMA over `~1 / (1 - beta)` steps,
 so the aim is denoised without keeping any extra frame-moment state; a tracked
-matrix holds only `frame` and `moment`.
+matrix holds only `frame`, `moment`, and a scalar fp32 `ema_weight`.
 
 ### 3. Accumulate momentum
 
@@ -176,8 +176,11 @@ The moment integrates the projected gradient at unit Frobenius norm in fp32:
 
 $$M_t = \beta M_{t-1} + (1 - \beta)\frac{Z_t}{\|Z_t\|_F},\qquad \beta = 0.95.$$
 
-There is no EMA bias correction, and none is needed: step 4's polar map discards
-`M_t`'s overall scale, so an early moment steps as far as a warmed-up one.
+There is no EMA bias correction on the step direction: step 4's polar map
+discards `M_t`'s overall scale, so an early moment steps as far as a warmed-up
+one. Tracked matrices also maintain the scalar running EMA weight
+$w_t = \beta w_{t-1} + (1 - \beta)\,\mathbf{1}[\|Z_t\|_F > 0]$ ($w_0 = 0$) so
+step 6 can read bias-corrected moment coherence $\|M_t\|_F / w_t$.
 
 **Average first, orthogonalize once.** A batch's singular spectrum carries signal:
 strong planes align with the expected gradient while noise planes stay small.
@@ -328,22 +331,40 @@ converged Polar Express retraction step `(1.875, -1.25, 0.375)` on the exact IEE
 fp32 `r x r` Gram. Re-projecting `U_H` removes any small in-span component
 amplified on a spiky or rank-deficient `H_t`.
 
-Step `Q_t` by `eta = 0.07` radians along the Grassmann geodesic toward `U_H`,
-`T = Q_t + tan(eta) U_H`. Because `G_T = T^T T` lies within `tan^2(eta) ≈ 0.005`
-of identity, one Polar Express retraction on the exact IEEE fp32 `r x r` Gram
-closes the move to `< 1e-7` orthonormality error in fp32 with no eigendecomposition
-and no host sync:
+Size the Grassmann geodesic angle per matrix from the bias-corrected moment
+coherence relative to the exact asymptotic white-noise floor of a unit-norm EMA,
+$p_{\text{noise}} = (1 - \beta)/(1 + \beta)$:
 
-$$G_T = Q_t^\top Q_t + \tan(\eta)\,(Q_t^\top U_H + U_H^\top Q_t) + \tan^2(\eta)\,U_H^\top U_H,$$
-$$C_T = 1.875 I - 1.25 G_T + 0.375 G_T^2,\qquad
-Q_+ = Q_t C_T + U_H(\tan(\eta)\,C_T).$$
+$$m_{\text{coh}} = \operatorname{clamp}\!\left(\frac{\|M_t\|_F}{w_t},\; 0,\; 1\right),\qquad
+\eta_t = \operatorname{clamp}\!\left(\eta_{\text{base}}\,\frac{m_{\text{coh}}}{\sqrt{p_{\text{noise}}}},\; \max=\eta_{\max}\right),$$
+
+with $\eta_{\text{base}} = 0.07$ and $\eta_{\max} = 0.30$ radians. Because
+`M_t` averages unit-norm projections `Z_t / ||Z_t||_F`, `m_coh` sits near `1`
+whenever consecutive gradients align (random init or a regime shift) and settles
+to `sqrt(p_noise)` once the optimizer reaches a noise-dominated plateau. Scaling
+by `1 / sqrt(p_noise)` makes the cruise speed independent of `beta`: coherent
+signal snaps `Q_t` onto the task subspace in ~10 steps instead of spending
+50–100 steps lifting updates through random directions, while the plateau
+automatically cruises near `0.07` so the frame keeps rotating into shifting
+residual gradients rather than stalling in a stale slice.
+
+Step `Q_t` by $\eta_t$ along the Grassmann geodesic toward `U_H`,
+$T = \cos(\eta_t)\,Q_t + \sin(\eta_t)\,U_H$. On active planes (`U_H^T U_H = I`),
+$T$ is already orthonormal at any $\eta_t$; on inactive planes of a
+rank-deficient `H_t`, $G_T = T^T T$ has eigenvalue $\cos^2(\eta_t) \ge 0.91$.
+Two Polar Express retraction steps on the exact IEEE fp32 `r x r` Gram `G_T`
+restore orthonormality to `~1e-6` in fp32 for both full-rank and rank-deficient
+tangents with no eigendecomposition and no host sync:
+
+$$G_T = \cos^2(\eta_t)\,Q_t^\top Q_t + \cos(\eta_t)\sin(\eta_t)\,(Q_t^\top U_H + U_H^\top Q_t) + \sin^2(\eta_t)\,U_H^\top U_H,$$
+$$C_1 = P(G_T),\qquad C_T = C_1\,P(C_1^\top G_T C_1),\qquad P(G) = 1.875 I - 1.25 G + 0.375 G^2,$$
+$$Q_+ = Q_t(\cos(\eta_t)\,C_T) + U_H(\sin(\eta_t)\,C_T).$$
 
 Including `Q_t^T Q_t` and `Q_t^T U_H` corrects bf16 drift in `Q_t` on every step;
-including `U_H^T U_H` handles rank-deficient tangents (planes where `U_H = 0`
-have eigenvalue `1` in `G_T` and hold still at `Q_t`). `Q_+` is stored
-round-to-nearest in the parameter dtype (stochastic rounding adds in-span
-rotation drift). A matrix that receives no gradient on a step is skipped: its
-frame, moment, and weight hold.
+including `U_H^T U_H` holds inactive planes of a rank-deficient tangent at `Q_t`.
+`Q_+` is stored round-to-nearest in the parameter dtype (stochastic rounding adds
+in-span rotation drift). A matrix that receives no gradient on a step is skipped:
+its frame, moment, `ema_weight`, and weight hold.
 
 ### 7. Transport and commit momentum
 
@@ -397,9 +418,9 @@ Matrices in a param group with identical `(device, dtype, side, shape)` are
 grouped in parameter order into blocks (`Block`), closing a block whenever adding
 the next parameter would exceed `BLOCK_BYTES` (256 MiB estimated transient work)
 or `BLOCK_MEMBERS` (65535 slices, matching CUDA's third grid axis). Each block
-allocates one contiguous `[b, ...]` buffer per state tensor (`moment`, and
-`frame` for tracked blocks), and each parameter's `optimizer.state[param]` entry
-is a view into that buffer.
+allocates one contiguous `[b, ...]` buffer per state tensor (`moment`, plus
+`frame` and scalar fp32 `ema_weight` for tracked blocks), and each parameter's
+`optimizer.state[param]` entry is a view into that buffer.
 
 Phase two runs as batched kernels over block buffers, so kernel launch count
 scales with distinct matrix shapes rather than matrix count. Partial steps (where

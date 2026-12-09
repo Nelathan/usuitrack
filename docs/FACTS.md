@@ -151,6 +151,27 @@ Same packed 1k WSD setup (`--batching synth_packed`, `15,009` sup tok/step, `ran
 
 On burst-free `1.4B`, `lr_eff` matched `source Δ` within `0.002` across `0.90 → 0.98`, and **`beta = 0.98` strictly Pareto-dominated both `0.95` and `0.90`**: `-0.0039` target vs `0.95` (`-0.0082` vs `0.90`, `-0.0153` vs state-matched LoRA `r=52`), slightly better retention (`+0.1534`), tighter `norm_ratio` (`1.00020`), `6×` higher plateau `cos_p` (`+0.0179` vs `+0.0030`), and nearly half the plateau bounce (`1.695 → 1.704` vs `1.696 → 1.712`). Because `crv_p` barely shifted (`0.6854 → 0.6847`), the `1.4B` gain comes mainly from cutting raw `lr` by `2.27×` at constant coherent travel `lr_eff`, keeping sharp channels well below the stability ceiling while smoothing `M_{t-1}`.
 
+### Coherence-scaled Grassmann step `eta_t` (`follow_eta`, 2026-12-08–09)
+
+Motivation & Stage 0 pruning (`outputs/olmicro_1.4b_packed_p500_stage0a_anatomy_s1.log`, `stage0b_freeze150_s1.log`):
+- Freezing `Q` at step 150 (`freeze:150`) still bounced `+0.0122` (`1.6992 → 1.7114`, identical to moving `1.6993 → 1.7116`), proving the `1.4B` constant-LR plateau bounce is weight dynamics rather than frame drift.
+- On plateau, per-plane temporal coherence $P_t$ collapses uniformly below white noise (`P_p50 = 0.021 < 0.0256`, only `3–5% > 2×` noise) because stepping along `M_t` cancels the mean gradient inside `Q`.
+- `H_eq = H (M^T M)^{-1/2}` is a no-op (`cos(U_H, U_{H_eq}) = 0.988–0.992`); raw `H` without `polar` oscillates (`1.4B @25`: `H_cos = -0.208` vs `uH_cos = +0.054`); long-memory tangent EMA `Y_U` (`beta_h = 0.95`) overshoots on `275M` (`+0.0085` to `+0.0157` worse loss, `cos = -0.026`); braking `eta` below `0.07` on plateau hits the static-LoRA trap (`mlin_e004`: `+0.0012` target, `+0.0089` source; un-normalized `mlin`/`mquad`: `+0.0094`/`+0.0182` target, `+0.0200`/`+0.0276` source).
+
+Across all four regimes (seed 1), white-noise-normalized linear coherence scaling $\eta_t = \operatorname{clamp}(0.07 \cdot m_{\text{coh}} / \sqrt{p_{\text{noise}}},\; \max=0.30)$ (`s1a_mlin_norm`) is the sole formula beating constant `eta = 0.07` everywhere with zero regressions (`s1b_mquad_norm` edges `275M` 1k WSD and `srcΔ`, but loses `elsa bs=256` and gives back `1.4B @150–@400` because squaring holds `eta = 0.30` past step 50):
+
+| benchmark | arm | `@50` | `@100` | `@200` | `@250` | `@500` | **final** | **source `Δ`** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `elsa` 12L `bs=256` (`beta=0.90`, 1k) | `base` (`0.07`) | — | — | — | — | — | `0.0174` | `b12=0.827` |
+| `elsa` 12L `bs=256` (`beta=0.90`, 1k) | **`follow_eta` (`mlin_norm`)** | — | — | — | — | — | **`0.0173`** | `b12=0.818` |
+| `elsa` 12L `bs=16` (`beta=0.90`, 400) | `base` / **`mlin_norm`** / `mquad_norm` | — | — | — | — | — | `0.1683` / **`0.1675`** / **`0.1675`** | — |
+| `olmicro-275m` packed 1k WSD (`4e-4`) | `base` (`0.07`) | — | 2.4294 | 2.3641 | — | 2.3023 | 2.2607 | `+0.2274` |
+| `olmicro-275m` packed 1k WSD (`4e-4`) | **`follow_eta` (`mlin_norm`)** | — | 2.4208 | **2.3608** | — | **2.3022** | **2.2590** | `+0.2223` |
+| `olmicro-275m` packed 1k WSD (`4e-4`) | `mquad_norm` | — | **2.4192** | 2.3616 | — | 2.3023 | **2.2584** | **`+0.2183`** |
+| `olmicro-1.4b` packed 500p (`1e-4`) | `base` (`stage0a`) | 1.9106 | 1.7587 | 1.6989 | 1.6993 | 1.7050 | 1.7050 | `+0.1221` |
+| `olmicro-1.4b` packed 500p (`1e-4`) | **`follow_eta` (`mlin_norm`)** | **1.9007** | **1.7539** | **1.6972** | **1.6970** | **1.7039** | **1.7039** | **`+0.1192`** |
+| `olmicro-1.4b` packed 500p (`1e-4`) | `mquad_norm` | 1.9009 | 1.7562 | 1.6991 | 1.6991 | 1.7044 | 1.7044 | **`+0.1182`** |
+
 ---
 
 ## Kernel & step performance (V2 & fast-step)

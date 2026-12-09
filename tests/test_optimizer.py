@@ -61,16 +61,18 @@ def test_frame_moves_every_step_after_the_one_that_fits_it():
 
 
 def test_only_the_frame_and_the_moment_are_kept():
-    """UsuiTrack keeps a frame and a projected first moment. Nothing else."""
+    """UsuiTrack keeps a frame, a projected first moment, and a scalar EMA weight per tracked matrix."""
     torch.manual_seed(0)
     params, optimizer = _two_matrix_optimizer()
     _run(params, optimizer, 4)
 
     for param in params:
         state = optimizer.state[param]
-        assert set(state) == {"frame", "moment"}
+        assert set(state) == {"frame", "moment", "ema_weight"}
         assert tuple(state["frame"].shape) == (COLS, RANK)
         assert tuple(state["moment"].shape) == (ROWS, RANK)
+        assert state["ema_weight"].shape == ()
+        assert state["ema_weight"].dtype is torch.float32
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton write runs on CUDA"))])
@@ -280,20 +282,80 @@ def test_state_dict_resume_matches_uninterrupted_run():
 
 
 def test_the_frame_follows_the_persistence_aim():
-    """Each step after the fit aims along `G^T M_{t-1}` and turns the frame by `TRACKER_ETA`."""
-    from usuitrack.optimizer import TRACKER_ETA
+    """Each step after the fit aims along `G^T M_{t-1}` and turns by the
+    coherence-scaled geodesic angle `follow_eta(M_t, ema_weight, beta)`."""
+    from usuitrack.optimizer import TRACKER_ETA, TRACKER_ETA_MAX
 
     torch.manual_seed(1)
+    beta = 0.95
     weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
-    optimizer = UsuiTrack([weight], lr=0.01, rank_fraction=RANK_FRACTION)
+    optimizer = UsuiTrack([weight], lr=0.01, beta=beta, rank_fraction=RANK_FRACTION)
     _run([weight], optimizer, 1)
     for _ in range(3):
         held = optimizer.state[weight]["frame"].clone()
         prev_moment = optimizer.state[weight]["moment"].clone()
+        prev_w = optimizer.state[weight]["ema_weight"].clone()
         weight.grad = torch.randn_like(weight)
-        _projected, aim = frame.project_and_aim(weight.grad.clone(), held, prev_moment)
+        projected, aim = frame.project_and_aim(weight.grad.clone(), held, prev_moment)
+        blended = beta * prev_moment + (1.0 - beta) * (projected / projected.norm().clamp_min(1e-12))
+        ema_w = beta * prev_w + (1.0 - beta)
+        eta = frame.follow_eta(blended, ema_w, beta, TRACKER_ETA, TRACKER_ETA_MAX)
         optimizer.step()
-        torch.testing.assert_close(optimizer.state[weight]["frame"], frame.follow(held, aim, TRACKER_ETA).frame)
+        torch.testing.assert_close(optimizer.state[weight]["frame"], frame.follow(held, aim, eta).frame)
+
+
+def test_coherence_scaled_eta_snaps_on_signal_and_cruises_on_white_noise():
+    """Coherent gradients snap at `TRACKER_ETA_MAX`; warmed-up white noise
+    cruises near `TRACKER_ETA` across different `beta` values."""
+    from usuitrack.optimizer import TRACKER_ETA, TRACKER_ETA_MAX
+
+    # Coherent constant gradient -> hits TRACKER_ETA_MAX on step 2+.
+    torch.manual_seed(0)
+    w = torch.nn.Parameter(torch.randn(ROWS, COLS))
+    opt = UsuiTrack([w], lr=1e-4, beta=0.95, rank_fraction=RANK_FRACTION, diagnostics=True)
+    fixed_grad = torch.randn(ROWS, COLS)
+    w.grad = fixed_grad.clone()
+    opt.step()
+    opt.pop_diagnostics()
+    w.grad = fixed_grad.clone()
+    opt.step()
+    d = opt.pop_diagnostics()
+    assert d["transport_speed"] == pytest.approx(math.sin(TRACKER_ETA_MAX), rel=5e-2)
+
+    # Warmed-up i.i.d. white noise -> cruises near TRACKER_ETA for both beta=0.90 and beta=0.95.
+    for beta in (0.90, 0.95):
+        torch.manual_seed(0)
+        w = torch.nn.Parameter(torch.randn(ROWS, COLS))
+        opt = UsuiTrack([w], lr=1e-4, beta=beta, rank_fraction=RANK_FRACTION, diagnostics=True)
+        for _ in range(150):
+            w.grad = torch.randn(ROWS, COLS)
+            opt.step()
+        opt.pop_diagnostics()
+        for _ in range(30):
+            w.grad = torch.randn(ROWS, COLS)
+            opt.step()
+        d = opt.pop_diagnostics()
+        assert d["transport_speed"] == pytest.approx(math.sin(TRACKER_ETA), rel=0.15)
+
+
+def test_legacy_checkpoint_without_ema_weight_loads_cleanly():
+    """A v0.2.0 checkpoint carrying only `frame` and `moment` loads with
+    `ema_weight = 1` on non-zero moments and continues stepping cleanly."""
+    torch.manual_seed(0)
+    w = torch.nn.Parameter(torch.randn(ROWS, COLS))
+    opt = UsuiTrack([w], lr=1e-3, rank_fraction=RANK_FRACTION)
+    _run([w], opt, 3)
+    legacy = copy.deepcopy(opt.state_dict())
+    for s in legacy["state"].values():
+        s.pop("ema_weight", None)
+
+    w2 = torch.nn.Parameter(w.detach().clone())
+    opt2 = UsuiTrack([w2], lr=1e-3, rank_fraction=RANK_FRACTION)
+    opt2.load_state_dict(legacy)
+    assert float(opt2.state[w2]["ema_weight"]) == pytest.approx(1.0)
+    w2.grad = torch.randn_like(w2)
+    opt2.step()
+    assert torch.isfinite(w2).all()
 
 
 def test_a_loaded_group_is_the_one_the_step_reads():
