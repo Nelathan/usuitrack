@@ -44,13 +44,13 @@ Rank is not configured per matrix. One model-wide `rank_fraction` `c`
 (default `0.05`) sizes every matrix by its shape, with `s = min(m, n)` its
 shorter side:
 
-$$r_c=\min\!\left(32\max\!\left(1,\ \operatorname{round}(c\sqrt{mn}/32)\right),\ 256\right),\qquad
+$$r_c=32\max\!\left(1,\ \operatorname{round}(c\sqrt{mn}/32)\right),\qquad
 r=\begin{cases}s & 2r_c\ge s\\ r_c & \text{otherwise,}\end{cases}$$
 
 halves rounding up. The step of 32 matches the CUDA polar kernel's tile (step 4),
 which pads `r x r` to multiples of 32 up to `r = 96`, so a rank between steps
 would pay for planes it does not track. Above 96, batched GEMMs run unpadded on
-the same rank grid. The ceiling of 256 bounds the `r x r` frame and polar work.
+the same rank grid with no hard rank ceiling.
 
 Under the default `"trust"` step rule, rank sets the subspace rather than the
 step magnitude: the step is sized against `||W||_F` (step 5), so `rank_fraction`
@@ -64,9 +64,8 @@ gradient itself, the moment is `[max(m, n), s]`, and step 5 writes `O` oriented
 back with no lift. Half the shorter side sits near the memory crossover where
 tracked state (`(m + n) r`) approaches full-space state (`m n`), catches narrow
 projections (`s <= 64` at `r = 32`), and avoids flipping wide MLPs onto
-full-weight moments and `O(s^3)` full-Gram polars. Because `r_c <= 256`, every
-side past 512 stays subspace-tracked, and every tracked rank is strictly under
-half of `s` so the frame always has room to turn.
+full-weight moments and `O(s^3)` full-Gram polars. Every tracked rank is
+strictly under half of `s` so the frame always has room to turn.
 
 `Q:[d, r]`, `Q^T Q = I`, is an orthonormal frame on one side of the matrix, with
 `d = n` for `right` and `d = m` for `left`. Orient the gradient so that side is

@@ -174,7 +174,7 @@ out = mole.grouped_linear(tokens, moe.expert_weight, group_offsets)
 
 - **Rank (`rank_fraction=0.05`):** Sized per matrix as
   `rank_fraction * sqrt(m * n)` rounded to the nearest multiple of `32` (min
-  `32`, max `256`). Any matrix where `2 * r >= min(m, n)` steps in its full
+  `32`). Any matrix where `2 * r >= min(m, n)` steps in its full
   space (`r = min(m, n)`).
 - **Side (`side="right"`):** Tracks every matrix's input side by default. Set
   `side="left"` or `side="auto"` (shorter side) per param group where needed.
@@ -239,7 +239,7 @@ Top-level exports: `UsuiTrack`, `Molegrad`, `StackedLinear`, `GroupedLinear`,
 |---|---|---|
 | `lr` | `4e-5` | Relative step `||dW||/||W||` (`"trust"`) or absolute scale (`"fixed"`). |
 | `beta` | `0.95` | Projected gradient EMA decay. |
-| `rank_fraction` | `0.05` | Subspace rank fraction (`round(c * sqrt(mn) / 32) * 32`, capped at `256`). |
+| `rank_fraction` | `0.05` | Subspace rank fraction (`round(c * sqrt(mn) / 32) * 32`, min `32`). |
 | `side` | `"right"` | Tracked axis: `"right"` (input), `"left"` (output), or `"auto"` (shorter). |
 | `step_rule` *(group key)* | `"trust"` | `"trust"` (scale by `||W||_F`) or `"fixed"` (scale by shape). |
 | `norm_bounds` *(group key)* | `(None, None)` | Optional `(low, high)` radial Frobenius norm clamp per matrix/slice. |

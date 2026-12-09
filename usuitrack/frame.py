@@ -19,7 +19,6 @@ from .polar import NEWTON_SCHULZ_COEFFICIENTS, ieee_fp32, newton_schulz
 SIDES = ("auto", "left", "right")
 # Ranks come in multiples of the r x r polar kernel's tile, which pads to it anyway (SPEC "Coordinates").
 RANK_STEP = 32
-RANK_CAP = 256
 # A rank of half the shorter side or more takes the full space: near the memory crossover where
 # tracked state approaches full-space state, while keeping wide matrices tracked (SPEC "Coordinates").
 FULL_SHARE = 2
@@ -52,12 +51,12 @@ def orient(matrix: Tensor, side: str) -> Tensor:
 
 
 def rank(shape: torch.Size, rank_fraction: float) -> int:
-    """`rank_fraction * sqrt(m n)` to the nearest multiple of `RANK_STEP`, at least one step, at most `RANK_CAP`;
+    """`rank_fraction * sqrt(m n)` to the nearest multiple of `RANK_STEP`, at least one step;
     the shorter side, the full space, once that reaches half of it (SPEC "Coordinates")."""
 
     rows, cols = shape
     steps = max(1, math.floor(rank_fraction * math.sqrt(rows * cols) / RANK_STEP + 0.5))
-    wanted = min(RANK_STEP * steps, RANK_CAP)
+    wanted = RANK_STEP * steps
     short = min(rows, cols)
     return short if FULL_SHARE * wanted >= short else wanted
 

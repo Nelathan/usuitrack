@@ -106,12 +106,13 @@ The step is launch-bound on small, deep models. Decisions, chapters, baselines a
 FACTS "Blocks take nanodit's `step()` from 140 to about 62 ms") and 6 (the CUDA write); chapter 5's graph
 is dropped; chapter 4, the write in the last backward, is next, its seam shaped around tiny-dit's loop.
 
-- **V2. Rank/full-space/kernel-cap rules (`RANK_CAP`, `FULL_SHARE`, `KERNEL_RANK`):**
+- **V2. Rank/full-space/kernel-cap rules (`FULL_SHARE`, `KERNEL_RANK`):**
   End-to-end `UsuiTrack.step()` benchmarked across `olmicro-275m`, `olmicro-1.4b`, and `nanodit-d768x24`
   (FACTS, "V2 end-to-end `UsuiTrack.step()` benchmark"). Settled: `FULL_SHARE = 2` (full at `r >= s/2`,
-  2.2x faster and 1.76x less state than `4` on `olmicro-275m c=0.10`), and `KERNEL_RANK = 96` (current
-  single-CTA `gram.py` loses from `r = 128` up). Open: a multi-CTA kernel for `r >= 128` if rank grows,
-  a per-group full-rank override (e.g. for `ada`), and whether `RANK_CAP = 256` stays or is removed.
+  2.2x faster and 1.76x less state than `4` on `olmicro-275m c=0.10`), `KERNEL_RANK = 96` (current
+  single-CTA `gram.py` loses from `r = 128` up), and `RANK_CAP` removed so large models scale freely
+  with `rank_fraction`. Open: a multi-CTA kernel for `r >= 128` (and kernel speed revisit), plus a
+  per-group full-rank override (e.g. for `ada`).
 
 ---
 

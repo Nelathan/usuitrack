@@ -121,15 +121,16 @@ def test_follow_stays_orthonormal_over_many_bf16_and_rank_deficient_steps():
     assert float(err) < 5e-3
 
 
-def test_rank_is_a_fraction_of_the_size_to_the_nearest_32_capped_at_256_or_the_full_space():
+def test_rank_is_a_fraction_of_the_size_to_the_nearest_32_or_the_full_space():
     """A rank of half the shorter side or more takes all of it: (2048, 64) asks for 32 planes at 0.05,
-    reaching half of 64, and steps in its 64; (4608, 768) stays tracked at 192 at 0.1. The ceiling
-    keeps a side past 512 tracked."""
+    reaching half of 64, and steps in its 64; (4608, 768) stays tracked at 192 at 0.1. Large matrices
+    scale cleanly past 256 without a hard rank ceiling."""
     assert frame.rank(torch.Size((1024, 1024)), 0.1) == 96
     assert frame.rank(torch.Size((1024, 1024)), 0.05) == 64
     assert frame.rank(torch.Size((4608, 1024)), 0.1) == 224
     assert frame.rank(torch.Size((1024, 4608)), 0.05) == 96
-    assert frame.rank(torch.Size((8192, 8192)), 0.05) == 256
+    assert frame.rank(torch.Size((8192, 8192)), 0.05) == 416
+    assert frame.rank(torch.Size((18432, 5120)), 0.05) == 480
     assert frame.rank(torch.Size((2048, 64)), 0.05) == 64
     assert frame.rank(torch.Size((2048, 68)), 0.05) == 32
     assert frame.rank(torch.Size((64, 64)), 0.05) == 64
@@ -137,7 +138,7 @@ def test_rank_is_a_fraction_of_the_size_to_the_nearest_32_capped_at_256_or_the_f
     assert frame.rank(torch.Size((8192, 128)), 0.05) == 128
     assert frame.rank(torch.Size((8192, 160)), 0.05) == 64
     assert frame.rank(torch.Size((4608, 768)), 0.1) == 192
-    assert frame.rank(torch.Size((20000, 520)), 0.5) == 256
+    assert frame.rank(torch.Size((20000, 520)), 0.5) == 520
     assert frame.rank(torch.Size((64, 1)), 0.1) == 1
 
 
