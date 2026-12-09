@@ -121,6 +121,27 @@ class Moved(NamedTuple):
     """`||H||_F / ||A||_F` (`sin(phi)`) in `[0, 1]`, `0` when `A = 0`."""
 
 
+def _addmm(base: Tensor, left: Tensor, right: Tensor, *, alpha: float = 1.0) -> Tensor:
+    """`base + alpha * (left @ right)` in one fused BLAS call for 2D/3D tensors,
+    avoiding an intermediate `left @ right` allocation."""
+
+    if base.ndim == 2:
+        return torch.addmm(base, left, right, beta=1.0, alpha=alpha)
+    if base.ndim == 3:
+        return torch.baddbmm(base, left, right, beta=1.0, alpha=alpha)
+    return base + alpha * (left @ right)
+
+
+def _addmm_(acc: Tensor, left: Tensor, right: Tensor) -> Tensor:
+    """In-place `acc += left @ right` in one fused BLAS call for 2D/3D tensors."""
+
+    if acc.ndim == 2:
+        return acc.addmm_(left, right)
+    if acc.ndim == 3:
+        return acc.baddbmm_(left, right)
+    return acc.add_(left @ right)
+
+
 def follow(stored: Tensor, aim: Tensor, eta: float | Tensor = 0.07) -> Moved:
     """One Grassmann geodesic step of angle `eta` (scalar or per-frame tensor)
     along the polar factor of `aim`'s horizontal tangent `H = A - Q (Q^T A)`
@@ -138,24 +159,32 @@ def follow(stored: Tensor, aim: Tensor, eta: float | Tensor = 0.07) -> Moved:
 
     q = stored.float()
     a = aim.float()
-    h = a - q @ (q.mT @ a)
+    h = _addmm(a, q, q.mT @ a, alpha=-1.0)
     a_norm = torch.linalg.vector_norm(a, dim=(-2, -1), keepdim=True)
     del a
     h_norm = torch.linalg.vector_norm(h, dim=(-2, -1), keepdim=True)
     h.div_(h_norm.clamp_min(1e-30))
     u_h = newton_schulz(h, FOLLOW_SCHEDULE)
     del h
-    u_h.masked_fill_(~(h_norm > 1e-5 * a_norm.clamp_min(1e-30)), 0.0)
-    u_h.sub_(q @ (q.mT @ u_h))
 
+    active = h_norm > 1e-5 * a_norm.clamp_min(1e-30)
     if isinstance(eta, Tensor):
         angle = eta.to(device=q.device, dtype=torch.float32)
         while angle.ndim < q.ndim:
             angle = angle.unsqueeze(-1)
-        cos_eta, sin_eta = torch.cos(angle), torch.sin(angle)
-        u_h.mul_(sin_eta).addcmul_(q, cos_eta)
+        cos_eta = torch.where(active, torch.cos(angle), 1.0)
+        sin_eta = torch.where(active, torch.sin(angle), 0.0)
     else:
-        u_h.mul_(math.sin(eta)).add_(q, alpha=math.cos(eta))
+        cos_eta = torch.where(active, math.cos(eta), 1.0)
+        sin_eta = torch.where(active, math.sin(eta), 0.0)
+
+    # Fuse re-projection and geodesic combination in one in-place BLAS call:
+    # T = cos(eta) Q + sin(eta) (U_H - Q (Q^T U_H)) = sin(eta) U_H + Q (cos(eta) I - sin(eta) Q^T U_H).
+    k = (q.mT @ u_h).mul_(-sin_eta)
+    k.diagonal(dim1=-2, dim2=-1).add_(cos_eta.squeeze(-1))
+    u_h.mul_(sin_eta)
+    _addmm_(u_h, q, k)
+    del k
 
     with ieee_fp32():
         # `u_h` now holds `T = cos(eta) Q + sin(eta) U_H`; one Gram and one closing
