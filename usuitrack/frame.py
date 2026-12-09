@@ -149,29 +149,32 @@ def follow(stored: Tensor, aim: Tensor, eta: float | Tensor = 0.07) -> Moved:
     a = aim.float()
     h = a - q @ (q.mT @ a)
     a_norm = torch.linalg.vector_norm(a, dim=(-2, -1), keepdim=True)
+    del a
     h_norm = torch.linalg.vector_norm(h, dim=(-2, -1), keepdim=True)
-    u_h = newton_schulz(h / h_norm.clamp_min(1e-30), FOLLOW_SCHEDULE)
-    u_h = torch.where(h_norm > 1e-5 * a_norm.clamp_min(1e-30), u_h, torch.zeros_like(u_h))
-    u_h = u_h - q @ (q.mT @ u_h)
+    h.div_(h_norm.clamp_min(1e-30))
+    u_h = newton_schulz(h, FOLLOW_SCHEDULE)
+    del h
+    u_h.masked_fill_(~(h_norm > 1e-5 * a_norm.clamp_min(1e-30)), 0.0)
+    u_h.sub_(q @ (q.mT @ u_h))
 
     if isinstance(eta, Tensor):
         angle = eta.to(device=q.device, dtype=torch.float32)
         while angle.ndim < q.ndim:
             angle = angle.unsqueeze(-1)
         cos_eta, sin_eta = torch.cos(angle), torch.sin(angle)
+        u_h.mul_(sin_eta).addcmul_(q, cos_eta)
     else:
-        cos_eta, sin_eta = math.cos(eta), math.sin(eta)
+        u_h.mul_(math.sin(eta)).add_(q, alpha=math.cos(eta))
 
     with ieee_fp32():
-        g_q = q.mT @ q
-        g_u = u_h.mT @ u_h
-        g_qu = q.mT @ u_h
-        g_t = (cos_eta * cos_eta) * g_q + (cos_eta * sin_eta) * (g_qu + g_qu.mT) + (sin_eta * sin_eta) * g_u
-        c_t = _retract_gram(g_t)
+        # `u_h` now holds `T = cos(eta) Q + sin(eta) U_H`; one Gram and one closing
+        # product replace separate Q/U_H Grams and lifts at equal fp32 precision.
+        c_t = _retract_gram(u_h.mT @ u_h)
         # Round-to-nearest, unlike the moment: the frame moves by a real angle
         # every update, so there is no sub-ulp step to lose, and stochastic
         # rounding measured sqrt(2) more in-span rotation.
-        new = (q @ (cos_eta * c_t) + u_h @ (sin_eta * c_t)).to(stored.dtype)
+        new = (u_h @ c_t).to(stored.dtype)
+    del u_h, c_t
     rotation = retract(q.mT @ new.float())
     aim_orthogonal_share = (h_norm / a_norm.clamp_min(1e-30)).squeeze(-1).squeeze(-1)
     return Moved(new, rotation, aim_orthogonal_share)

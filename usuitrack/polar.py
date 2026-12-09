@@ -109,4 +109,4 @@ def unit_polar(moment: Tensor) -> Tensor:
     where it lands.
     """
 
-    return balanced_polar(moment) * (1.0 / math.sqrt(min(moment.shape[-2:])))
+    return balanced_polar(moment).mul_(1.0 / math.sqrt(min(moment.shape[-2:])))
