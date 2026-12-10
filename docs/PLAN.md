@@ -63,10 +63,11 @@ and no probes). Supports 2D `nn.Linear` plus 3D `[k, out, in]` stacks via
 `ARCHIVE.md`). Open:
 
 - Anima's batch under molegrad. Accumulation without offloading beats
-  offloading: bs8 x 2 is 8% faster, bs4 x 4 3.5% faster at 2.1 GiB less peak
-  (FACTS, "Accumulation beats offloading on Anima"). Open: whether bs4 x 4's
-  headroom buys a larger batch, and whether the nesting goes from `anima.py`
-  for the `G` path too.
+  offloading: `bs4 x 4` runs at `9.22–9.40 s/it` (`7.12 GiB` alloc / `7.46 GiB`
+  reserved, zero OOMs across Runs 30–32), while `bs8 x 2` OOMs on aspect-ratio
+  buckets with desktop VRAM (FACTS, "Accumulation beats offloading on Anima").
+  Open: whether `bs4 x 4`'s headroom buys a larger effective batch, and whether
+  the nesting goes from `anima.py` for the `G` path too.
 
 ---
 
@@ -127,10 +128,10 @@ is dropped; chapter 4, the write in the last backward, is next, its seam shaped 
 
 ### T1. Anima: its side table against the input side everywhere
 
-ai-toolkit carries a hardcoded side table (residual-facing, plus cross-attention
-K/V). The release's `right` everywhere may do as well, with one or two exceptions.
-Settling it needs the per-role reads the release no longer has: open is how the
-ai-toolkit lane gets `LabDiagnostics`, which lives in this repo's `experiments/`.
+`ai-toolkit` (`usuitrack-molegrad`, `f116f70`) retired the hardcoded side table
+and now runs `side="right"` everywhere with per-role `norm_ratio`/`stable_rank`/`step_norm`
+reads via `SplitOptimizer.weight_reads()` (Runs 30–32, `FACTS.md`). Open only if
+a controlled A/B against residual-facing side exceptions is ever wanted.
 
 ---
 

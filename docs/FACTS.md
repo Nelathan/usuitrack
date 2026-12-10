@@ -282,21 +282,22 @@ Below the drift floor, a single-eval delta is not a claim; always compare at a s
 
 ## Anima lane (hardware, walk & batching)
 
-### What the model is made of (2026-09-14)
+### What the model is made of (2026-09-14; updated 2026-12-10)
 
-`circlestone-labs/Anima-Base-v1.0-Diffusers` (2B Cosmos DiT, 28 blocks, bf16):
+`circlestone-labs/Anima-Base-v1.0-Diffusers` (2B Cosmos DiT, 28 transformer blocks + 6 `text_conditioner` blocks, bf16). Current `ai-toolkit` (`usuitrack-molegrad`, `side="right"`, `rf=0.05`, `FULL_SHARE=2`, `train_text_conditioner=true`, `ignore_if_contains=["text_conditioner.embed"]`) routes **515 2D linears (`2058.10M` params: 514 tracked + 1 full-space `proj_out`) to UsuiTrack** and **169 1D tensors (`69.1k` params) to `StochasticAdamW`**, compiling all 34 blocks (`optimizer.pt = 485.8 MB`):
 
 | role | tensors | params | base rms | trained by |
 |---|---|---:|---:|---|
 | attn1 q/k/v/out, attn2 q/out | 2D | 117M each | 0.0099–0.0116 | UsuiTrack |
 | attn2 k/v | 2D | 58.7M each | 0.0094 / 0.0146 | UsuiTrack |
 | ff_up, ff_down | 2D | 470M each | 0.0111 / 0.0114 | UsuiTrack |
-| patch_embed, proj_out | 2D | 0.14M / 0.13M | 0.0158 / 0.0055 | UsuiTrack |
+| patch_embed, proj_out | 2D | 0.14M / 0.13M | 0.0158 / 0.0055 | UsuiTrack (`proj_out` full-space) |
 | adaln (`norm1/2/3/out` `linear_1`/`2`) | 2D | 178M (~9%) | 0.0259–0.0406 | UsuiTrack |
+| time_embed (linears / norm) | 2D / 1D | 16.8M / 2k | 0.0088 / 0.192 | UsuiTrack / AdamW fallback |
+| text_conditioner (6 blocks, `embed` frozen) | 2D / 1D | ~89M / 1D norms | — | UsuiTrack / AdamW fallback |
 | norm_q/norm_k gains | 1D | 14k | 0.774 | AdamW fallback |
-| time (linears / norm) | 2D / 1D | 16.8M / 2k | 0.0088 / 0.192 | frozen |
 
-Pinned PCIe on this box: `12.2 GB/s` H2D, `12.6 GB/s` D2H. Sampling: ~`23 s` per `1024x1024` image at 30 steps.
+Pinned PCIe on this box: `12.2 GB/s` H2D, `12.6 GB/s` D2H. Sampling: ~`18.2 s` per `1024x1024` image at 30 steps (Run 32).
 
 ### bf16 stochastic rounding walks the weights (2026-09-14)
 
@@ -305,21 +306,34 @@ At small `relative_step` (`2.3e-6–3.7e-6`, well below a bf16 ulp), stochastic 
 - Toy on `attn1.to_q` (`2048x2048`, `3.7e-6/step`, 350 steps): bf16+SR displacement is `7x` fp32 travel for an incoherent stream (`2.13e-3` vs `3.0e-4`) and `1.6x` even for a fully coherent path (`2.47e-3` vs `1.30e-3`).
 - Consequence: distance-from-base on bf16 Anima reads the rounding walk, not learning.
 
-### Accumulation beats offloading on Anima under molegrad (2026-10-31)
+### Accumulation beats offloading on Anima under molegrad (2026-10-31; updated 2026-12-10)
 
-bs16 per step at 768 px, `rank_fraction 0.05`, unnested checkpoints, per-block compile (20 seeded steps, eager write; compiled write saves ~`0.8 s/step`):
+bs16 per step at 768 px, `rank_fraction 0.05`, unnested checkpoints, per-block compile (20 seeded steps, Oct 31 eager write; compiled V2 write + persistence aim cuts `bs4 x 4` to `9.22–9.40 s/it`):
 
-| arm | s/step | peak GiB | reserved GiB |
-|---|---:|---:|---:|
-| bs16, offloaded | 10.78 | 9.29 | 9.97 |
-| bs8 x 2, no offload | **9.88** | 9.12 | 9.57 |
-| bs4 x 4, no offload | 10.40 | **7.16** | **7.52** |
+| arm | s/step | peak GiB | reserved GiB | note |
+|---|---:|---:|---:|---|
+| bs16, offloaded | 10.78 | 9.29 | 9.97 | PCIe copy every block |
+| bs8 x 2, no offload | 9.88 | 9.12 | 9.57 | OOMs on aspect-ratio buckets with desktop VRAM (`ai-toolkit` skips batches) |
+| **bs4 x 4, no offload (V2 + persist, Dec 10)** | **9.22–9.40** | **7.12** | **7.46** | **0 OOMs across 2,800+ steps (Runs 30–32)** |
 
-Offloading pins and copies every block input across PCIe every step; splitting the batch without offloading is faster (`bs8 x 2` `-8%`) or leaves `2.8 GiB` free (`bs4 x 4`).
+Offloading pins and copies every block input across PCIe every step; **`bs4 x 4` without offloading** is both faster than offloaded `bs16` and leaves ~2.8 GiB headroom on the 12 GB RTX 4070 SUPER.
 
-### `relative_step` under `lr` on Anima is AdaLN's empty planes (2026-10-31)
+### Persistence-aim Anima full-FT chain: Runs 30–32 (2026-12-10)
 
-`unit_polar` divides by `1/sqrt(r)`, so a moment filling `k` of `r` planes steps at `sqrt(k/r)` of `lr`. Saved polar norms on Anima (`optimizer.pt`):
-- Attention, FF, stream ends: `0.995–1.001` (full rank).
-- AdaLN `linear_1` (`r=36`): `0.589` (~9–12 live planes); `linear_2` (`r=63`): `0.695` (~24–30 live planes), because AdaLN reads one conditioning vector per image rather than per token.
-- Because AdaLN holds `52%` of `sum ||W||^2` (its RMS is `2.5–4x` the bulk's), its empty planes pull fleet `relative_step` to `0.83 * lr` (`0.829` predicted vs `0.827` read).
+768 px bucketed Pinterest taste dataset (`192` steps/ep, `bs4 x 4` no offload, `side="right"`, `rf=0.05`, `beta=0.95`, `Molegrad` ON, `transformer` + `time_embed` + `text_conditioner` trained, linear decay over final epoch to `0.0`, `outputs/anima-mole/run3{0,1,2}.log`):
+
+| run (wandb) | init / opt | steps (ep) | `lr` (`lr_eff`) | s/it | plateau `cos` (decay) | `orth_share` (start→end) | `part` | visual read |
+|---|---|---:|---|---:|---|---|---:|---|
+| Run 30 (`yym0vvtm`) | base / fresh (50w) | 960 (5) | `5e-5` (`3.12e-4`) | 9.29 | `-0.008..-0.013` (`+0.0006` avg, `+0.039` peak) | `0.725 → 0.759` (`0.737` decay) | `0.056` | Full win over Run 29 (composition & vibrancy); slightly hot (transient defects between ckps) |
+| Run 31 (`p25f4tv3`) | R30 ep4 / fresh (50w) | ~810 (4 saved) | `4e-5` (`2.50e-4`) | 9.3 | `-0.007..-0.013` (stopped early) | `0.712 → 0.768` | `0.061` | Still evolving but visibly degrading on plateau |
+| **Run 32 (`zsddj6u2`)** | **R31 ep4 / warm `optimizer.pt`** | **1152 (6)** | **`2e-5` (`1.25e-4`)** | **9.22** | **`-0.0005`..`-0.005` (`+0.0041`, `+0.0196` peak)** | **`0.768 → 0.681 → 0.616`** | **`0.040`** | **Repaired ep8 degradation; crisp composition, lighting & anatomy across prompts** |
+
+- **Warm-load LR step-down works cleanly:** Loading Run 31's `_000000768/optimizer.pt` into Run 32 at `2e-5` (`num_warmup_steps=0`) flipped `grad_moment_cosine` positive immediately (`-0.0128 → +0.0154` at step 20) with no cold-start transport spike (`transport_speed = 0.0528`), dropped `aim_orthogonal_share` monotonically (`0.768 → 0.616`), and tightened `moment_participation` (`0.0577 → 0.0401`).
+- **Cumulative weight stability:** Across all 14 cumulative epochs (`2,688` steps, zero weight decay), `weights/norm` moved `723.58 → 723.70` (**`+0.017%`**, `norm_ratio = 1.00005–1.00006` per leg) with zero rank drift (`weights/stable_rank = 0.04440`).
+- **Operating point for next curated-data run:** `lr = 2e-5` (`beta = 0.95`, `lr_eff = 1.25e-4`) for 10–20 epochs with linear decay on the last epoch.
+
+### `relative_step` under `lr` on Anima is AdaLN's empty planes (2026-10-31; updated 2026-12-10)
+
+`unit_polar` divides by `1/sqrt(r)`, so a moment filling `k` of `r` planes steps at `sqrt(k/r)` of `lr`.
+- Pre-persistence (Oct 31, saved `optimizer.pt`): Attention/FF/stream ends `0.995–1.001`; AdaLN `linear_1` (`r=36`) `0.589` (~9–12 live planes), `linear_2` (`r=63`) `0.695` (~24–30 live planes), pulling fleet `relative_step` to `0.83 * lr` (`0.829` predicted vs `0.827` read) because AdaLN holds `52%` of `sum ||W||^2`.
+- Persistence-aim + `side="right"` (Dec 10, Runs 30–32 `step_norm/*`): bulk + `text_conditioner` roles stay `0.99–1.00`, `adaln_1`/`adaln_2` rise to **`0.86–0.89`** (weight `stable_rank = 0.0049`), and `time_embed` sits at **`0.71–0.82`** (weight `stable_rank = 0.00076`).

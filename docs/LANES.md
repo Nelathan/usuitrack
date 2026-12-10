@@ -55,30 +55,21 @@ train.main()
 
 ## Anima — ai-toolkit
 
-From `/home/djg/Projects/ai-toolkit` (`uv`-managed `.venv`):
+From `/home/djg/Projects/ai-toolkit` (branch `usuitrack-molegrad`, `uv`-managed `.venv`):
 
 ```bash
-uv run python run.py config/train_full_fine_tune_anima_usuitrack.yaml
+/home/djg/Projects/ai-toolkit/.venv/bin/python run.py config/<run>.yaml
 ```
 
-2B Cosmos DiT full finetune (`optimizer: usuitrack`, `optimizer_params` carrying
-`rank_fraction` and `fallback_lr`). On the 12 GB card, bs16 fits with
-`Molegrad` (or `release_matrix_grads`) + `gradient_checkpointing` +
-`block_compile`; accumulation without activation offloading (`bs8 x 2` or
-`bs4 x 4`) beats offloading on both speed and peak VRAM (`docs/FACTS.md`). Set
-`name` in the config for the output directory.
+2B Cosmos DiT full finetune (`optimizer: usuitrack`, `side: right` everywhere, `molegrad: true`, `release_matrix_grads: false`, `rank_fraction: 0.05`, `beta: 0.95`, `fallback_lr = 0.4 * lr`, `fallback_betas: [0.95, 0.95]`, `fallback_weight_decay: 0.0`, `lr_scheduler: warmup_stable_linear_decay`). With `train_text_conditioner: true` and `ignore_if_contains: ["text_conditioner.embed"]`, UsuiTrack covers all 515 2D linears across `transformer` + `time_embed` + `text_conditioner` (`2058.10M` params; `514` tracked + `1` full-space `proj_out`), `StochasticAdamW` covers `169` 1D tensors (`69.1k`), and `block_compile: true` compiles all 34 blocks (`28` transformer + `6` conditioner).
 
-- **Output goes on `/mnt/luna`, not `/mnt/mars`.** Mars is full; `/mnt/pluto` is
-  read-only. Each Anima checkpoint is 3.9 GB plus optimizer state (~20 GB for 5
-  checkpoints). Luna (`ntfs3`, ~98 MB/s) supports sqlite WAL.
-- **Read Anima from sqlite, not wandb.** `<output>/loss_log.db` (tables `steps`,
-  `metric_keys`, `metrics`, column `value_real`) has live `usuitrack/*` metrics.
-  Flow-matching loss does not rank checkpoints — the user reviews the samples.
-- **Base distance reads the rounding walk.** `scripts/usuitrack_base_distance.py`
-  on bf16 Anima checkpoints mostly measures the `sqrt(steps)` stochastic-rounding
-  walk, not learning (`docs/FACTS.md`). Never use it to rank runs.
-- **Note on `weight_decay`:** `UsuiTrack` dropped `weight_decay` (`22745ae`);
-  strip it from any stale `ai-toolkit` YAML `optimizer_params` before running.
+- **Batching on the 12 GB card:** Use **`bs4 x 4` without activation offloading** (`7.12 GiB` peak alloc / `7.46 GiB` reserved, `~9.2–9.4 s/it`, zero OOMs across 2,800+ steps). `bs8 x 2` without offloading OOMs on aspect-ratio buckets (and `ai-toolkit` silently skips batches).
+- **Standing Anima cadence & schedule defaults:** `log_every: 20`, `sample_every: 96` (half-epoch on the 192-step dataset), `save_every: 192` (every epoch), linear decay over the final epoch to `min_lr_ratio: 0.0`. For longer curated-data runs (10–20 epochs), **`lr = 2e-5`** (`lr_eff = 1.25e-4`, `fallback_lr = 8e-6`) is the clean operating point (`4e-5–5e-5` moves fast early but degrades on multi-epoch plateaus; `docs/FACTS.md`).
+- **Warm-load continuation:** Each diffusers checkpoint directory stores its own `optimizer.pt` (`485.8 MB`, `~4.4 GB` total per checkpoint). To continue or step down LR from a checkpoint without losing `M`, point `model_paths` at `{transformer: <ckp>, text_conditioner: <ckp>, optimizer: <ckp>/optimizer.pt}` with `num_warmup_steps: 0` (the loader moves optimizer state via CPU and restores the new YAML LR into `param_groups`).
+- **Output goes on `/mnt/luna`, not `/mnt/mars`.** Mars is full; `/mnt/pluto` is read-only. Budget `~4.4 GB` per saved checkpoint (~26 GB for 6 checkpoints). Luna (`ntfs3`, ~98 MB/s) supports sqlite WAL.
+- **Read Anima from sqlite and samples.** `<output>/loss_log.db` (tables `steps`, `metric_keys`, `metrics`, column `value_real`) holds live `train/loss`, `train/lr`, `train/lr_eff`, `usuitrack/*`, and per-role `norm_ratio/*`, `stable_rank/*`, `step_norm/*` weight reads. Flow-matching loss does not rank checkpoints — the user reviews the samples.
+- **Base distance reads the rounding walk.** `scripts/usuitrack_base_distance.py` on bf16 Anima checkpoints mostly measures the `sqrt(steps)` stochastic-rounding walk, not learning (`docs/FACTS.md`). Never use it to rank runs.
+- **Note on `weight_decay`:** `UsuiTrack` dropped `weight_decay` (`22745ae`); strip it from any stale `ai-toolkit` YAML `optimizer_params` before running.
 
 ## Operational traps
 
