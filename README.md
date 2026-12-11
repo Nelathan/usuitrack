@@ -190,14 +190,26 @@ out = mole.grouped_linear(tokens, moe.expert_weight, group_offsets)
 ### Fine-tuning (`trust`) vs. Pretraining & zero-init (`fixed` + `norm_bounds`)
 
 - **Fine-tuning (`step_rule="trust"`, default):** Scales every step against
-  `||W||_F`. Requires nonzero initial weights.
+  `||W||_F`. Pretrained models often span a wide weight-RMS range across roles
+  (e.g. `5–7×` between output projections and modulation layers), so scaling by
+  `||W||_F` lets a single fleet `lr` step every module proportionally. Requires
+  nonzero initial weights; leave `norm_bounds=(None, None)` unless you observe
+  unwanted norm drift.
 - **Pretraining and zero-initialized layers (`step_rule="fixed"` +
   `norm_bounds`):** Scales every step by matrix shape
-  (`lr * sqrt(max(1, m/n) * r)`), moving zero-initialized projections (such as
-  adaLN-zero outputs) from step 1. `norm_bounds=(low, high)` radially clamps
-  each `[m, n]` matrix (or 3D slice) after every write to control weight scale
-  directly. For `1 / sqrt(fan_in)` pretraining init, group by `fan_out` with
-  ceiling `sqrt(fan_out)`:
+  (`lr * sqrt(max(1, m/n) * r)`), giving every active singular value Muon's
+  spectral step and moving zero-initialized layers from step 1. Typical
+  pretraining LRs sit around `5e-3`–`3e-2` with warmup, a stable plateau, and
+  linear or cosine cooldown.
+  - **Initialization:** Initialize main trunk matrices at `1 / sqrt(fan_in)`
+    (expected Frobenius norm `sqrt(fan_out)`) so they start isotropic rather
+    than deforming their spectrum while climbing from zero; reserve zero-init
+    for identity-start residual gates or modulation outputs (such as
+    `adaLN-zero`).
+  - **Norm control:** `norm_bounds=(low, high)` radially clamps each `[m, n]`
+    matrix (or 3D slice) after every write, preventing linear norm runaway
+    without weight decay and capping un-normed writers/gates. Group by
+    `fan_out` with ceiling `sqrt(fan_out)`:
 
 ```python
 import math
@@ -260,9 +272,10 @@ behind the name and intuition.
   with yesterday's moment (`A_t = G_o^T M_{t-1}`). Zero-mean batch noise cancels
   in expectation, overshooting curvature walls flip sign and push `Q` into
   persistent bulk directions, and strict linearity in `G` makes `Molegrad` and
-  micro-batch accumulation exact. Stepping `eta = 0.07` rad along the polar
-  horizontal tangent `polar(A - Q(Q^T A))` closes in one exact IEEE-fp32 `r x r`
-  Gram retraction.
+  micro-batch accumulation exact. Stepping by a coherence-scaled angle `eta_t`
+  (`0.07` rad white-noise cruise up to `0.30` rad on coherent signal) along the
+  polar horizontal tangent `polar(A - Q(Q^T A))` closes in two Polar Express
+  retraction steps on the exact IEEE-fp32 `r x r` Gram.
 - **Moving-frame transport:** The weight update lifts through the held frame
   `Q_t` before `Q` moves. Once `Q_+` is stored, `M_t` rotates by the orthogonal
   polar factor `R_s` of the stored overlap `Q_t^T Q_+`, preserving coordinates
