@@ -13,6 +13,10 @@ run yet; each "how to settle" is a proposal, not an agreed arm.
 
 ## Group N. Weight norm
 
+Closed (2026-12-11): MuonGS (`arXiv:2610.37647`) does not replace `norm_bounds`
+(`ARCHIVE.md`, "MuonGS does not replace `norm_bounds`"); keep `step_rule`
+(`trust`/`fixed`), `sqrt(r)` spectral scaling, and explicit `norm_bounds`.
+
 ### N1. Can the step force an ideal weight norm?
 
 The step is relative to `||W||` (SPEC step 8), so a zero matrix would never move (a trust group refuses one)
