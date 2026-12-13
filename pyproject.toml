@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "usuitrack"
-version = "0.2.0"
+version = "0.3.0"
 description = "A memory-efficient matrix optimizer with moving subspace tracking for consumer-GPU training"
 readme = "README.md"
 license = "MIT"
