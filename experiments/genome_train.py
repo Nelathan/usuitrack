@@ -169,9 +169,10 @@ def prepare_carbon_cache(
 class PackedContigLoader:
     """Zero-truncation BFD packer over raw-base contigs with exact `doc_id` and intra-contig positions.
 
-    Contigs longer than `seq_len` 3-mers are split into non-overlapping `seq_len` chunks (never truncated),
-    and chunks are packed via Best-Fit Decreasing over a rolling window so bin fill stays near 100% with
-    zero cross-contig attention leakage.
+    Contigs longer than `seq_len` 3-mers are pre-indexed into `seq_len`-prediction chunks (1-codon overlap,
+    never truncated) and shuffled globally at the chunk level so megabase bacterial chromosomes never flood
+    consecutive batches with a single organism. Chunks are packed via Best-Fit Decreasing over a rolling
+    window for ~100% bin fill with zero cross-contig attention leakage.
     """
 
     def __init__(
@@ -197,9 +198,22 @@ class PackedContigLoader:
         self.random_frame = random_frame
         self.pack_window = pack_window
         self.rng = np.random.default_rng(seed)
-        self._order = self.rng.permutation(self.n_contigs)
+
+        lens = np.diff(offs)
+        valid_cids = np.flatnonzero(lens >= 6)
+        bp_step = 3 * seq_len
+        counts = (lens[valid_cids] // 3 + seq_len - 1) // seq_len
+        cids = np.repeat(valid_cids, counts)
+        cum = np.cumsum(counts)
+        k = np.arange(len(cids), dtype=np.int64) - np.repeat(cum - counts, counts)
+        c_start = offs[cids]
+        c_end = offs[cids + 1]
+        self._chunk_bos = k == 0
+        self._chunk_start = np.where(self._chunk_bos, c_start, c_start + k * bp_step - 3)
+        self._chunk_end = np.minimum(c_end, c_start + (k + 1) * bp_step + 2)
+        self.n_chunks = len(cids)
+        self._order = self.rng.permutation(self.n_chunks)
         self._cursor = 0
-        self._chunk_buf: list[np.ndarray] = []
         self._ready_bins: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
 
     @classmethod
@@ -217,40 +231,36 @@ class PackedContigLoader:
         bases = rng.integers(0, 4, size=int(offs[-1]), dtype=np.uint8)
         return cls(bases, offs, seq_len, batch, device, revcomp=True, random_frame=True, seed=seed)
 
-    def _next_contig_chunks(self) -> list[np.ndarray]:
-        if self._cursor >= self.n_contigs:
-            self._order = self.rng.permutation(self.n_contigs)
+    def _next_chunk(self) -> np.ndarray | None:
+        if self._cursor >= self.n_chunks:
+            self._order = self.rng.permutation(self.n_chunks)
             self._cursor = 0
-        cid = int(self._order[self._cursor])
+        idx = int(self._order[self._cursor])
         self._cursor += 1
-        raw = self.bases[self.offs[cid] : self.offs[cid + 1]]
+        raw = self.bases[int(self._chunk_start[idx]) : int(self._chunk_end[idx])]
         rc = bool(self.revcomp and self.rng.random() < 0.5)
         offset = int(self.rng.integers(0, 3)) if self.random_frame else 0
         toks = bases_to_3mers(raw, offset=offset, revcomp=rc)
+        if self._chunk_bos[idx]:
+            if len(toks) < 1:
+                return None
+            n = min(len(toks), self.seq_len)
+            out = np.empty(n + 1, dtype=np.uint8)
+            out[0] = BOS_TOK
+            out[1:] = toks[:n]
+            return out
         if len(toks) < 2:
-            return []
-        # Prepend <BOS> to the contig, then split into <= (seq_len + 1) chunks with zero truncation.
-        full = np.empty(len(toks) + 1, dtype=np.uint8)
-        full[0] = BOS_TOK
-        full[1:] = toks
-        cap = self.seq_len + 1
-        chunks = []
-        pos = 0
-        while pos < len(full):
-            end = min(pos + cap, len(full))
-            chunk = full[pos:end]
-            if len(chunk) >= 2:
-                chunks.append(chunk)
-            # Overlap by 1 token across continuation chunks so every boundary token is predicted cleanly.
-            pos = end - 1 if end < len(full) else end
-        return chunks
+            return None
+        return toks[: self.seq_len + 1]
 
     def _fill_bins(self) -> None:
-        while len(self._chunk_buf) < self.pack_window:
-            self._chunk_buf.extend(self._next_contig_chunks())
-        # Best-Fit Decreasing over the window
-        items = sorted(self._chunk_buf[: self.pack_window], key=len, reverse=True)
-        self._chunk_buf = self._chunk_buf[self.pack_window :]
+        items: list[np.ndarray] = []
+        while len(items) < self.pack_window:
+            ch = self._next_chunk()
+            if ch is not None:
+                items.append(ch)
+        # Best-Fit Decreasing over the window, then shuffle bin order so full-length and multi-doc bins mix.
+        items.sort(key=len, reverse=True)
         cap = self.seq_len + 1
         bin_seqs: list[list[np.ndarray]] = []
         bin_rem: list[int] = []
@@ -268,8 +278,10 @@ class PackedContigLoader:
             else:
                 bin_seqs.append([ch])
                 bin_rem.append(cap - clen)
+        order = self.rng.permutation(len(bin_seqs))
 
-        for seqs in bin_seqs:
+        for bi in order:
+            seqs = bin_seqs[int(bi)]
             toks = np.full(cap, BOS_TOK, dtype=np.int64)
             doc_ids = np.full(self.seq_len, -1, dtype=np.int32)
             pos_in_doc = np.full(self.seq_len, -1, dtype=np.int32)
