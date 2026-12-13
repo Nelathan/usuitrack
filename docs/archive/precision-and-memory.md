@@ -339,3 +339,22 @@ prediction held on every count except the size of the source gap, ten times
 the 3e-3 it named. README's Result is this comparison; the prerelease LFM2.5
 one (LoRA rank 44 against rank 128) is withdrawn from it.
 
+
+
+---
+
+## CLOSED -- S2: Molegrad accumulation without offloading beats offloading on Anima
+
+PLAN S2, 2026-12-13 (FACTS, "Accumulation beats offloading on Anima under molegrad" and "Persistence-aim Anima full-FT chain: Runs 30–32"). On 12 GB RTX 4070 SUPER, `bs4 x 4` without offloading under persistence-aim Molegrad + V2 write ran 2,800+ steps across Runs 30–32 at `9.22–9.40 s/it` (`7.12 GiB` alloc / `7.46 GiB` reserved, zero OOMs), beating both offloaded `bs16` (`10.78 s/it`, `9.29 GiB` alloc) and `bs8 x 2` (aspect-ratio bucket OOMs). `experiments/anima.py` is retired; Anima training lives in `ai-toolkit` (`usuitrack-molegrad`).
+
+
+---
+
+## CLOSED -- V2: Triton kernel & transient-VRAM overhaul, `RANK_CAP` removed, and per-group full-rank via `rank_fraction=1.0`
+
+PLAN V2, 2026-12-13 (`52d2c32`..`9580880`, `77a45e8`; FACTS, "V2 kernel & transient-VRAM overhaul"). Four pieces landed together:
+- **`gram.py` v2 & `RANK_CAP` removal:** Retired `KERNEL_RANK = 96` and `RANK_CAP = 256`; `gram.py` v2 covers all ranks via in-register single-CTA `r <= 64` (0 scratch) and multi-CTA upper-triangle symmetric `tf32x3` with fused quintic epilogue and exact diagonal symmetrization for `r > 64`, also carrying the 2-step retraction.
+- **`write.py` v2 & fused elementwise ops:** `GROUP_M=8` L2 swizzle, native bf16/fp16 Tensor Core dots with fp32 accumulate, 1-float unbounded partials, fused Triton `blend_moment` and `round_stochastic`, `frame.follow` `T = cos Q + sin U_H` with fused `addmm`/`baddbmm`, and `BLOCK_BYTES` chunking of oversized 3D stacks cut `step()` by 24–40% and transient VRAM by 33–63% across `olmicro-275m`, `olmicro-1.4b`, `nanodit`, `27b-2layers`, and `moe-1layer`.
+- **Per-group full-rank override:** Already supported with no new API via per-group `rank_fraction=1.0` (`FULL_SHARE = 2` promotes any group with `r >= s/2` to full space).
+- **Why Molegrad `action` stays fp32:** Real-gradient probes on `olmicro-275m` (`K ∈ {1, 4, 16}`) showed bf16 accumulation noise on `A = G^T M` gets amplified by `polar(H)` (`dQ cos p50 = 0.863 / 0.722` at `K=4 / 16`); reclaiming pending-leaf VRAM on 27B/35B-A3B therefore stays postponed to fast-step Chapter 4 (stepping in the final backward hook).
+- **`diagnostics.frame_move` overlap reuse:** Reusing `overlap = Q^T Q_+` from `frame.follow` avoids two `[b, d, r]` matmuls per block (`||Q_+ - Q(Q^T Q_+)||_F^2 = ||Q_+||_F^2 - ||Q^T Q_+||_F^2`), cutting `frame_move` from `2.30 ms -> 0.19 ms` on `nanodit-d768x24` and `2.04 ms -> ~0.1 ms` on `olmicro-1.4b`.
