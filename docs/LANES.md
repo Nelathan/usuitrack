@@ -7,8 +7,7 @@ the background, never in the foreground.**
 ## Olmicro-275M / 1.4B — the lab harness (`experiments/`)
 
 From the repo root on `lab`. `uv sync` installs the `lab` dependency group by
-default (`flash-linear-attention` is included; Olmicro and LFM3 do not need
-`causal-conv1d`). Defaults are `allenai/olmicro-275m-base` pinned to `04437a6`
+default (`flash-linear-attention` is included). Defaults are `allenai/olmicro-275m-base` pinned to `04437a6`
 (`--model allenai/olmicro-1.4b-base --model-revision fa0993b` for 1.4B), with
 `expandable_segments`, input side everywhere, and Molegrad on (`--no-molegrad`
 forms `G`):
@@ -32,11 +31,6 @@ eval cadence (100). Pass `--beta`, `--usuitrack-lr`, `--lr-final-ratio`, and
 not regular runs). Read `usuitrack_final_val_loss` (target),
 `usuitrack_final_retention_val_loss` (source), and `usuitrack_last_logged_*` at
 the end of the log.
-
-**LFM2.5-350M** (legacy lane): needs `uv sync --group lfm25` and
-`--model LiquidAI/LFM2.5-350M-Base --model-revision main --rank-fraction 0.1
---usuitrack-lr 1e-4 --lr-decay linear --max-steps 1000` (~0.89 s/step at bs16,
-2.7 GB peak).
 
 **Experiment knobs the release does not expose** — module constants such as
 `TRACKER_ETA`, `FULL_SHARE`, or `BLOCK_BYTES` — are patched by a runner, never

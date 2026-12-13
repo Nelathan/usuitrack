@@ -84,7 +84,7 @@ uv add usuitrack
 uv add git+https://github.com/Nelathan/usuitrack
 ```
 
-Requires Python `>=3.11` and `torch>=2.1`. On CUDA, the weight write, moment
+Requires Python `>=3.11` and `torch>=2.9`. On CUDA, the weight write, moment
 blend, bf16 stochastic rounding, `r x r` polar/retraction loop (all ranks), and
 fused `StochasticAdamW` run as Triton kernels
 (bundled with PyTorch's Linux CUDA wheels); off CUDA everything runs in plain
@@ -179,7 +179,7 @@ out = mole.grouped_linear(tokens, moe.expert_weight, group_offsets)
   space (`r = min(m, n)`).
 - **Side (`side="right"`):** Tracks every matrix's input side by default. Set
   `side="left"` or `side="auto"` (shorter side) per param group where needed.
-- **Learning rate and schedule:** Under the default `"trust"` rule, `lr` is the
+- **Learning rate and schedule:** Under the default `max_norm=None`, `lr` is the
   relative step `||dW|| / ||W||` per matrix across every module. Drive warmup
   and decay (WSD or cosine) with any standard PyTorch scheduler. Measured
   optima at batch 16 x 1024:
@@ -234,7 +234,8 @@ mix unbounded fine-tune weights and bounded zero-init layers.
 ### Diagnostics and weight geometry
 
 - **Per-step diagnostics (`diagnostics=True`):** Accumulates `relative_step`,
-  `grad_moment_cosine`, `projected_grad_norm`, `nonfinite_grads` (and
+  `grad_moment_cosine`, `projected_grad_norm`, `nonfinite_grads`,
+  `moment_participation`, `aim_orthogonal_share`, `transport_speed` (and
   `grad_capture` on single-backward `G`-path runs) on device;
   `matrix_opt.pop_diagnostics()` performs one host transfer at your logging
   cadence. See `usuitrack.diagnostics.READS`.
@@ -284,18 +285,18 @@ behind the name and intuition.
   gradients first, then runs one Aurora leverage-balancing row rescale followed
   by a 5-step quintic Newton-Schulz polar map on the exact IEEE-fp32 short-side
   Gram.
-- **Trust / fixed sizing & bf16 stochastic rounding:** Updates accumulate in
-  fp32 and round once on write — stochastically for bf16 via Triton Philox on
-  CUDA, keeping sub-ulp updates unbiased. `StochasticAdamW` applies the same
-  rule to fallback tensors.
+- **Angular radius sizing & bf16 stochastic rounding:** Updates scale by `lr`
+  radians of `||W||_F` (`max_norm=None`) or `max_norm` (radially capped),
+  accumulate in fp32, and round once on write — stochastically for bf16 via
+  Triton Philox on CUDA, keeping sub-ulp updates unbiased. `StochasticAdamW`
+  applies the same rule to fallback tensors.
 
 ## Scope and limits
 
 - Single-GPU only (DDP/FSDP and multi-process `Molegrad` leaf all-reduce are
   unimplemented).
 - Untested under `autocast`/`GradScaler` and `torch.compile` of `step()`.
-- CUDA kernels support `bfloat16`, `float16`, and `float32` (`float64` runs on
-  CPU).
+- Supports `bfloat16`, `float16`, and `float32` (`float64` is unsupported).
 - Measured on Ada (`RTX 4070 SUPER`); the CUDA write's register lift uses
   native bf16/fp16 Tensor Core dots on low-precision weights and TF32 on fp32
   weights (Ampere+ hardware).

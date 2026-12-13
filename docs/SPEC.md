@@ -52,10 +52,10 @@ kernels' tiles, so a rank between steps would pay for planes it does not track,
 with no hard rank ceiling.
 
 Rank sets the subspace rather than the step magnitude: every matrix steps by
-`lr` radians of its radius (step 5), so `rank_fraction` can be varied without
-retuning `lr`.
-chooses which directions a matrix moves in and — wherever the moment fills its
-rank — never how far. Matrices of one shape share one rank.
+`lr` radians of its radius (step 5), so `rank_fraction` chooses which directions
+a matrix moves in and — wherever the moment fills its rank — never how far,
+allowing `rank_fraction` to vary without retuning `lr`. Matrices of one shape
+share one rank.
 
 **The full space.** A matrix whose `r_c` reaches half its shorter side steps in
 all of it, `r = s`, oriented to the shorter side regardless of `side`. It has no
@@ -109,7 +109,7 @@ raw gradient G
   2. project Z = G_o Q and form persistence aim A = G_o^T M_{t-1}; release G
   3. accumulate projected EMA M_t of unit-norm Z / ||Z||_F
   4. compute balanced polar direction O_t = unit_polar(M_t) (Aurora + 5-step NS)
-  5. scale by ||W||_F (trust) or shape (fixed), lift through Q, write & clamp W
+  5. scale by ||W||_F (max_norm=None) or max_norm, lift through Q, write & cap W
   6. move frame Q -> Q_+ by coherence-scaled angle eta_t along polar(H), H = A - Q(Q^T A)
   7. rotate M_t by stored-frame overlap R_s = retract(Q^T Q_+) and commit M_+
 ```
@@ -470,7 +470,7 @@ non-finite streams are detected from `Z`'s pre-sanitized norm and recorded in
 - Held `Q` and `M` are read at backward time (not saved at forward), so
   activation checkpointing and in-place state updates stay exact.
 - `step()` collects leaves directly; passing a `closure` to `step()` raises.
-- `zero_grad()` and `load_state_dict()` clear unconsumed leaves with a warning.
+- `zero_grad()` clears unconsumed leaves with a warning; `load_state_dict()` clears them silently.
 - Tracked weights never receive `weight.grad`; external gradient clippers,
   `GradScaler`, and grad-norm loggers see only unwrapped full-space and fallback
   parameters.
@@ -487,7 +487,7 @@ non-finite streams are detected from `Z`'s pre-sanitized norm and recorded in
 `add_param_group` enforces the structural gate:
 - `param.ndim in (2, 3)` with no zero-length dimension,
 - for 3D stacks, `param.shape[0] <= 65535`,
-- no `float64` tensors on CUDA (unsupported by the CUDA write kernel),
+- no `float64` tensors (unsupported),
 - valid `side` and `max_norm` (positive finite float or `None`), and no zero matrix when `max_norm` is `None`.
 - Sparse gradients raise `RuntimeError` in `_prepare`.
 
@@ -523,6 +523,7 @@ non-contiguous or fp64 tensors, eager PyTorch runs the same math.
 |---|---|---|---|
 | `frame` | `[n, r]` | `[m, r]` | parameter dtype |
 | `moment` | `[m, r]` | `[n, r]` | parameter dtype |
+| `ema_weight` | `()` (scalar) | `()` (scalar) | `float32` |
 
 Full-space matrices store `moment` alone (`[max(m, n), s]`). 3D `[k, m, n]`
 parameters prepend `k` to each shape. State tensors are views into their block's
@@ -596,10 +597,12 @@ Passing `roles={param: role_name}` adds per-role `stable_rank/<role>`,
 3. **Random orthonormal initialization at group build:** eliminates first-step
    full-gradient fits so Molegrad never materializes `G` on any step and avoids
    step-0 batch-variance lock-in.
-4. **Persistence aim with a Grassmann geodesic:** turning `Q` by `eta = 0.07` rad
-   along `polar(H)` of `A_t = G_o^T M_{t-1}` cancels `Cov(G)` variance bias,
-   repels overshooting walls, needs no `eigh`, no host sync, and no frame-moment
-   buffers, and is exact under Molegrad and micro-batch accumulation.
+4. **Persistence aim with a Grassmann geodesic:** turning `Q` by a
+   coherence-scaled angle `eta_t` (`0.07` rad cruise up to `0.30` rad on
+   coherent signal) along `polar(H)` of `A_t = G_o^T M_{t-1}` cancels `Cov(G)`
+   variance bias, repels overshooting walls, needs no `eigh`, no host sync, and
+   no frame-moment buffers, and is exact under Molegrad and micro-batch
+   accumulation.
 5. **Moving-frame momentum transport:** rotating `M_t` by the stored overlap's
    orthogonal factor `R_s` preserves coordinates and singular values through
    frame motion and removes bf16 rounding twist.
@@ -627,6 +630,6 @@ Passing `roles={param: role_name}` adds per-role `stable_rank/<role>`,
 | persistence aim lies inside the current subspace | zero frame motion |
 | persistence aim leaves `k` directions outside the span | at most `k` planes move |
 | full space (`2 r_c >= min(m, n)`) | projection/lift loses no component; balancing can still alter direction |
-| any shape, rank, or weight scale, full-rank moment, `"trust"` rule | `||U||_F / ||W||_F = 1`, so relative step equals `lr` |
+| any shape, rank, or weight scale, full-rank moment, `max_norm=None` | `||U||_F / ||W||_F = 1`, so relative step equals `lr` |
 | positive scalar gradient rescaling away from epsilon floors | aim, moment, and update unchanged |
 | frame move | stored moment carried by `R_s`; singular values unchanged |
