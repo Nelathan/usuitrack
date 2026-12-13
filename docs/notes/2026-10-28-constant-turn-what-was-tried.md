@@ -10,7 +10,7 @@ whole purpose is to be magnitude-free, and on Anima it annealed the turn by 1.21
 over 2100 steps while on LFM it looked like it worked. The anchor-free two-lag
 form that would replace the ceiling is separately falsified -- the aim's
 persistence *shape* is stationary while its level is not, so the ratio holds near
-0.81 and anneals nothing (`ARCHIVE.md` on `lab`).
+0.81 and anneals nothing (`docs/archive/frame-and-subspace.md` on `lab`).
 
 The shape of the idea remains right: a converged frame orbits on batch noise and
 should stop turning. What does not exist is a sensor that can tell arrival from

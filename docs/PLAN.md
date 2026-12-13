@@ -2,8 +2,8 @@
 
 What we are unsure about, how each would be settled, and the evidence that has
 moved each answer. `SPEC.md` says what the optimizer does; `FACTS.md` holds the
-numbers; `ARCHIVE.md` holds everything closed. See `AGENTS.md` for how this file
-is worked.
+numbers; `docs/archive/` holds everything closed. See `AGENTS.md` for how this
+file is worked.
 
 Questions are grouped so a session can take **one group** and leave the rest
 alone. Inside a group the items share runs, reads, or code. Nothing here has a
@@ -14,8 +14,9 @@ run yet; each "how to settle" is a proposal, not an agreed arm.
 ## Group N. Weight norm
 
 Closed (2026-12-11): MuonGS (`arXiv:2610.37647`) does not replace `norm_bounds`
-(`ARCHIVE.md`, "MuonGS does not replace `norm_bounds`"); keep `step_rule`
-(`trust`/`fixed`), `sqrt(r)` spectral scaling, and explicit `norm_bounds`.
+(`docs/archive/step-and-norm.md`, "MuonGS does not replace `norm_bounds`"); keep
+`step_rule` (`trust`/`fixed`), `sqrt(r)` spectral scaling, and explicit
+`norm_bounds`. Active: target-radius angular (`rad`) pretraining test (`N1`/`N3`).
 
 ### N1. Can the step force an ideal weight norm?
 
@@ -64,7 +65,7 @@ and no probes). Supports 2D `nn.Linear` plus 3D `[k, out, in]` stacks via
 `StackedLinear` (shared-input QKV / SwiGLU), `GroupedLinear` (ragged MoE via
 `F.grouped_mm`), and `custom=` functional bindings (`mole.stacked_linear` /
 `mole.grouped_linear`). Closed: S1 (accumulation under `release_matrix_grads`,
-`ARCHIVE.md`). Open:
+`docs/archive/frame-and-subspace.md`). Open:
 
 - Anima's batch under molegrad. Accumulation without offloading beats
   offloading: `bs4 x 4` runs at `9.22–9.40 s/it` (`7.12 GiB` alloc / `7.46 GiB`
@@ -80,8 +81,8 @@ and no probes). Supports 2D `nn.Linear` plus 3D `[k, out, in]` stacks via
 Can the frame's rank evolve faster, and is energy the right thing for it to
 follow? Question, gates, the paper behind it and the candidate reads:
 `docs/topics/subspace-evolution.md`. State (2026-12-06): **X1, X2, and X3
-closed** (`ARCHIVE.md`, "persistence aim `G_t^T M_{t-1}` and Grassmann geodesic
-replace the energy aim and twin"; shipped in `a80593d`). `G_t^T M_{t-1}`
+closed** (`docs/archive/frame-and-subspace.md`, "persistence aim `G_t^T M_{t-1}`
+and Grassmann geodesic replace the energy aim and twin"; shipped in `a80593d`). `G_t^T M_{t-1}`
 cancels `Cov(G)` variance bias, repels overshooting walls, drops `Y`/`S`
 buffers (`-29.4%` matrix state on `olmicro-275m`), makes Molegrad exact
 (`X^T (delta M_{t-1})`) and linear in `G`, beats `twin` on both `elsa` 12L and
@@ -91,7 +92,7 @@ vs `twin` `2.2407`).
 - X4. Does aggregate-then-polar (now with persistence-aimed frame tracking) reach
   the attention lock-in wall? Needs pretraining on tiny-dit.
 - X5. Narrow matrices and empty planes (user, 2026-11-16). Full space now sits
-  at half of `s` (`FULL_SHARE = 2`; ARCHIVE, "the full space at half"). Open:
+  at half of `s` (`FULL_SHARE = 2`; `docs/archive/frame-and-subspace.md`, "the full space at half"). Open:
   which module gets how much step (user). A moment filling `k` of `s` planes
   steps at `sqrt(k/s)` of `lr` (FACTS, "`relative_step` under `lr` on Anima is
   AdaLN's empty planes"); a matrix that cannot fill its space has a low-rank
@@ -139,10 +140,20 @@ a controlled A/B against residual-facing side exceptions is ever wanted.
 
 ---
 
+## Group P. Polar & Aurora
+
+Closed (2026-12-12): nGPT v4 per-vector ALR, horizon-bound schedules (`log15`/`msqrt` vs WSD for extendable pretraining), and `k=1.0` mean-anchored bounded Aurora (`docs/archive/step-and-norm.md`).
+
+### Bounded Aurora (`D_ii = 1 / max(a_i, ...)`)
+
+`k=0.5` (`1 / max(a_i, 0.5 * mean(a))`) won on `elsa` 5k pretraining (`0.0102`, `pr12 31.2` vs `0.0107`, `34.6`) and edged same-day `olmicro-275m` 1k (`2.2593 / +0.2196` vs `2.2603 / +0.2213`, within single-seed noise of prior `2.2590 / +0.2223`), while `k=1.0` regressed `olmicro` (`2.2628 / +0.2300`) because `29–53×` pretrained moment row outliers contaminate `mean(a)` and turn Aurora off across ~65% of normal rows (`FACTS.md`). Open: measure real pretraining row-norm tails and test outlier-decoupled bounded Aurora forms on `genome_train` + `belief_train`.
+
+---
+
 ## Parked at release
 
-Moved whole to `ARCHIVE.md`, "PARKED at release"; reopen by moving the text
-back.
+Moved whole to `docs/archive/legacy-plan-2026-10-28.md` ("PARKED at release");
+reopen by moving the text back.
 
 - A1. Does the bf16 stochastic-rounding walk harm the model?
 - A2. A walk-aware displacement read.

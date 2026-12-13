@@ -25,17 +25,17 @@ hedge or hold back.
   mechanism.
 - @docs/PLAN.md — grouped open questions (keep under ~300 lines). Read before
   proposing runs or changing defaults. When a question closes, move its
-  distilled conclusion to the top half of `docs/ARCHIVE.md` and remove it from
-  `PLAN.md` in the same session.
+  distilled conclusion to the matching topic file in `docs/archive/` and remove
+  it from `PLAN.md` in the same session.
 - `docs/FACTS.md` — live baselines, hardware/model tables, noise floors, and
   current-algorithm measurements, each dated with its source. Replace superseded
   numbers rather than turning it into a logbook.
 - `docs/LANES.md` — command lines, harness wiring, and operational traps for
   Olmicro, LFM, and Anima.
 - `docs/topics/` & `docs/notes/` — long-running research framings and write-once
-  notes. `docs/ARCHIVE.md` — closed conclusions (top) + frozen legacy PLAN
-  (bottom; never append to bottom). `docs/LEGEND.md` — intuition narrative.
-  `docs/prerelease/` — frozen evidence, never edited.
+  notes. `docs/archive/` — closed conclusions by topic (`README.md` index) +
+  frozen legacy PLAN (`legacy-plan-2026-10-28.md`; read-only). `docs/LEGEND.md`
+  — intuition narrative. `docs/prerelease/` — frozen evidence, never edited.
 
 ## Research discipline
 

@@ -1,16 +1,16 @@
 # Subspace evolution
 
 Topic doc for PLAN group X, opened 2026-11-13. It holds this line's questions,
-framing and candidate reads; measured numbers go to FACTS, closures to ARCHIVE.
+framing and candidate reads; measured numbers go to FACTS, closures to `docs/archive/`.
 
 ## Status (2026-12-06 — X1, X2, X3 closed and shipped)
 
-- **Shipped (`a80593d`, `390ac6f`; ARCHIVE, "persistence aim `G_t^T M_{t-1}` and Grassmann geodesic replace the energy aim and twin"):**
+- **Shipped (`a80593d`, `390ac6f`; `docs/archive/frame-and-subspace.md`, "persistence aim `G_t^T M_{t-1}` and Grassmann geodesic replace the energy aim and twin"):**
   - Replaced `G^T G Q`, Molegrad's diagonal aim, and the `twin` `Y`/`S` buffers with the cross-step persistence aim `A_t = G_o^T M_{t-1}` (exact under Molegrad as `X^T (delta M_{t-1})` / `delta^T (X M_{t-1})`, linear in `G` for exact micro-batch accumulation) and a pure Grassmann geodesic step of `TRACKER_ETA = 0.07` rad (`H = A - Q(Q^T A)`, `U_H` re-projected into `Q_perp`, exact `r x r` `G_T` polar, `R_s = retract(Q^T Q_+)` retained for bf16 rounding).
   - Pre-ship ablations closed every remaining choice: dropping `mprot` (`alpha=0`) beat `alpha=1` at every eval on `olmicro-275m` (`2.2236` vs `2.2260`, `corr` cut in half `0.00034` vs `0.00081`); skipping `R_s` on bf16 cost `+0.0030` target / `+0.0048` source (`2.2290`), so `R_s` stays; `tan_pow05` hurt under `G_t^T M_{t-1}` (`.0185` vs `.0173`) because `tan_phi` rises on plateau as `Q` sweeps the bulk, so plain `TRACKER_ETA` needs no extra constants; `M_{t-1}` inside `G_t^T M_{t-1}` already denoises tiny `bs=16` batches without `Y`/`S`.
   - End-to-end validation directly on unmodified `usuitrack/` (`olmicro-275m-base`, 1k WSD, `lr=4e-4`, Molegrad ON): matrix state dropped **`59.9 -> 42.3 MiB`** (`-29.4%`), `0.536–0.537 s/step`, target `2.2311` (s1) / **`2.2235`** (s2) (mean **`2.2273`**, `-0.0134` vs `twin 2e-4` `2.2407`, `-0.0162` vs `twin 4e-4` `2.2435`), source `3.201–3.206` vs `twin 4e-4` `3.2414`; 205 tests passing.
 - **Remaining open in Group X:** X4 (attention lock-in wall on tiny-dit pretraining) and X5 (per-module realized step on nanodit).
-- **Earlier (2026-11-15):** Every matrix takes the input side by default (ARCHIVE, "every matrix on the input side").
+- **Earlier (2026-11-15):** Every matrix takes the input side by default (`docs/archive/frame-and-subspace.md`, "every matrix on the input side").
 
 ## Closed audit items (2026-12-05)
 
@@ -118,7 +118,7 @@ residual is in hand; Molegrad's probe sketch is not a residual read.
 For a frame that has stopped travelling: is there gradient outside it that
 persists across steps and is never admitted, or only batch noise?
 `1 - grad_capture^2` says how much lies outside; no read says whether it is the
-same directions each step. ARCHIVE's parked E4 (an arrival sensor) is adjacent.
+same directions each step. `docs/archive/legacy-plan-2026-10-28.md`'s parked E4 (an arrival sensor) is adjacent.
 
 One number bears on it (FACTS, "The left aim's row weighting changes nothing"):
 under `G`'s own aim the 48 residual writers turn 0.567 of their planes a step
@@ -153,7 +153,7 @@ locks in later, is unmeasured. It needs pretraining, so the lane is tiny-dit.
 
 ### X5. Does pretraining want every matrix on the input side?
 
-Closed 2026-11-15 by the user's choice (ARCHIVE, "every matrix on the input side").
+Closed 2026-11-15 by the user's choice (`docs/archive/frame-and-subspace.md`, "every matrix on the input side").
 
 Raised 2026-11-15 (user). On LFM3's finetune the input side everywhere at full
 `lr` leads target at every eval, 8.5e-3 at step 100 shrinking to 0.9e-3 at 500,

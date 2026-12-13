@@ -21,8 +21,8 @@ diagnostics accumulation costs at least another 20-22 ms. Bench: `outputs/tools/
   - Twin: Newton-Schulz with one retraction, every step, `beta_f` 0.95, `rho` 1 (FACTS, "In replay under the diagonal aim,
     the twin's polar from Newton-Schulz reads as `eigh`'s").
   - xside: every matrix on the input side. It was not worse on nanodit and won at 2e-3 over 6k steps, but the user
-    calls that a wash. This reverses the finetuning closure in ARCHIVE (writers keep their output side) by the
-    user's choice (ARCHIVE, "every matrix on the input side").
+    calls that a wash. This reverses the finetuning closure in `docs/archive/frame-and-subspace.md` (writers keep their output side) by the
+    user's choice (`docs/archive/frame-and-subspace.md`, "every matrix on the input side").
   - Molegrad on: "it really works great". The cost is that some `G` statistics are missing and the probe is wonky.
   - The diagonal aim "would work for both `G` and Mole" (user). Worked out: it is built from `X` and `delta`, which only
     Molegrad's backward holds; the plain-`G` path has `G` alone, and its aim is `G`'s covariance action. The twin
