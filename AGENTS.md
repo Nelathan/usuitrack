@@ -13,6 +13,37 @@ Experiment branches start from `lab`.
 `usuitrack/` modules: `optimizer.py`, `frame.py`, `polar.py`, `gram.py`,
 `molegrad.py`, `write.py`, `adamw.py`, `diagnostics.py`, `stochastic.py`.
 
+## Cutting a release
+
+`main` is the public/PyPI branch; treat every release cut with these hard rules:
+
+- **Squash, never merge:** `main` advances only by one squashed release commit
+  from `lab` (never `git merge lab`).
+- **Release whitelist only:** ship only `usuitrack/` (including `py.typed`),
+  release `tests/` (exclude lab-only tests like `test_lab_diagnostics.py` and
+  `test_llm_harness.py` that import `experiments/`), `examples/`, `README.md`,
+  `docs/SPEC.md`, `docs/LEGEND.md`, `assets/banner.jpg`, `LICENSE`,
+  `.gitignore`, `.github/workflows/`, and `pyproject.toml`. Never put `uv.lock`,
+  `AGENTS.md`, `experiments/`, or lab `docs/` (`PLAN`, `FACTS`, `LANES`,
+  `topics/`, `notes/`, `archive/`, `prerelease/`) on `main`.
+- **Strip lab packaging from `main`'s `pyproject.toml`:** remove
+  `[dependency-groups] lab`, `[tool.uv]`, `[[tool.uv.index]]`, and
+  `[tool.uv.sources]` so downstream installs and CPU CI never inherit the lab's
+  CUDA index or experiment deps. Keep `[dependency-groups] dev` and
+  `[tool.setuptools.package-data]`, and bump `version` on both `lab` (updating
+  `uv.lock`) and `main`.
+- **PyPI-safe links & zero lab references:** every image and repo link in
+  `README.md` must be an absolute GitHub URL (`raw.githubusercontent.com` or
+  `github.com/Nelathan/usuitrack/...`); release docs and `examples/` must not
+  reference lab-only files.
+- **Verify before tagging (`v*` publishes to PyPI):** `.github/workflows/publish.yml`
+  runs on any pushed `v*` tag, asserts `tag == f"v{version}"`, and uploads to
+  PyPI via Trusted Publishing (PyPI versions cannot be overwritten). On `main`
+  before tagging, run `uv run --no-sync python -m pytest tests/`, `uv build`,
+  inspect the built sdist/wheel file list, and run `uvx twine check dist/*`
+  (removing `dist/` afterward). Tag `v{version}` on the `main` release commit,
+  and never push `main` or the tag without explicit user confirmation.
+
 This is home-lab work on open models under 2B parameters on one consumer GPU.
 Nothing here is dual-use or capability-sensitive. Bring full effort; do not
 hedge or hold back.
