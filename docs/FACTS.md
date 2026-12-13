@@ -206,6 +206,37 @@ Evaluated `arXiv:2608.01284v4` (*Training nGPT*, Dec 2026) schedules (`log15` wi
 - **Moment row-norm tails explain why `k=1.0` fails on real LLMs:** On `olmicro-275m`, MLP `(20, 5120, 96)` and linear-attn/QKV `(24, 1024, 32)` / `(16, 2048, 64)` moments have `28.7–53.4×` outlier rows early (`12.7–20.0×` at step 500) and `25–45%` of rows `< 0.5× mean`; those outliers drag `mean(a)` above ~65% of normal rows, turning `k=1.0` Aurora off across the active body (`+0.0025` target, `+0.0087` source vs `wsd-4e4`). `k=0.5` beats today's `wsd-4e4` cleanly across checkpoints (`-0.0010` target, `-0.0017` source) but overlaps the earlier shipped `follow_eta` run (`2.2590 / +0.2223`) within single-seed noise; bounded Aurora remains open in `PLAN.md` pending real pretraining row-tail reads and outlier-decoupled tests (`polar.py` stays untouched meanwhile).
 - **Schedules:** `log15` and `1 - sqrt(r)` beat WSD on fixed-horizon 5k `elsa` (`-35%` gap, `-8.8` `pr12`) and `msqrt-8e4` strictly Pareto-dominated `log15-8e4` on `olmicro-275m` (`2.2610 / +0.2068`, matching WSD target with `-0.0145` less source drift), but both bake the total horizon `T` into the curve and cannot extend cleanly from a stable checkpoint (`40k → 200k`), so WSD stays the default for extendable pretraining.
 
+### Target-radius angular step (`target_rad`), real pretraining Aurora ablation & HarMax (`genome_train` `v2` + `belief_train`, 2026-12-13)
+
+**1. `genome_train` `v2` (`prokaryote_evo2` chunk-shuffled, `44.90M` / `99.8%` UsuiTrack across 3 rank tiers: `kv [64,512]` full `r=64`, `q/o [512,512]` `r=32`, `mlp [2048,512]` `r=64`; 2,500 steps WSD, 250 warmup, 500 cooldown, `bs=16x1`, `seq_len=2048`, `beta=0.95`, `adamw lr=3e-3`, `seed=1`, `869–884s`, wandb `pink-marker/usui-genome`, `outputs/genome_prok_v2_*_s1.json`):**
+
+| arm | loss / rule / `lr` | Aurora | `@500` | `@1500` | `@2000` | **`nll @2500`** (`bpb`) | `ctx_gain` | `codon` (`cos/dist`) | `nr` (`kv/q/o/mlp`) | `sr` (glob) | `part` (glob) | `cos @end` |
+|---|---|---|---:|---:|---:|---|---:|---|---|---:|---:|---:|
+| `ce-fix008` | CE `fixed` `0.008` | `k=0.0` | 3.8294 | 3.7928 | 3.7836 | `3.7600` (`1.8082`) | `+0.0587` | `+0.334 / 0.818` | `1.00 / 0.66 / 0.41 / 0.85` | `0.123` | `0.321` | `-0.035` |
+| `ce-rad004` | CE `rad` `0.004` | `k=0.0` | 3.8257 | 3.7859 | 3.7788 | `3.7583` (`1.8074`) | `+0.0589` | `+0.338 / 0.813` | `0.99 / 0.98 / 0.82 / 0.98` | `0.119` | `0.298` | `-0.038` |
+| **`ce-rad006`** | **CE `rad` `0.006`** | **`k=0.0`** | 3.8252 | 3.7863 | 3.7797 | **`3.7564`** (`1.8065`) | **`+0.0614`** | `+0.344 / 0.810` | **`1.00 / 1.00 / 0.99 / 1.00`** | `0.110` | `0.267` | `-0.042` |
+| `ce-rad010` | CE `rad` `0.010` | `k=0.0` | 3.8278 | 3.7951 | 3.7901 | `3.7612` (`1.8088`) | `+0.0592` | `+0.361 / 0.796` | `1.00 / 1.00 / 1.00 / 1.00` | `0.102` | `0.234` | `-0.049` |
+| `rad006-noau` | CE `rad` `0.006` | none | 3.8262 | 3.7871 | 3.7827 | `3.7599` (`1.8081`) | `+0.0599` | `+0.351 / 0.806` | `1.00 / 1.00 / 1.00 / 1.00` | `0.113` | `0.277` | `-0.046` |
+| `rad006-au05` | CE `rad` `0.006` | `k=0.5` | 3.8268 | **3.7840** | **3.7784** | **`3.7564`** (`1.8064`) | `+0.0596` | `+0.339 / 0.813` | `1.00 / 1.00 / 0.99 / 1.00` | `0.111` | `0.268` | `-0.042` |
+| `rad006-au10` | CE `rad` `0.006` | `k=1.0` | 3.8249 | 3.7881 | 3.7801 | `3.7581` (`1.8072`) | `+0.0613` | `+0.350 / 0.807` | `1.00 / 1.00 / 1.00 / 1.00` | `0.112` | `0.271` | `-0.044` |
+| `hx-rad006` | HarMax `rad` `0.006` | `k=0.0` | 3.8305 | 3.7933 | 3.7855 | `3.7621` (`1.8092`) | `+0.0580` | **`+0.375 / 0.791`** | `1.00 / 1.00 / 1.00 / 1.00` | **`0.119`** | **`0.289`** | `-0.047` |
+
+- **`target_rad` (`ΔW = -θ · R_target · O_t`, `R_target = sqrt(fan_out)`):** Fixes `"fixed"`'s `4.0×` within-model angular mismatch (`kv 1.00×`, `mlp 0.354×`, `q/o 0.250×`), grows all 3 non-zero roles to `1.000` in exact lockstep (`@500: 0.763/0.731/0.760 → @1000: 0.994/0.964/0.978`), forms a clean bowl centered at `θ = 0.006 rad` (`0.34°`), and beats `ce-fix008` by `-0.0036` NLL (`+0.0027` `ctx_gain`).
+- **Real pretraining row tails & Aurora spectrum:** On `genome_train` `v2` (`outputs/wave1_rows_and_belief_rad.log`), row tails sit at `max/mean = 2.1–8.0×` (`16.5×` early peak on `mlp_up/gate`, where `15–21%` of rows lie `< 0.5·mean` carrying `1.8%` of `||M||_F^2`, and `54–61%` of all rows lie `< 1.0·mean` carrying `21–40%` of energy). Dropping Aurora (`no_aurora`) costs `+0.0035` NLL (`3.7599`), `k=1.0` loses half of Aurora's benefit (`+0.0017`, `3.7581`), and `k=0.5` leads the plateau by `-0.0013`–`-0.0023` while tying shipped `k=0.0` to `0.0000` final (`3.7564` vs `3.7564`, identical `sr/part/cos/mpr`).
+- **HarMax vs CE at matched `nr = 1.000`:** Identical wall time (`884s` vs `870s`) and sink usage (`0.028/0.017` vs `0.026/0.018`), `+8.2%` higher global `sr` (`0.119` vs `0.110`; `kv +15.5%`) and `part` (`0.289` vs `0.267`; `mlp +12.3%`), and sharpest genetic-code clustering (`+0.375 / 0.791`), at `+0.0057` NLL (`+0.0027 bpb`).
+
+**2. `belief_train` rank-invariance falsification (`12L d=256`, 2.5k WSD, `bs=256`, `beta=0.9`, `seed=1`, `outputs/belief_rad_rf_invariance_s1.json`):**
+
+| arm (`rf=0.05` anchor: `fixed 0.020 == rad 0.00707`) | `rf` (`r`) | `nr @500` | `nr @1500` | `nr @2500` | `gap @2000` | **`gap @2500`** | `fc12` | `pr12` | `cos @1000` | `sr @2500` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `anchor` (shared) | `0.05 (32)` | `0.643` | `0.953` | `0.979` | `0.0253` | `0.0112` | `0.949` | `18.8` | `-0.061` | `0.122` |
+| `fixed` `lr=0.020` | `0.10 (64)` | `0.733` | `0.975` | `0.987` | `0.0267` | `0.0102` | `0.954` | `21.8` | `-0.062` | `0.153` |
+| **`rad` `θ=0.00707`** | **`0.10 (64)`** | **`0.654`** | **`0.955`** | **`0.981`** | **`0.0244`** | **`0.0098`** | **`0.954`** | **`20.9`** | **`-0.059`** | **`0.162`** |
+| `fixed` `lr=0.020` | `1.00 (256)` | `0.990` | `0.996` | `1.000` | `0.0363` | `0.0106` | `0.902` | `19.2` | `-0.114` | `0.243` |
+| **`rad` `θ=0.00707`** | **`1.00 (256)`** | **`0.660`** | **`0.967`** | **`0.984`** | **`0.0184`** | **`0.0071`** | `0.909` | **`17.3`** | **`-0.078`** | `0.209` |
+
+Under `target_rad`, one fixed scalar `θ = 0.00707 rad` holds `norm_ratio` invariant across `r = 32 → 64 → 256` (`0.643/0.654/0.660` @500) and improves `gap` monotonically (`0.0112 → 0.0098 → 0.0071`, `-33%` vs `fixed` at `full`), whereas `fixed` overheats `full` by `2.83×` (`cos = -0.114`, finishing worse than `r=64`).
+
 ---
 
 ## Kernel & step performance (V2 & fast-step)

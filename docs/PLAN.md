@@ -15,8 +15,12 @@ run yet; each "how to settle" is a proposal, not an agreed arm.
 
 Closed (2026-12-11): MuonGS (`arXiv:2610.37647`) does not replace `norm_bounds`
 (`docs/archive/step-and-norm.md`, "MuonGS does not replace `norm_bounds`"); keep
-`step_rule` (`trust`/`fixed`), `sqrt(r)` spectral scaling, and explicit
-`norm_bounds`. Active: target-radius angular (`rad`) pretraining test (`N1`/`N3`).
+`norm_bounds`. **2026-12-13 update (N1/N3):** `target_rad` (`ΔW = -θ · R_target · O_t`,
+`R_target = sqrt(fan_out)`) beat `"fixed"` on both `genome_train` `v2` (eliminating
+the `4×` `kv` vs `q/o` mismatch, clean bowl at `θ = 0.006 rad`, `-0.0036` NLL) and
+`belief_train` rank-invariance across `r = 32/64/256` (identical `nr` curves,
+`-33%` gap at `full`; `FACTS.md`). Open: whether to replace `"fixed"`'s
+`sqrt(max(1, m/n) * r)` with `target_rad` in `usuitrack/`.
 
 ### N1. Can the step force an ideal weight norm?
 
@@ -146,7 +150,7 @@ Closed (2026-12-12): nGPT v4 per-vector ALR, horizon-bound schedules (`log15`/`m
 
 ### Bounded Aurora (`D_ii = 1 / max(a_i, ...)`)
 
-`k=0.5` (`1 / max(a_i, 0.5 * mean(a))`) won on `elsa` 5k pretraining (`0.0102`, `pr12 31.2` vs `0.0107`, `34.6`) and edged same-day `olmicro-275m` 1k (`2.2593 / +0.2196` vs `2.2603 / +0.2213`, within single-seed noise of prior `2.2590 / +0.2223`), while `k=1.0` regressed `olmicro` (`2.2628 / +0.2300`) because `29–53×` pretrained moment row outliers contaminate `mean(a)` and turn Aurora off across ~65% of normal rows (`FACTS.md`). Open: measure real pretraining row-norm tails and test outlier-decoupled bounded Aurora forms on `genome_train` + `belief_train`.
+Measured across all three lanes (`FACTS.md`): `no_aurora` loses `+0.0035` NLL on `genome_train` `v2` (`3.7599` vs `3.7564`); `k=1.0` regresses both `olmicro-275m` (`+0.0025/+0.0087`) and `genome_train` `v2` (`+0.0017`, `3.7581`) by unbalancing `54–65%` of active rows; `k=0.5` has zero regressions (`-0.0005` on `elsa`, `-0.0010/-0.0017` vs same-day `olmicro` within drift floor, plateau `-0.0013..-0.0023` and `0.0000` final tie `3.7564` on `genome_train` `v2`). Ready to decide: close in favor of shipped hard Aurora (`k=0.0`, simplest) or keep `k=0.5` as a candidate.
 
 ---
 
