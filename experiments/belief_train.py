@@ -203,7 +203,7 @@ def build_optimizers(model: Transformer, a, device: torch.device):
     by_fan_out: dict[int, list[torch.Tensor]] = {}
     for p in matrices:
         by_fan_out.setdefault(p.shape[0], []).append(p)
-    groups = [{"params": ps, "step_rule": "fixed", "norm_bounds": (None, math.sqrt(f))} for f, ps in by_fan_out.items()]
+    groups = [{"params": ps, "max_norm": math.sqrt(f)} for f, ps in by_fan_out.items()]
     usui = UsuiTrack(groups, lr=a.usui_lr, beta=a.beta, rank_fraction=a.rank_fraction, diagnostics=a.diagnostics)
     mole = Molegrad(model, usui) if a.molegrad else None
     return [usui, adamw], [a.usui_lr, a.lr], mole
@@ -304,7 +304,7 @@ def parse_args(argv: list[str] | None = None):
     p.add_argument("--layers", type=int, default=12)
     p.add_argument("--heads", type=int, default=8)
     p.add_argument("--opt", choices=["usuitrack", "adamw"], default="usuitrack")
-    p.add_argument("--usui-lr", type=float, default=0.03)
+    p.add_argument("--usui-lr", type=float, default=0.007)
     p.add_argument("--beta", type=float, default=0.9)
     p.add_argument("--rank-fraction", type=float, default=0.05)
     p.add_argument("--lr", type=float, default=3e-3, help="AdamW lr (embed/head, or full model under --opt adamw)")

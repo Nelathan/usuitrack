@@ -69,7 +69,7 @@ READS = {
 WEIGHT_READS = {
     "weights/norm": "Global Frobenius norm across all tracked 2D matrices and 3D slices.",
     "weights/norm_ratio": (
-        "Global Frobenius norm divided by the configured upper norm_bounds ceiling "
+        "Global Frobenius norm divided by the configured max_norm ceiling "
         "(or caller-supplied reference_norms, e.g. init ||W_0||)."
     ),
     "weights/stable_rank": (
@@ -127,7 +127,7 @@ def weight_reads(
     or Lanczos (`side > 64`), with one device-to-host transfer per device.
 
     `norm_ratio` compares against `reference_norms` (`{param: ||W_0||}`) when given,
-    else against each group's upper `norm_bounds` ceiling when every group sets one.
+    else against each group's `max_norm` ceiling when every group sets one.
     Passing `roles` (`{param: role_name}`) adds per-role `stable_rank/<role>`,
     `participation/<role>`, and (when defined) `norm_ratio/<role>`.
     """
@@ -135,14 +135,14 @@ def weight_reads(
     groups = list(param_groups)
     entries: list[tuple[Tensor, str | None, float | None]] = []
     use_bounds = reference_norms is None and bool(groups) and all(
-        group.get("norm_bounds", (None, None))[1] is not None for group in groups
+        group.get("max_norm") is not None for group in groups
     )
     frob_sq_t: list[Tensor] = []
     srank_t: list[Tensor] = []
     pr_t: list[Tensor] = []
 
     for group in groups:
-        ceiling = float(group["norm_bounds"][1]) if use_bounds else None
+        ceiling = float(group["max_norm"]) if use_bounds else None
         for param in group["params"]:
             if param.ndim not in (2, 3):
                 continue

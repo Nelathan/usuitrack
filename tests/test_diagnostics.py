@@ -9,7 +9,7 @@ from usuitrack import UsuiTrack
 from usuitrack.diagnostics import READS, WEIGHT_READS, weight_reads
 
 
-def test_weight_reads_handles_2d_3d_norm_bounds_and_reference_norms():
+def test_weight_reads_handles_2d_3d_max_norm_and_reference_norms():
     gen = torch.Generator().manual_seed(0)
     w_small = torch.nn.Parameter(torch.randn(16, 48, generator=gen))
     w_large = torch.nn.Parameter(torch.randn(96, 160, generator=gen))
@@ -18,9 +18,9 @@ def test_weight_reads_handles_2d_3d_norm_bounds_and_reference_norms():
 
     opt = UsuiTrack(
         [
-            {"params": [w_small, w_large], "norm_bounds": (None, 10.0)},
-            {"params": [w_stack], "norm_bounds": (None, 8.0)},
-            {"params": [w_rank1], "norm_bounds": (None, 4.0)},
+            {"params": [w_small, w_large], "max_norm": 10.0},
+            {"params": [w_stack], "max_norm": 8.0},
+            {"params": [w_rank1], "max_norm": 4.0},
         ],
         lr=1e-3,
     )
@@ -35,7 +35,7 @@ def test_weight_reads_handles_2d_3d_norm_bounds_and_reference_norms():
     slices = [w_small, w_large, *w_stack.unbind(0), w_rank1]
     ex = [exact(sl) for sl in slices]
 
-    # 1. Ceiling-anchored via group norm_bounds.
+    # 1. Ceiling-anchored via group max_norm.
     bounded = opt.weight_reads(roles=roles)
     assert set(WEIGHT_READS) <= set(bounded)
     total_f2 = sum(item[0] for item in ex)
@@ -49,7 +49,7 @@ def test_weight_reads_handles_2d_3d_norm_bounds_and_reference_norms():
     assert bounded["stable_rank/rank1"] == pytest.approx(0.5, rel=1e-5)
     assert bounded["participation/rank1"] == pytest.approx(0.5, rel=1e-5)
 
-    # 2. Init-anchored via reference_norms overrides norm_bounds.
+    # 2. Init-anchored via reference_norms overrides max_norm.
     ref_norms = {p: p.detach().float().norm().item() for p in (w_small, w_large, w_stack, w_rank1)}
     with torch.no_grad():
         w_stack.mul_(2.0)

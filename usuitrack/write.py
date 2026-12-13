@@ -1,7 +1,7 @@
 """SPEC step 5 on CUDA: a block's weight write in two Triton passes, through a
 table of weight pointers, so nothing is stacked or copied back (SPEC "Blocks").
 
-The measure pass reads `W` for `||W||^2` and, under norm bounds, `<W, L>` and
+The measure pass reads `W` for `||W||^2` and, under `max_norm`, `<W, L>` and
 `||L||^2` per tile, `L` the lift; the write pass reads and writes `W` once.
 Both form `L = rows cols^T` in registers from the rank-sized factors, using native
 bf16/fp16 Tensor Core dots (fp32 accumulate) on low-precision weights and TF32 on fp32.
@@ -86,9 +86,9 @@ def _write_pass(pointers, rows, cols, alpha, sigma, seed, partials, M, N, R,
 
 
 def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Tensor, frames: Tensor | None,
-                lr: float, fixed_scale: float | None, bounds: tuple) -> Tensor:
-    """Writes `W <- W - scale lift(O)` into each of `params`, its norm clamped into `bounds`, and
-    rounded once; returns each member's scale, `[b]`. `frames` `None` is the full space, `O` itself oriented back."""
+                lr: float, max_norm: float | None) -> Tensor:
+    """Writes `W <- W - scale lift(O)` into each of `params`, capping the norm at `max_norm` when set,
+    and rounds once; returns each member's scale, `[b]`. `frames` `None` is the full space, `O` itself oriented back."""
 
     if not all(param.is_contiguous() for param in params):
         raise ValueError("UsuiTrack: the CUDA weight write needs contiguous weights")
@@ -112,24 +112,21 @@ def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Te
                  col_b=cols.stride(0), col_n=cols.stride(1), col_r=cols.stride(2))
     kind = dict(DTYPE=_TL_DTYPES[params[0].dtype], TILE=TILE, RANK_CHUNK=RANK_CHUNK, GROUP_M=GROUP_M,
                 NATIVE_DOT=native_dot, FULL=frames is None, STOCHASTIC=params[0].dtype is torch.bfloat16)
-    bounded = bounds != (None, None)
+    bounded = max_norm is not None
     with torch.cuda.device(direction.device):
-        if fixed_scale is None or bounded:
-            partials = torch.empty(count, num_tiles, 3, device=direction.device, dtype=torch.float32) if bounded else torch.empty(count, num_tiles, device=direction.device, dtype=torch.float32)
-            _write_pass[grid](pointers, rows, cols, partials, partials, partials, partials, **shape, **kind, WRITE=False, LIFT=bounded, num_warps=4, num_stages=3)
-            if bounded:
-                weight_sq, cross, lift_sq = partials.sum(dim=1).unbind(-1)
-            else:
-                weight_sq = partials.sum(dim=1)
-        scale = lr * weight_sq.sqrt() if fixed_scale is None else torch.full((count,), fixed_scale, device=direction.device)
-        alpha = torch.ones_like(scale)
-        sigma = scale
+        partials = torch.empty(count, num_tiles, 3, device=direction.device, dtype=torch.float32) if bounded else torch.empty(count, num_tiles, device=direction.device, dtype=torch.float32)
+        _write_pass[grid](pointers, rows, cols, partials, partials, partials, partials, **shape, **kind, WRITE=False, LIFT=bounded, num_warps=4, num_stages=3)
         if bounded:
-            # ||W - s L||^2 from the partials: the clamp's factor without a pass over the result.
-            # A zero write has no direction to lift along and stays zero.
+            weight_sq, cross, lift_sq = partials.sum(dim=1).unbind(-1)
+            scale = torch.full((count,), lr * max_norm, device=direction.device)
+            # ||W - s L||^2 from the partials: the upper-cap factor without a pass over the result.
             norm = (weight_sq - 2.0 * scale * cross + scale * scale * lift_sq).clamp_min(0.0).sqrt()
-            factor = norm.clamp(*bounds) / norm.clamp_min(1e-12)
-            alpha, sigma = alpha * factor, sigma * factor
+            factor = norm.clamp(max=max_norm) / norm.clamp_min(1e-12)
+            alpha, sigma = factor, scale * factor
+        else:
+            weight_sq = partials.sum(dim=1)
+            scale = lr * weight_sq.sqrt()
+            alpha, sigma = torch.ones_like(scale), scale
         seed = torch.randint(0, 2**31 - 1, (1,), device=direction.device, dtype=torch.int32)
         _write_pass[grid](pointers, rows, cols, alpha, sigma, seed, seed, **shape, **kind, WRITE=True, LIFT=True, num_warps=4, num_stages=3)
     return scale

@@ -25,10 +25,6 @@ from .stochastic import round_into
 TRACKER_ETA = 0.07
 TRACKER_ETA_MAX = 0.30
 
-# How a param group sizes its write (SPEC step 5): against the weight's norm, or
-# by the matrix's shape alone.
-STEP_RULES = ("trust", "fixed")
-
 # A block's transient cap (SPEC "Blocks"): same-shaped matrices step together
 # until their batched work would pass it.
 BLOCK_BYTES = 256 * 2**20
@@ -135,18 +131,18 @@ class UsuiTrack(Optimizer):
     `G`, multiple micro-batch backwards accumulate into the pending rank-sized
     buffers identically to summing `G`.
 
-    A param group's `step_rule` is `"trust"` (default): `lr` is the relative
-    step, against `||W||`. `"fixed"` sizes the step by the matrix's shape
-    instead, so a zero-initialized matrix moves (SPEC step 5); a zero matrix under
-    `"trust"` would never move and is refused.
+    A param group's `max_norm` is `None` (default, fine-tuning) or a positive
+    Frobenius ceiling `R` per `[m, n]` matrix (per slice for a 3D `[k, m, n]`
+    stack, pretraining). When `max_norm` is `None`, each matrix steps by
+    `lr * ||W||_F` (`lr` radians of its current norm) unbounded; a zero matrix
+    would never move and is refused. When `max_norm` is set, each matrix steps
+    by `lr * max_norm` (`lr` radians of the target ceiling, moving zero-init
+    matrices cleanly and transitioning smoothly into `lr * ||W||_F` at the
+    ceiling) and is radially capped at `||W||_F <= max_norm` after each write
+    (SPEC step 5).
 
     Each tracked matrix draws a random orthonormal frame on its device when its
     group is added, so place the model first (SPEC "Frame initialization").
-
-    A param group's `norm_bounds` is `(low, high)`, absolute Frobenius norms
-    for each `[m, n]` matrix (per slice for a 3D `[k, m, n]` stack), either side
-    `None` for open; the default `(None, None)` bounds nothing. After each write
-    the norm is clamped into the bounds; `low == high` pins it (SPEC step 5).
     """
 
     def __init__(
@@ -156,6 +152,7 @@ class UsuiTrack(Optimizer):
         beta: float = 0.95,
         rank_fraction: float = 0.05,
         side: str = "right",
+        max_norm: float | None = None,
         release_matrix_grads: bool = False,
         diagnostics: bool = False,
     ) -> None:
@@ -165,12 +162,14 @@ class UsuiTrack(Optimizer):
             raise ValueError(f"beta must be in [0, 1), got {beta}")
         if rank_fraction <= 0:
             raise ValueError(f"rank_fraction must be positive, got {rank_fraction}")
+        if not _valid_max_norm(max_norm):
+            raise ValueError(f"max_norm must be a positive finite float or None, got {max_norm!r}")
         self.release_matrix_grads = release_matrix_grads
         self.diagnostics: Diagnostics | None = Diagnostics() if diagnostics else None
         self._pending: dict[Tensor, Prepared] = {}
         self._group_of: dict[Tensor, dict] = {}
         self._block_of: dict[Tensor, tuple[Block, int, int]] = {}
-        self._bounds: list | None = None
+        self._max_norms: list[float | None] | None = None
         self._frame_generators: dict[torch.device, torch.Generator] = {}
         owner = weakref.ref(self)
 
@@ -180,7 +179,7 @@ class UsuiTrack(Optimizer):
                 optimizer._prepare(param)
 
         self._release_hook = release
-        defaults = dict(lr=lr, beta=beta, rank_fraction=rank_fraction, side=side, step_rule="trust", norm_bounds=(None, None))
+        defaults = dict(lr=lr, beta=beta, rank_fraction=rank_fraction, side=side, max_norm=max_norm)
         super().__init__(params, defaults)
         self.register_load_state_dict_post_hook(self._after_load, prepend=True)
 
@@ -196,16 +195,15 @@ class UsuiTrack(Optimizer):
                             for p in group["params"] if p.is_cuda and p.dtype is torch.float64), None)
         if group["side"] not in frame.SIDES:
             problem = f"side {group['side']!r}, not one of {frame.SIDES}"
-        if group["step_rule"] not in STEP_RULES:
-            problem = f"step_rule {group['step_rule']!r}, not one of {STEP_RULES}"
-        if not _valid_bounds(group["norm_bounds"]):
-            problem = f"norm_bounds {group['norm_bounds']!r}, not (low, high) with each positive or None and low <= high"
-        if problem is None and group["step_rule"] == "trust" and _holds_a_zero_matrix(group["params"]):
-            problem = "a zero matrix under step_rule 'trust', which never moves; 'fixed' moves it"
+        if not _valid_max_norm(group["max_norm"]):
+            problem = f"max_norm {group['max_norm']!r}, not a positive finite float or None"
+        if problem is None and group["max_norm"] is None and _holds_a_zero_matrix(group["params"]):
+            problem = "a zero matrix with max_norm=None, which never moves; set max_norm to give it a target radius"
         if problem is not None:
             self.param_groups.pop()
-            raise ValueError(f"UsuiTrack takes 2D matrix (or stacked 3D) parameters with a valid side, step_rule and norm_bounds; got {problem}")
-        group["norm_bounds"] = tuple(group["norm_bounds"])
+            raise ValueError(f"UsuiTrack takes 2D matrix (or stacked 3D) parameters with a valid side and max_norm; got {problem}")
+        if group["max_norm"] is not None:
+            group["max_norm"] = float(group["max_norm"])
         for param in group["params"]:
             self._group_of[param] = group
             if not param.is_meta and not self._is_full(param, group):
@@ -286,17 +284,17 @@ class UsuiTrack(Optimizer):
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
-        self._bounds = [group["norm_bounds"] for group in self.param_groups]
+        self._max_norms = [group["max_norm"] for group in self.param_groups]
         try:
             super().load_state_dict(state_dict)
         finally:
-            self._bounds = None
+            self._max_norms = None
 
     def _after_load(self, _optimizer: Optimizer) -> None:
         self._pending.clear()
-        # `norm_bounds` is configuration, not state: keep the configured bounds on load.
-        for group, bounds in zip(self.param_groups, self._bounds, strict=True):
-            group["norm_bounds"] = bounds
+        # `max_norm` is configuration, not state: keep the configured ceiling on load.
+        for group, max_norm in zip(self.param_groups, self._max_norms, strict=True):
+            group["max_norm"] = max_norm
         # torch rebuilds the group dicts, so re-point the index at the live ones.
         self._group_of = {param: group for group in self.param_groups for param in group["params"]}
         # The loaded state is packed into fresh blocks.
@@ -353,7 +351,7 @@ class UsuiTrack(Optimizer):
         reference_norms: Mapping[Tensor, float] | None = None,
     ) -> dict[str, float]:
         """On-demand weight geometry over all tracked 2D matrices and 3D slices:
-        Frobenius norm, ratio to `norm_bounds` ceiling or `reference_norms`,
+        Frobenius norm, ratio to `max_norm` ceiling or `reference_norms`,
         normalized stable rank, and exact Gram participation ratio (zero step cost)."""
 
         return _weight_reads(self.param_groups, roles=roles, reference_norms=reference_norms)
@@ -482,44 +480,38 @@ class UsuiTrack(Optimizer):
         return moment, (projected_norm > 0).float()
 
     def _write_weights(self, group: dict, block: Block, params: list[Tensor], owners: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
-        """SPEC step 5: `W -= lr size lift(O)` for each member, norm-clamped and rounded once
-        (`O` itself, oriented back, in the full space, `frames` `None`);
+        """SPEC step 5: `W -= lr * radius * lift(O)` for each member (`radius` is `max_norm` when set,
+        else `||W||_F`), capped at `max_norm` and rounded once (`O` itself, oriented back, in the full space);
         on CUDA by the Triton write (`write.py`), elsewhere in eager PyTorch."""
 
         lr = group["lr"]
-        fixed_scale = None
-        if group["step_rule"] == "fixed":
-            # Muon's aspect factor on the stored [out, in] shape, times the polar factor's norm.
-            rows, cols = params[0].shape
-            fixed_scale = lr * math.sqrt(max(1.0, rows / cols) * block.rank)
-        bounds = group["norm_bounds"]
+        max_norm = group["max_norm"]
         if params[0].is_cuda:
             from .write import write_block
 
-            scale = write_block(params, block.pointer_table(params), block.side, direction, frames, lr, fixed_scale, bounds)
+            scale = write_block(params, block.pointer_table(params), block.side, direction, frames, lr, max_norm)
         else:
-            scale = _write_eager(block.side, params, direction, frames, lr, fixed_scale, bounds)
+            scale = _write_eager(block.side, params, direction, frames, lr, max_norm)
         if self.diagnostics is not None:
-            # The lift is an isometry, so `||U|| = ||O|| lr size` without a pass over `W`.
+            # The lift is an isometry, so `||U|| = ||O|| lr radius` without a pass over `W`.
             self.diagnostics.update(owners, torch.linalg.vector_norm(direction, dim=(-2, -1)) * scale)
 
 
 def _write_eager(side: str, params: list[Tensor], direction: Tensor, frames: Tensor | None, lr: float,
-                 fixed_scale: float | None, bounds: tuple) -> Tensor:
+                 max_norm: float | None) -> Tensor:
     """`write_block`'s maths without its kernel: the members are stacked, written, rounded and copied back."""
 
     lift = frame.orient(direction if frames is None else direction @ frames.float().mT, side)
     # One member is written in place; more are stacked, then copied back in one call.
     weights = params[0].unsqueeze(0) if len(params) == 1 else torch.stack(params)
-    if fixed_scale is None:
+    if max_norm is None:
         scale = lr * torch.linalg.vector_norm(weights, dim=(-2, -1), dtype=torch.float32)
     else:
-        scale = torch.full((len(params),), fixed_scale, device=weights.device)
+        scale = torch.full((len(params),), lr * max_norm, device=weights.device)
     written = weights.float() - scale[:, None, None] * lift
-    if bounds != (None, None):
-        # A zero write has no direction to lift along and stays zero.
+    if max_norm is not None:
         norm = torch.linalg.vector_norm(written, dim=(-2, -1), keepdim=True)
-        written = written * (norm.clamp(*bounds) / norm.clamp_min(1e-12))
+        written = written * (norm.clamp(max=max_norm) / norm.clamp_min(1e-12))
     round_into(weights, written)
     if len(params) > 1:
         torch._foreach_copy_(params, list(weights.unbind(0)))
@@ -590,10 +582,5 @@ def _holds_a_zero_matrix(params: list[Tensor]) -> bool:
                for members in by_device.values())
 
 
-def _valid_bounds(bounds) -> bool:
-    if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
-        return False
-    low, high = bounds
-    if any(side is not None and not (isinstance(side, (int, float)) and not isinstance(side, bool) and side > 0) for side in bounds):
-        return False
-    return low is None or high is None or low <= high
+def _valid_max_norm(value) -> bool:
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0)

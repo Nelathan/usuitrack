@@ -413,7 +413,7 @@ def test_a_zero_initialized_output_trains_from_random_frames():
     model = torch.nn.Sequential(torch.nn.Linear(IN, HIDDEN, bias=False), torch.nn.GELU(), torch.nn.Linear(HIDDEN, IN, bias=False))
     torch.nn.init.zeros_(model[2].weight)
     first, last = model[0].weight, model[2].weight
-    groups = [{"params": [first]}, {"params": [last], "step_rule": "fixed"}]
+    groups = [{"params": [first]}, {"params": [last], "max_norm": math.sqrt(IN)}]
     optimizer = UsuiTrack(groups, lr=1e-2, rank_fraction=0.1)
     Molegrad(model, optimizer)
     frame_before, first_before = optimizer.state[first]["frame"].clone(), first.detach().clone()
