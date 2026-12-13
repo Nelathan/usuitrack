@@ -11,50 +11,15 @@ run yet; each "how to settle" is a proposal, not an agreed arm.
 
 ---
 
-## Group N. Weight norm
+## Group N. Weight norm — CLOSED (2026-12-13)
 
-Closed (2026-12-11): MuonGS (`arXiv:2610.37647`) does not replace `norm_bounds`
-(`docs/archive/step-and-norm.md`, "MuonGS does not replace `norm_bounds`"); keep
-`norm_bounds`. **2026-12-13 update (N1/N3):** `target_rad` (`ΔW = -θ · R_target · O_t`,
-`R_target = sqrt(fan_out)`) beat `"fixed"` on both `genome_train` `v2` (eliminating
-the `4×` `kv` vs `q/o` mismatch, clean bowl at `θ = 0.006 rad`, `-0.0036` NLL) and
-`belief_train` rank-invariance across `r = 32/64/256` (identical `nr` curves,
-`-33%` gap at `full`; `FACTS.md`). Open: whether to replace `"fixed"`'s
-`sqrt(max(1, m/n) * r)` with `target_rad` in `usuitrack/`.
-
-### N1. Can the step force an ideal weight norm?
-
-The step is relative to `||W||` (SPEC step 8), so a zero matrix would never move (a trust group refuses one)
-and a small-norm init moves slowly in absolute terms, however much its gradient
-says. Fine-tuning starts from trained norms; pretraining inits are non-zero but
-far from the final norm. The user's question: since the design favours geometry,
-can it target a norm rather than inherit one -- size the step against an ideal
-`||W||` for the shape, or move the norm toward it explicitly? Open: what "ideal"
-means (an init-scale rule, a measured trained-model norm per role), and whether
-that is the optimizer's job at all. How to settle: a small model trained from
-scratch, where the init is a free variable.
-State: a group's `step_rule="fixed"` moves a zero matrix, and `norm_bounds`
-clamps the norm into absolute bounds the caller states per group (SPEC step 8), so
-a target norm is a bound; nanodit pretrains under a ceiling. Open still: the fixed
-rule's lr against the trust rule's, and which norm per role to state.
-
-### N2. Rising weight norms
-
-Weight norms rise over runs; a step at a fixed fraction of `||W||` compounds
-when it correlates with `W`, so the rise may be N1's issue seen from the other
-end. Weight decay is not the remedy for a Muon-type step (`UsuiTrack` dropped
-`weight_decay` in favor of `norm_bounds`). How to settle: measure `||W||` per
-role over a standard Olmicro/LFM arm first (cheap, a lab read).
-
-### N3. A per-matrix angular rate, as a generalization of the trust step
-
-Under the trust rule every matrix turns by about `lr` per step, whatever its
-shape or radius. The generalization: an angle `lr * f(shape, ||W||)` per
-matrix, giving more movement to the matrices that carry a large step well. The
-`fixed` rule is one such `f`, `sqrt(max(1, m/n) r) / ||W||`, picked by shape
-rather than by what a matrix tolerates. *Hypothesis:* a principled `f` exists
-(from dimensions and the radius a norm bound holds). An optional feature, not a
-default; nothing is planned until an `f` with a reason behind it is written down.
+Closed into `docs/archive/step-and-norm.md`: MuonGS does not replace hard
+ceilings (2026-12-11), and `max_norm: float | None = None` replaces both
+`step_rule` (`trust`/`fixed`) and `norm_bounds` (2026-12-13, `e4c0537`). Fine-tuning
+uses `max_norm=None` (`lr · ||W||_F`, unbounded; drift `< 0.3%`); pretraining
+uses `max_norm=sqrt(fan_out)` (`lr · R`, radially capped at `R`). Only open if
+we ever test `8×` Chinchilla overtraining horizons where slow ceiling growth
+might matter.
 
 ---
 
@@ -141,16 +106,6 @@ is dropped; chapter 4, the write in the last backward, is next, its seam shaped 
 and now runs `side="right"` everywhere with per-role `norm_ratio`/`stable_rank`/`step_norm`
 reads via `SplitOptimizer.weight_reads()` (Runs 30–32, `FACTS.md`). Open only if
 a controlled A/B against residual-facing side exceptions is ever wanted.
-
----
-
-## Group P. Polar & Aurora
-
-Closed (2026-12-12): nGPT v4 per-vector ALR, horizon-bound schedules (`log15`/`msqrt` vs WSD for extendable pretraining), and `k=1.0` mean-anchored bounded Aurora (`docs/archive/step-and-norm.md`).
-
-### Bounded Aurora (`D_ii = 1 / max(a_i, ...)`)
-
-Measured across all three lanes (`FACTS.md`): `no_aurora` loses `+0.0035` NLL on `genome_train` `v2` (`3.7599` vs `3.7564`); `k=1.0` regresses both `olmicro-275m` (`+0.0025/+0.0087`) and `genome_train` `v2` (`+0.0017`, `3.7581`) by unbalancing `54–65%` of active rows; `k=0.5` has zero regressions (`-0.0005` on `elsa`, `-0.0010/-0.0017` vs same-day `olmicro` within drift floor, plateau `-0.0013..-0.0023` and `0.0000` final tie `3.7564` on `genome_train` `v2`). Ready to decide: close in favor of shipped hard Aurora (`k=0.0`, simplest) or keep `k=0.5` as a candidate.
 
 ---
 

@@ -187,29 +187,30 @@ out = mole.grouped_linear(tokens, moe.expert_weight, group_offsets)
   - `275M–350M` LLMs: `1e-4` to `4e-4`
   - `2B` image DiT (batch 8): `~1.3e-5`
 
-### Fine-tuning (`trust`) vs. Pretraining & zero-init (`fixed` + `norm_bounds`)
+### Fine-tuning (`max_norm=None`) vs. Pretraining & zero-init (`max_norm=R`)
 
-- **Fine-tuning (`step_rule="trust"`, default):** Scales every step against
-  `||W||_F`. Pretrained models often span a wide weight-RMS range across roles
-  (e.g. `5–7×` between output projections and modulation layers), so scaling by
-  `||W||_F` lets a single fleet `lr` step every module proportionally. Requires
-  nonzero initial weights; leave `norm_bounds=(None, None)` unless you observe
-  unwanted norm drift.
-- **Pretraining and zero-initialized layers (`step_rule="fixed"` +
-  `norm_bounds`):** Scales every step by matrix shape
-  (`lr * sqrt(max(1, m/n) * r)`), giving every active singular value Muon's
-  spectral step and moving zero-initialized layers from step 1. Typical
-  pretraining LRs sit around `5e-3`–`3e-2` with warmup, a stable plateau, and
+Every matrix steps by `lr` radians of its Frobenius radius — no separate step
+rule or weight decay:
+
+- **Fine-tuning (`max_norm=None`, default):** Scales every step against
+  `||W||_F` (`lr · ||W||_F`) with no norm cap. Pretrained models often span a
+  wide weight-RMS range across roles (e.g. `5–8×` between output projections and
+  modulation layers), so scaling by `||W||_F` lets a single fleet `lr` step
+  every module proportionally with zero extra state or clamp overhead. Requires
+  nonzero initial weights.
+- **Pretraining and zero-initialized layers (`max_norm=R`):** Scales every step
+  against the target ceiling `R` (`lr · R`) and radially caps each `[m, n]`
+  matrix (or 3D slice) at `||W||_F ≤ R` after every write. Zero-initialized
+  layers move from step 1, every shape and rank grows toward `R` in lockstep
+  without retuning `lr` across `rank_fraction`, and once `||W||_F = R` the step
+  becomes `lr` rad on the sphere of radius `R`. Typical pretraining LRs sit
+  around `4e-3`–`8e-3` rad (`~0.23°–0.46°`) with warmup, a stable plateau, and
   linear or cosine cooldown.
   - **Initialization:** Initialize main trunk matrices at `1 / sqrt(fan_in)`
-    (expected Frobenius norm `sqrt(fan_out)`) so they start isotropic rather
-    than deforming their spectrum while climbing from zero; reserve zero-init
-    for identity-start residual gates or modulation outputs (such as
-    `adaLN-zero`).
-  - **Norm control:** `norm_bounds=(low, high)` radially clamps each `[m, n]`
-    matrix (or 3D slice) after every write, preventing linear norm runaway
-    without weight decay and capping un-normed writers/gates. Group by
-    `fan_out` with ceiling `sqrt(fan_out)`:
+    (expected Frobenius norm `sqrt(fan_out)`) so they start isotropic; reserve
+    zero-init for identity-start residual writers or modulation gates (such as
+    `o_proj`, `down_proj`, `adaLN-zero`).
+  - **Grouping by `fan_out`:** Set `max_norm = math.sqrt(fan_out)` per group:
 
 ```python
 import math
@@ -221,14 +222,14 @@ for p in matrix_params:
     by_fan_out[p.shape[-2]].append(p)
 
 groups = [
-    {"params": ps, "step_rule": "fixed", "norm_bounds": (None, math.sqrt(fan_out))}
+    {"params": ps, "max_norm": math.sqrt(fan_out)}
     for fan_out, ps in by_fan_out.items()
 ]
-matrix_opt = UsuiTrack(groups, lr=1e-2)
+matrix_opt = UsuiTrack(groups, lr=6e-3)
 ```
 
-Groups choose `step_rule`, `side`, `lr`, and `norm_bounds` independently, so one
-optimizer can mix `"trust"` weights and `"fixed"` zero-init layers.
+Groups choose `max_norm`, `side`, and `lr` independently, so one optimizer can
+mix unbounded fine-tune weights and bounded zero-init layers.
 
 ### Diagnostics and weight geometry
 
@@ -250,12 +251,11 @@ Top-level exports: `UsuiTrack`, `Molegrad`, `StackedLinear`, `GroupedLinear`,
 
 | `UsuiTrack` argument / group key | default | purpose |
 |---|---|---|
-| `lr` | `4e-5` | Relative step `||dW||/||W||` (`"trust"`) or absolute scale (`"fixed"`). |
+| `lr` | `4e-5` | Angular step in radians against `||W||_F` (`max_norm=None`) or `max_norm`. |
 | `beta` | `0.95` | Projected gradient EMA decay. |
 | `rank_fraction` | `0.05` | Subspace rank fraction (`round(c * sqrt(mn) / 32) * 32`, min `32`). |
 | `side` | `"right"` | Tracked axis: `"right"` (input), `"left"` (output), or `"auto"` (shorter). |
-| `step_rule` *(group key)* | `"trust"` | `"trust"` (scale by `||W||_F`) or `"fixed"` (scale by shape). |
-| `norm_bounds` *(group key)* | `(None, None)` | Optional `(low, high)` radial Frobenius norm clamp per matrix/slice. |
+| `max_norm` | `None` | Optional radial Frobenius ceiling `R` per matrix/slice; also sets step radius `lr · R`. |
 | `release_matrix_grads` | `False` | Free each `param.grad` in backward hooks when using the `G` path. |
 | `diagnostics` | `False` | Enable on-device per-step reads drained by `pop_diagnostics()`. |
 
