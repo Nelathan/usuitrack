@@ -176,6 +176,36 @@ Follow-up formula probes on shipped `969900d` (2026-12-09, `outputs/stage2_anato
 - **Hard `polar(H)` beats Tikhonov bounded singular values** $F_\lambda(H) = H(H^\top H + \lambda^2 \sigma_{\text{rms}}^2 I)^{-1/2}$ everywhere. `H` is heavy-tailed (`max / p50 ≈ 40–250×`), yet all four singular-value quartiles carry positive next-step forward signal (`1.25–59×` random energy on `275M` plateau). Even gentle $\lambda = 0.15$ starved ~85% of planes during startup (`275M @50: 2.5372 vs 2.5246`, `@500: 2.3039 vs 2.3022`) and degraded noisy `elsa bs=16` monotonically (`0.1675 → 0.1713 → 0.1738`), even with plateau RMS speed matched.
 - **Flooring `eta_t` at `0.07` (`min=0.07`) is unnecessary.** Across all 80 tracked `275M` matrices on plateau, `eta_t` stays tightly in `[0.062, 0.076]` (`p50 = 0.068–0.070`); flooring tied `shipped` to 4 decimals on `275M` (`2.3022` vs `2.3022`) and `elsa bs=16` (`0.1675`), and slightly trailed on `elsa bs=256` (`0.0180` vs `0.0178`).
 
+### nGPT v4 schedules (`log15` / `1 - sqrt(r)`) and bounded Aurora (`D_ii = 1 / max(a_i, k mean(a))`) (2026-12-12)
+
+Evaluated `arXiv:2608.01284v4` (*Training nGPT*, Dec 2026) schedules (`log15` with `rho=0.15`, Tencent HY `1 - sqrt(r)` `msqrt`) against WSD, and bounded Aurora row balancing (`D_ii = 1 / max(a_i, k * mean(a))`) against shipped hard Aurora (`k=0`).
+
+**`elsa` 12L mixture pretraining (5k steps, `d=256`, `rf=0.05`, `bs=256`, `warmup=250`, bf16, seed 1, `outputs/probe_elsa_5k_alr_aurora.log`):**
+
+| arm | `sched` | `usui_lr` | `k` | `gap @5k` | `b6` | `b12` | `fc12` | `pr12` | `nr` | `sr` | `part` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `wsd_003` | `wsd` | `0.030` | `0.0` | 0.0107 | 0.353 | 0.896 | 0.944 | 34.6 | 1.000 | 0.122 | 0.256 |
+| `log15_same` | `log15` | `0.030` | `0.0` | **0.0069** | **0.406** | 0.890 | 0.950 | **25.8** | 0.988 | 0.120 | **0.263** |
+| `log15_mid` | `log15` | `0.050` | `0.0` | 0.0073 | 0.404 | 0.901 | **0.952** | 26.1 | 1.000 | 0.120 | 0.259 |
+| `log15_auc` | `log15` | `0.075` | `0.0` | 0.0074 | 0.364 | 0.903 | 0.950 | 30.9 | 1.000 | 0.122 | 0.259 |
+| `msqrt_auc` | `msqrt` | `0.077` | `0.0` | 0.0075 | 0.377 | **0.904** | 0.951 | 33.1 | 1.000 | 0.122 | 0.262 |
+| `aurora_k05` | `wsd` | `0.030` | `0.5` | 0.0102 | 0.362 | 0.897 | 0.946 | 31.2 | 1.000 | 0.119 | 0.253 |
+| `aurora_k10` | `wsd` | `0.030` | `1.0` | 0.0100 | 0.355 | 0.896 | 0.945 | 29.7 | 1.000 | 0.118 | 0.252 |
+
+**`olmicro-275m-base` packed 1k WSD/schedule/Aurora sweep (`beta=0.95`, `rf=0.05`, Molegrad ON, seed 1, init target `2.8647` / source `2.7736`, `outputs/olmicro275_alr_*_s1.log`):**
+
+| arm | `lr` | `k` | **final target @1k** | **source `Δ`** | `norm_ratio` | `sr` | `part` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `wsd-4e4` | `4e-4` | `0.0` | 2.2603 | `+0.2213` | 1.00290 | 0.10724 | 0.42487 |
+| `log15-4e4` | `4e-4` | `0.0` | 2.2780 | `+0.1582` | 1.00082 | — | — |
+| `log15-8e4` | `8e-4` | `0.0` | 2.2626 | `+0.2100` | 1.00255 | 0.10723 | 0.42471 |
+| **`msqrt-8e4`** | `8e-4` | `0.0` | **2.2610** | **`+0.2068`** | **1.00239** | 0.10721 | 0.42463 |
+| `aurora-k05` | `4e-4` | `0.5` | **2.2593** | `+0.2196` | 1.00290 | 0.10725 | 0.42490 |
+| `aurora-k10` | `4e-4` | `1.0` | 2.2628 | `+0.2300` | 1.00288 | 0.10727 | 0.42494 |
+
+- **Moment row-norm tails explain why `k=1.0` fails on real LLMs:** On `olmicro-275m`, MLP `(20, 5120, 96)` and linear-attn/QKV `(24, 1024, 32)` / `(16, 2048, 64)` moments have `28.7–53.4×` outlier rows early (`12.7–20.0×` at step 500) and `25–45%` of rows `< 0.5× mean`; those outliers drag `mean(a)` above ~65% of normal rows, turning `k=1.0` Aurora off across the active body (`+0.0025` target, `+0.0087` source vs `wsd-4e4`). `k=0.5` beats today's `wsd-4e4` cleanly across checkpoints (`-0.0010` target, `-0.0017` source) but overlaps the earlier shipped `follow_eta` run (`2.2590 / +0.2223`) within single-seed noise; `polar.py` stays untouched.
+- **Schedules:** `log15` and `1 - sqrt(r)` beat WSD on fixed-horizon 5k `elsa` (`-35%` gap, `-8.8` `pr12`) and `msqrt-8e4` strictly Pareto-dominated `log15-8e4` on `olmicro-275m` (`2.2610 / +0.2068`, matching WSD target with `-0.0145` less source drift), but both bake the total horizon `T` into the curve and cannot extend cleanly from a stable checkpoint (`40k → 200k`), so WSD stays the default for extendable pretraining.
+
 ---
 
 ## Kernel & step performance (V2 & fast-step)
