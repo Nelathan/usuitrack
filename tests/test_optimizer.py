@@ -1141,6 +1141,49 @@ def test_stacked_3d_partial_block_and_invalid_shapes():
     # Full-space matrices have no tracked frame and do not publish grad_capture.
     drained = opt.pop_diagnostics()
     assert "grad_capture" not in drained and "relative_step" in drained
+    with pytest.raises(ValueError, match="float64"):
+        UsuiTrack([torch.nn.Parameter(torch.randn(32, 32, dtype=torch.float64))])
     if torch.cuda.is_available():
         with pytest.raises(ValueError, match="float64"):
             UsuiTrack([torch.nn.Parameter(torch.randn(32, 32, device="cuda", dtype=torch.float64))])
+
+
+def test_hyperparameter_validation_catches_nonfinite_and_per_group_overrides():
+    w = torch.nn.Parameter(torch.randn(32, 32))
+    for bad in (dict(lr=float("nan")), dict(lr=float("inf")), dict(beta=float("nan")), dict(rank_fraction=float("inf"))):
+        with pytest.raises(ValueError):
+            UsuiTrack([w], **bad)
+    for bad_group in (
+        {"params": [w], "lr": 0.0},
+        {"params": [w], "lr": float("nan")},
+        {"params": [w], "beta": 1.0},
+        {"params": [w], "rank_fraction": 0.0},
+    ):
+        with pytest.raises(ValueError):
+            UsuiTrack([bad_group])
+
+
+def test_load_state_dict_rejects_full_space_checkpoint_for_tracked_matrix():
+    w = torch.nn.Parameter(torch.randn(128, 128))
+    full = UsuiTrack([w], lr=1e-3, rank_fraction=1.0)
+    w.grad = torch.randn_like(w)
+    full.step()
+    checkpoint = full.state_dict()
+    checkpoint["param_groups"][0]["rank_fraction"] = 0.05
+    tracked = UsuiTrack([w], lr=1e-3, rank_fraction=0.05)
+    with pytest.raises(ValueError, match="full-space moment"):
+        tracked.load_state_dict(checkpoint)
+
+
+def test_step_under_non_fp32_default_dtype_keeps_fp32_scales():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    prev = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        w = torch.nn.Parameter(torch.randn(128, 128, device=device, dtype=torch.bfloat16))
+        opt = UsuiTrack([w], lr=1e-3, max_norm=12.0, rank_fraction=0.25)
+        w.grad = torch.randn_like(w)
+        opt.step()
+        assert torch.isfinite(w).all()
+    finally:
+        torch.set_default_dtype(prev)

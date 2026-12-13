@@ -118,7 +118,7 @@ def write_block(params: list[Tensor], pointers: Tensor, side: str, direction: Te
         _write_pass[grid](pointers, rows, cols, partials, partials, partials, partials, **shape, **kind, WRITE=False, LIFT=bounded, num_warps=4, num_stages=3)
         if bounded:
             weight_sq, cross, lift_sq = partials.sum(dim=1).unbind(-1)
-            scale = torch.full((count,), lr * max_norm, device=direction.device)
+            scale = torch.full((count,), lr * max_norm, device=direction.device, dtype=torch.float32)
             # ||W - s L||^2 from the partials: the upper-cap factor without a pass over the result.
             norm = (weight_sq - 2.0 * scale * cross + scale * scale * lift_sq).clamp_min(0.0).sqrt()
             factor = norm.clamp(max=max_norm) / norm.clamp_min(1e-12)

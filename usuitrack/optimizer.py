@@ -28,7 +28,7 @@ TRACKER_ETA_MAX = 0.30
 # A block's transient cap (SPEC "Blocks"): same-shaped matrices step together
 # until their batched work would pass it.
 BLOCK_BYTES = 256 * 2**20
-# The CUDA write launches one grid row per member, and a grid's third axis holds 65535.
+# The CUDA write and Gram kernels launch members on grid axis 1, whose CUDA limit is 65535.
 BLOCK_MEMBERS = 65535
 
 
@@ -41,7 +41,7 @@ class Prepared:
     aim: Tensor | None
     """The persistence action `G^T M` `[d, r]`, fp32; `None` in the full space."""
     raw_norm: Tensor
-    """`||G||_F` before sanitizing when `exact_raw_norm`, else a non-finite sentinel, fp32."""
+    """`||G||_F` before sanitizing when `exact_raw_norm`, else a pre-sanitized norm (finite iff the stream was finite), fp32."""
     exact_raw_norm: bool = True
     """`True` when `raw_norm` is exact `||G||_F` (single-backward `G` path), enabling `grad_capture`."""
 
@@ -156,12 +156,12 @@ class UsuiTrack(Optimizer):
         release_matrix_grads: bool = False,
         diagnostics: bool = False,
     ) -> None:
-        if lr <= 0:
-            raise ValueError(f"lr must be positive, got {lr}")
-        if not 0 <= beta < 1:
-            raise ValueError(f"beta must be in [0, 1), got {beta}")
-        if rank_fraction <= 0:
-            raise ValueError(f"rank_fraction must be positive, got {rank_fraction}")
+        if not (math.isfinite(lr) and lr > 0):
+            raise ValueError(f"lr must be positive and finite, got {lr}")
+        if not (math.isfinite(beta) and 0 <= beta < 1):
+            raise ValueError(f"beta must be finite and in [0, 1), got {beta}")
+        if not (math.isfinite(rank_fraction) and rank_fraction > 0):
+            raise ValueError(f"rank_fraction must be positive and finite, got {rank_fraction}")
         if not _valid_max_norm(max_norm):
             raise ValueError(f"max_norm must be a positive finite float or None, got {max_norm!r}")
         self.release_matrix_grads = release_matrix_grads
@@ -191,11 +191,17 @@ class UsuiTrack(Optimizer):
             problem = next((f"3D stack of {p.shape[0]} matrices, above CUDA grid limit {BLOCK_MEMBERS}"
                             for p in group["params"] if p.ndim == 3 and p.shape[0] > BLOCK_MEMBERS), None)
         if problem is None:
-            problem = next(("float64 on CUDA, which the CUDA write kernel does not support"
-                            for p in group["params"] if p.is_cuda and p.dtype is torch.float64), None)
-        if group["side"] not in frame.SIDES:
+            problem = next(("float64, which UsuiTrack does not support"
+                            for p in group["params"] if p.dtype is torch.float64), None)
+        if problem is None and not (math.isfinite(group["lr"]) and group["lr"] > 0):
+            problem = f"lr {group['lr']!r}, not positive and finite"
+        if problem is None and not (math.isfinite(group["beta"]) and 0 <= group["beta"] < 1):
+            problem = f"beta {group['beta']!r}, not finite and in [0, 1)"
+        if problem is None and not (math.isfinite(group["rank_fraction"]) and group["rank_fraction"] > 0):
+            problem = f"rank_fraction {group['rank_fraction']!r}, not positive and finite"
+        if problem is None and group["side"] not in frame.SIDES:
             problem = f"side {group['side']!r}, not one of {frame.SIDES}"
-        if not _valid_max_norm(group["max_norm"]):
+        if problem is None and not _valid_max_norm(group["max_norm"]):
             problem = f"max_norm {group['max_norm']!r}, not a positive finite float or None"
         if problem is None and group["max_norm"] is None and _holds_a_zero_matrix(group["params"]):
             problem = "a zero matrix with max_norm=None, which never moves; set max_norm to give it a target radius"
@@ -307,6 +313,8 @@ class UsuiTrack(Optimizer):
                 if "frame" in loaded and self._is_full(param, group):
                     # Its moment is in the tracked frame's coordinates, not the full space's.
                     raise ValueError(f"UsuiTrack: the checkpoint tracks a frame for a {tuple(param.shape)} matrix that now steps in its full space; this optimizer is left half-loaded")
+                if "frame" not in loaded and not self._is_full(param, group):
+                    raise ValueError(f"UsuiTrack: the checkpoint has a full-space moment for a {tuple(param.shape)} matrix that is now subspace-tracked; this optimizer is left half-loaded")
                 if "frame" in loaded:
                     self._hold_frame(param, loaded["frame"])
                     if "ema_weight" in loaded:
@@ -507,7 +515,7 @@ def _write_eager(side: str, params: list[Tensor], direction: Tensor, frames: Ten
     if max_norm is None:
         scale = lr * torch.linalg.vector_norm(weights, dim=(-2, -1), dtype=torch.float32)
     else:
-        scale = torch.full((len(params),), lr * max_norm, device=weights.device)
+        scale = torch.full((len(params),), lr * max_norm, device=weights.device, dtype=torch.float32)
     written = weights.float() - scale[:, None, None] * lift
     if max_norm is not None:
         norm = torch.linalg.vector_norm(written, dim=(-2, -1), keepdim=True)
@@ -563,8 +571,8 @@ def _chunk_entries(entries: list[tuple[int, int, Prepared]], limit: int) -> list
 
 def _work_bytes(param: Tensor, rank: int) -> int:
     """A matrix slice's share of its block's transient: about four fp32 copies of its moment and
-    frame, and off CUDA the eager write's stacked weight and its four fp32 temporaries (the
-    lift, the decayed copy, the scaled lift, the result); the CUDA write holds none."""
+    frame, and off CUDA the eager write's stacked weight and its fp32 temporaries (the lift,
+    scaled lift, and result); the CUDA write holds none."""
 
     rows, cols = _matrix_shape(param)
     write = 0 if param.is_cuda else (param.element_size() + 16) * rows * cols

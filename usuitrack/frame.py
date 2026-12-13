@@ -119,6 +119,8 @@ class Moved(NamedTuple):
     stored, which the moment is carried by (SPEC step 7)."""
     aim_orthogonal_share: Tensor
     """`||H||_F / ||A||_F` (`sin(phi)`) in `[0, 1]`, `0` when `A = 0`."""
+    overlap: Tensor
+    """`[r, r]`, fp32: raw `Q^T Q_+` overlap before retraction (reused by diagnostics)."""
 
 
 def _addmm(base: Tensor, left: Tensor, right: Tensor, *, alpha: float = 1.0) -> Tensor:
@@ -175,8 +177,10 @@ def follow(stored: Tensor, aim: Tensor, eta: float | Tensor = 0.07) -> Moved:
         cos_eta = torch.where(active, torch.cos(angle), 1.0)
         sin_eta = torch.where(active, torch.sin(angle), 0.0)
     else:
-        cos_eta = torch.where(active, math.cos(eta), 1.0)
-        sin_eta = torch.where(active, math.sin(eta), 0.0)
+        cos_val = torch.tensor(math.cos(eta), device=q.device, dtype=torch.float32)
+        sin_val = torch.tensor(math.sin(eta), device=q.device, dtype=torch.float32)
+        cos_eta = torch.where(active, cos_val, 1.0)
+        sin_eta = torch.where(active, sin_val, 0.0)
 
     # Fuse re-projection and geodesic combination in one in-place BLAS call:
     # T = cos(eta) Q + sin(eta) (U_H - Q (Q^T U_H)) = sin(eta) U_H + Q (cos(eta) I - sin(eta) Q^T U_H).
@@ -194,7 +198,8 @@ def follow(stored: Tensor, aim: Tensor, eta: float | Tensor = 0.07) -> Moved:
         # every update, so there is no sub-ulp step to lose, and stochastic
         # rounding measured sqrt(2) more in-span rotation.
         new = (u_h @ c_t).to(stored.dtype)
-    del u_h, c_t
-    rotation = retract(q.mT @ new.float())
+        del u_h, c_t
+        overlap = q.mT @ new.float()
+    rotation = retract(overlap)
     aim_orthogonal_share = (h_norm / a_norm.clamp_min(1e-30)).squeeze(-1).squeeze(-1)
-    return Moved(new, rotation, aim_orthogonal_share)
+    return Moved(new, rotation, aim_orthogonal_share, overlap)

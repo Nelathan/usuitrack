@@ -131,7 +131,7 @@ def _anchor(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) ->
 class StackedLinear(torch.nn.Module):
     """`num_stacks` independent linear maps over one shared input, stored as a
     single `[num_stacks, out_features, in_features]` 3D weight (e.g. QKV or
-    SwiGLU gate/up). Each slice gets its own frame, polar map, and trust norm
+    SwiGLU gate/up). Each slice gets its own frame, polar map, and step radius
     in `UsuiTrack`, and `Molegrad` projects all slices without forming `G`."""
 
     def __init__(
@@ -211,22 +211,6 @@ class _MoleMixin:
     @property
     def basis(self) -> Tensor:
         return self._binding.basis
-
-    @property
-    def moment(self) -> Tensor:
-        return self._binding.moment
-
-    @property
-    def right(self) -> bool:
-        return self._binding.right
-
-    @property
-    def z(self) -> Tensor:
-        return self._binding.z
-
-    @property
-    def action(self) -> Tensor:
-        return self._binding.action
 
 
 class MoleLinear(_MoleMixin, torch.nn.Linear):
@@ -315,6 +299,10 @@ class Molegrad:
         for param in list(groups):
             group = groups[param]
             shape = param.shape[-2:]
+            # Frozen parameters never receive gradients on the G path, so leave them unwrapped.
+            if not param.requires_grad:
+                groups.pop(param)
+                continue
             # Molegrad is for subspace-tracked matrices only: a full-space matrix always forms `G`,
             # so it stays on standard PyTorch autograd (whether Linear or a stacked 3D parameter).
             if frame.is_full(shape, frame.rank(shape, group["rank_fraction"])):
@@ -426,7 +414,21 @@ class Molegrad:
             self._bind_one(binding)
 
     def _bind_one(self, binding: _Binding) -> None:
-        """The frame and moment live only in optimizer state, which a load replaces."""
+        """The frame, moment, and group settings live in optimizer state, which a load replaces."""
 
-        state = self.optimizer.state[binding.weight]
+        weight = binding.weight
+        state = self.optimizer.state[weight]
+        group = self.optimizer._group_of[weight]
+        shape = weight.shape[-2:]
+        prefix = weight.shape[:-2]
+        rank = frame.rank(shape, group["rank_fraction"])
+        right = frame.resolve_side(shape, group["side"], rank) == "right"
+        length, other = (shape[1], shape[0]) if right else (shape[0], shape[1])
+        z_shape = (*prefix, other, rank)
+        action_shape = (*prefix, length, rank)
+        binding.right = right
+        if binding.z.shape != z_shape:
+            binding.z = _anchor(z_shape, weight.dtype, weight.device)
+        if binding.action.shape != action_shape:
+            binding.action = _anchor(action_shape, torch.float32, weight.device)
         binding.basis, binding.moment = state["frame"], state["moment"]

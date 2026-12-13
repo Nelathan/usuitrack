@@ -31,14 +31,14 @@ def ieee_fp32():
     drives small eigenvalues negative and blows up singular values by >10x
     on ill-conditioned frames or moments.
     """
-    prev = torch.backends.cuda.matmul.allow_tf32
-    if prev:
-        torch.backends.cuda.matmul.allow_tf32 = False
+    prev = torch.backends.cuda.matmul.fp32_precision
+    if prev != "ieee":
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
     try:
         yield
     finally:
-        if prev:
-            torch.backends.cuda.matmul.allow_tf32 = True
+        if prev != "ieee":
+            torch.backends.cuda.matmul.fp32_precision = prev
 
 
 def newton_schulz(matrix: Tensor, schedule: tuple[tuple[float, float, float], ...] = NEWTON_SCHULZ_COEFFICIENTS) -> Tensor:

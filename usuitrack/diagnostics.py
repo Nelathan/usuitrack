@@ -24,10 +24,10 @@ from .frame import Moved
 
 READS = {
     "relative_step": (
-        "||dW|| / ||W|| over all matrices, before rounding. Equals lr when every matrix "
-        "stepped and every moment fills its rank; a matrix whose gradient carries k of r "
-        "planes steps at sqrt(k/r) of lr and pulls the read down. A fixed-rule group steps "
-        "lr sqrt(max(1, m/n) r) in norm whatever its weight, so it reads that over its ||W||."
+        "||dW|| / ||W|| over all matrices, before max_norm capping and rounding. Equals lr when "
+        "max_norm is None (or at the ceiling ||W|| = max_norm) and every moment fills its rank; "
+        "a matrix whose gradient carries k of r planes steps at sqrt(k/r) of lr and pulls the read "
+        "down, and a group growing toward max_norm reads lr * max_norm / ||W||."
     ),
     "grad_capture": (
         "||G Q|| / ||G||: the share of the gradient the tracked frame holds. Reported only on "
@@ -274,8 +274,16 @@ class Diagnostics:
         """Per frame update: the stored frames before, and `Moved` after."""
 
         self.add_each("aim_orthogonal_share", moved.aim_orthogonal_share, params)
-        start, end = before.float(), moved.frame.float()
-        speeds = torch.linalg.vector_norm(end - start @ (start.mT @ end), dim=(-2, -1)) / math.sqrt(end.shape[-1])
+        # Reuses `overlap = Q^T Q_+` already built in `frame.follow`: since `Q` is orthonormal,
+        # `||Q_+ - Q(Q^T Q_+)||_F^2 = ||Q_+||_F^2 - ||Q^T Q_+||_F^2`, avoiding two `[b, d, r]` matmuls.
+        end_sq = torch.linalg.vector_norm(moved.frame, dim=(-2, -1), dtype=torch.float32).square()
+        overlap_sq = moved.overlap.square().sum(dim=(-2, -1))
+        active = moved.aim_orthogonal_share > 1e-5
+        speeds = torch.where(
+            active,
+            (end_sq - overlap_sq).clamp_min(0.0).sqrt() / math.sqrt(moved.frame.shape[-1]),
+            0.0,
+        )
         self.add_each("transport_speed", speeds, params)
 
     def update(self, params: list[Tensor], update_norm: Tensor) -> None:

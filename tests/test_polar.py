@@ -79,14 +79,14 @@ def test_newton_schulz_matches_ieee_fp32_even_when_tf32_is_enabled():
     w = torch.randn(4, 1, 96, device="cuda")
     x = u1 @ w + 3e-4 * torch.randn(4, 5120, 96, device="cuda")
     x = x / x.norm(dim=(-2, -1), keepdim=True)
-    prev = torch.backends.cuda.matmul.allow_tf32
+    prev = torch.backends.cuda.matmul.fp32_precision
     try:
-        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
         expected = polar.newton_schulz(x, frame.FOLLOW_SCHEDULE)
-        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
         actual = polar.newton_schulz(x, frame.FOLLOW_SCHEDULE)
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
         assert torch.linalg.svdvals(actual).max().item() < 1.05
-        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cuda.matmul.fp32_precision == "tf32"
     finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev
+        torch.backends.cuda.matmul.fp32_precision = prev

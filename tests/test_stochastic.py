@@ -211,3 +211,26 @@ def test_a_copied_optimizer_steps():
     twin.grad = torch.randn_like(twin)
     copied.step()
     assert copied.state[twin]["step"] == 2
+
+
+def test_copy_stochastic_validation_and_adamw_edge_guards():
+    with pytest.raises(ValueError, match="float32"):
+        copy_stochastic_(torch.zeros(4, dtype=torch.bfloat16), torch.zeros(4, dtype=torch.bfloat16))
+
+    p = torch.nn.Parameter(torch.randn(16))
+    for bad in (dict(lr=float("nan")), dict(eps=float("inf")), dict(betas=(0.9, 1.0)), dict(weight_decay=float("nan"))):
+        with pytest.raises(ValueError):
+            StochasticAdamW([p], **bad)
+    with pytest.raises(ValueError):
+        StochasticAdamW([{"params": [p], "betas": (0.9, float("nan"))}])
+
+    # Mixed-dtype grad (when grad_dtype allows it) and 0-element tensors fall back cleanly.
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    w = torch.nn.Parameter(torch.ones(16, device=device, dtype=torch.bfloat16))
+    w.grad_dtype = torch.float32
+    empty = torch.nn.Parameter(torch.empty(0, device=device, dtype=torch.bfloat16))
+    opt = StochasticAdamW([w, empty], lr=1e-2)
+    w.grad = torch.full((16,), 0.5, device=device, dtype=torch.float32)
+    empty.grad = torch.empty(0, device=device, dtype=torch.bfloat16)
+    opt.step()
+    assert torch.isfinite(w).all() and (w.float() < 1.0).all()

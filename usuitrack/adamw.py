@@ -16,8 +16,6 @@ import triton.language as tl
 from torch import Tensor
 
 BLOCK = 1024
-# Per tensor: beta1, beta2, eps, decay (1 - lr wd), step size lr / bc1, 1 / sqrt(bc2).
-SCALARS = 6
 _TL_DTYPES = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16, torch.float32: tl.float32}
 
 
@@ -104,8 +102,9 @@ def table(params: list[Tensor], avgs: list[Tensor], squares: list[Tensor]) -> Ta
 
 
 def step(fixed: Table, grads: list[Tensor], scalars: list[float], dtype: torch.dtype, state_dtype: torch.dtype) -> None:
-    """One AdamW step over `fixed`'s contiguous tensors with `grads` (same dtype and layout) and `scalars`,
-    `SCALARS` per tensor. The per-step tables go up through pinned memory, so nothing waits on the device."""
+    """One AdamW step over `fixed`'s contiguous tensors with `grads` (same dtype and layout) and `scalars`
+    (6 floats per tensor: beta1, beta2, eps, decay, step_size, correction). The per-step tables go up
+    through pinned memory, so nothing waits on the device."""
 
     device = grads[0].device
     pointers = torch.tensor([g.data_ptr() for g in grads], dtype=torch.int64).pin_memory().to(device, non_blocking=True)
