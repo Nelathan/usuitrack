@@ -11,7 +11,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "Daniel Jonas Gaderbauer" }]
-dependencies = ["torch>=2.1"]
+dependencies = ["torch>=2.9"]
 classifiers = [
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
@@ -38,34 +38,24 @@ lab = [
     "peft>=0.19.1",
     "cut-cross-entropy>=25.1.1",
     "flash-linear-attention>=0.5.0",
-    "elsa",
 ]
-# LFM2.5's conv layers only; LFM3 brings its own kernels.
-lfm25 = ["causal-conv1d==1.7.0+cu.13.2.torch.2.14; sys_platform == 'linux'"]
 
 [tool.uv]
 default-groups = ["dev", "lab"]
-# causal-conv1d's prebuilt wheel is compiled against one torch minor, named in
-# its local version; torch is held to that minor so the extension loads.
-constraint-dependencies = ["torch==2.14.*"]
 
 [[tool.uv.index]]
-name = "pytorch-cu132"
-url = "https://download.pytorch.org/whl/cu132"
-explicit = true
-
-[[tool.uv.index]]
-name = "astral-cu132"
-url = "https://wheels.astral.sh/simple/cu132/"
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
 explicit = true
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
-causal-conv1d = { index = "astral-cu132" }
-elsa = { path = "../elsa", editable = true }
+torch = [{ index = "pytorch-cu134", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 
 [tool.setuptools.packages.find]
 include = ["usuitrack*"]
+
+[tool.setuptools.package-data]
+usuitrack = ["py.typed"]
