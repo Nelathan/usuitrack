@@ -24,10 +24,10 @@ from .frame import Moved
 
 READS = {
     "relative_step": (
-        "||dW|| / ||W|| over all matrices, before rounding. Equals lr when every matrix "
-        "stepped and every moment fills its rank; a matrix whose gradient carries k of r "
-        "planes steps at sqrt(k/r) of lr and pulls the read down. A fixed-rule group steps "
-        "lr sqrt(max(1, m/n) r) in norm whatever its weight, so it reads that over its ||W||."
+        "||dW|| / ||W|| over all matrices, before max_norm capping and rounding. Equals lr when "
+        "max_norm is None (or at the ceiling ||W|| = max_norm) and every moment fills its rank; "
+        "a matrix whose gradient carries k of r planes steps at sqrt(k/r) of lr and pulls the read "
+        "down, and a group growing toward max_norm reads lr * max_norm / ||W||."
     ),
     "grad_capture": (
         "||G Q|| / ||G||: the share of the gradient the tracked frame holds. Reported only on "
@@ -50,12 +50,26 @@ READS = {
         "Matrix gradients that arrived with NaN or Inf since the last read. Those entries "
         "are zeroed and the step proceeds; any count is worth finding upstream."
     ),
+    "moment_participation": (
+        "Mean normalized participation ratio (tr(M^T M))^2 / (r ||M^T M||_F^2) in (0, 1] "
+        "of the blended moment: reads rank utilization inside the frame (near 1/r when "
+        "collapsed onto one mode, toward 1 when coherent momentum fills all r planes)."
+    ),
+    "aim_orthogonal_share": (
+        "||H||_F / ||A||_F = sin(phi) in [0, 1] on tracked matrices: fraction of the "
+        "persistence aim A = G_o^T M_{t-1} lying outside Q. Low when Q holds the coherent "
+        "signal; high when chasing out-of-span signal or single-batch noise."
+    ),
+    "transport_speed": (
+        "Per-plane Grassmann turn ||Q_+ - Q(Q^T Q_+)||_F / sqrt(r) per step on tracked "
+        "matrices: equals sin(eta) when all r planes move, lower when H is rank-deficient or zero."
+    ),
 }
 
 WEIGHT_READS = {
     "weights/norm": "Global Frobenius norm across all tracked 2D matrices and 3D slices.",
     "weights/norm_ratio": (
-        "Global Frobenius norm divided by the configured upper norm_bounds ceiling "
+        "Global Frobenius norm divided by the configured max_norm ceiling "
         "(or caller-supplied reference_norms, e.g. init ||W_0||)."
     ),
     "weights/stable_rank": (
@@ -113,7 +127,7 @@ def weight_reads(
     or Lanczos (`side > 64`), with one device-to-host transfer per device.
 
     `norm_ratio` compares against `reference_norms` (`{param: ||W_0||}`) when given,
-    else against each group's upper `norm_bounds` ceiling when every group sets one.
+    else against each group's `max_norm` ceiling when every group sets one.
     Passing `roles` (`{param: role_name}`) adds per-role `stable_rank/<role>`,
     `participation/<role>`, and (when defined) `norm_ratio/<role>`.
     """
@@ -121,14 +135,14 @@ def weight_reads(
     groups = list(param_groups)
     entries: list[tuple[Tensor, str | None, float | None]] = []
     use_bounds = reference_norms is None and bool(groups) and all(
-        group.get("norm_bounds", (None, None))[1] is not None for group in groups
+        group.get("max_norm") is not None for group in groups
     )
     frob_sq_t: list[Tensor] = []
     srank_t: list[Tensor] = []
     pr_t: list[Tensor] = []
 
     for group in groups:
-        ceiling = float(group["norm_bounds"][1]) if use_bounds else None
+        ceiling = float(group["max_norm"]) if use_bounds else None
         for param in group["params"]:
             if param.ndim not in (2, 3):
                 continue
@@ -243,17 +257,34 @@ class Diagnostics:
             self.add_each("grad_capture", torch.where(finite, capture, 0.0), params)
         self.add_each("nonfinite_grads", (~finite).float(), params, total=True)
 
-    def moment(self, params: list[Tensor], unit_grad: Tensor, before: Tensor, after: Tensor, beta: float) -> None:
-        """`before` is the moment as it stood ahead of this step's blend, so the
-        cosine does not measure the gradient against itself."""
+    def moment(self, params: list[Tensor], cosine: Tensor, after: Tensor) -> None:
+        """`cosine` is the cosine of this step's unit projected gradient against
+        the moment as it stood ahead of the blend."""
 
-        # `unit_grad` has norm one up to the clamp, or is zero for a zero gradient.
         dims = (-2, -1)
-        cosine = (unit_grad * before).sum(dim=dims) / torch.linalg.vector_norm(before, dim=dims).clamp_min(1e-12)
         self.add_each("grad_moment_cosine", cosine, params)
+        # `after` is `[b, p, r]` with `r <= p`, so `after.mT @ after` is the short-side `[b, r, r]` Gram.
+        gram = after.mT @ after
+        trace = gram.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+        gram_frob_sq = gram.square().sum(dim=dims)
+        participation = (trace.square() / gram_frob_sq.clamp_min(1e-30)) / after.shape[-1]
+        self.add_each("moment_participation", participation, params)
 
     def frame_move(self, params: list[Tensor], before: Tensor, moved: Moved) -> None:
-        """Per frame update: the stored frames before, and `Moved` after; a hook the release reads nothing from."""
+        """Per frame update: the stored frames before, and `Moved` after."""
+
+        self.add_each("aim_orthogonal_share", moved.aim_orthogonal_share, params)
+        # Reuses `overlap = Q^T Q_+` already built in `frame.follow`: since `Q` is orthonormal,
+        # `||Q_+ - Q(Q^T Q_+)||_F^2 = ||Q_+||_F^2 - ||Q^T Q_+||_F^2`, avoiding two `[b, d, r]` matmuls.
+        end_sq = torch.linalg.vector_norm(moved.frame, dim=(-2, -1), dtype=torch.float32).square()
+        overlap_sq = moved.overlap.square().sum(dim=(-2, -1))
+        active = moved.aim_orthogonal_share > 1e-5
+        speeds = torch.where(
+            active,
+            (end_sq - overlap_sq).clamp_min(0.0).sqrt() / math.sqrt(moved.frame.shape[-1]),
+            0.0,
+        )
+        self.add_each("transport_speed", speeds, params)
 
     def update(self, params: list[Tensor], update_norm: Tensor) -> None:
         square = update_norm.square().sum()

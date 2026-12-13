@@ -121,15 +121,16 @@ def test_follow_stays_orthonormal_over_many_bf16_and_rank_deficient_steps():
     assert float(err) < 5e-3
 
 
-def test_rank_is_a_fraction_of_the_size_to_the_nearest_32_capped_at_256_or_the_full_space():
+def test_rank_is_a_fraction_of_the_size_to_the_nearest_32_or_the_full_space():
     """A rank of half the shorter side or more takes all of it: (2048, 64) asks for 32 planes at 0.05,
-    reaching half of 64, and steps in its 64; (4608, 768) stays tracked at 192 at 0.1. The ceiling
-    keeps a side past 512 tracked."""
+    reaching half of 64, and steps in its 64; (4608, 768) stays tracked at 192 at 0.1. Large matrices
+    scale cleanly past 256 without a hard rank ceiling."""
     assert frame.rank(torch.Size((1024, 1024)), 0.1) == 96
     assert frame.rank(torch.Size((1024, 1024)), 0.05) == 64
     assert frame.rank(torch.Size((4608, 1024)), 0.1) == 224
     assert frame.rank(torch.Size((1024, 4608)), 0.05) == 96
-    assert frame.rank(torch.Size((8192, 8192)), 0.05) == 256
+    assert frame.rank(torch.Size((8192, 8192)), 0.05) == 416
+    assert frame.rank(torch.Size((18432, 5120)), 0.05) == 480
     assert frame.rank(torch.Size((2048, 64)), 0.05) == 64
     assert frame.rank(torch.Size((2048, 68)), 0.05) == 32
     assert frame.rank(torch.Size((64, 64)), 0.05) == 64
@@ -137,5 +138,54 @@ def test_rank_is_a_fraction_of_the_size_to_the_nearest_32_capped_at_256_or_the_f
     assert frame.rank(torch.Size((8192, 128)), 0.05) == 128
     assert frame.rank(torch.Size((8192, 160)), 0.05) == 64
     assert frame.rank(torch.Size((4608, 768)), 0.1) == 192
-    assert frame.rank(torch.Size((20000, 520)), 0.5) == 256
+    assert frame.rank(torch.Size((20000, 520)), 0.5) == 520
     assert frame.rank(torch.Size((64, 1)), 0.1) == 1
+
+
+def test_follow_is_orthonormal_at_large_angles_and_rank_deficient_tangents():
+    """`cos(eta) Q + sin(eta) U_H` with 2-step retraction stays fp32-orthonormal
+    and keeps `R_s` orthogonal for full-rank and rank-deficient tangents up to
+    `eta = 0.45`, both scalar and per-frame batched."""
+    torch.manual_seed(0)
+    eye = torch.eye(RANK)
+    q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
+    for rank_h in (RANK, 8, 1):
+        aim = torch.randn(COLS, rank_h) @ torch.randn(rank_h, RANK)
+        for eta in (0.07, 0.30, 0.45):
+            moved = frame.follow(q, aim, eta)
+            torch.testing.assert_close(moved.frame.mT @ moved.frame, eye, atol=1e-5, rtol=0)
+            torch.testing.assert_close(moved.rotation.mT @ moved.rotation, eye, atol=1e-5, rtol=0)
+            speed = float((moved.frame - q @ (q.mT @ moved.frame)).norm()) / math.sqrt(RANK)
+            assert speed == pytest.approx(math.sin(eta) * math.sqrt(rank_h / RANK), rel=2e-2)
+
+    # Batched per-frame tensor `eta` matches solo calls.
+    qs = torch.stack([torch.linalg.qr(torch.randn(COLS, RANK))[0] for _ in range(3)])
+    aims = torch.randn(3, COLS, RANK)
+    etas = torch.tensor([0.07, 0.18, 0.30])
+    batched = frame.follow(qs, aims, etas)
+    for i in range(3):
+        solo = frame.follow(qs[i], aims[i], float(etas[i]))
+        torch.testing.assert_close(batched.frame[i], solo.frame, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(batched.rotation[i], solo.rotation, atol=1e-5, rtol=1e-4)
+
+
+def test_follow_eta_scales_by_coherence_relative_to_beta_noise_floor():
+    """`follow_eta` hits `eta_max` on coherent signal, equals `eta_base` at the
+    exact white-noise floor `sqrt((1 - beta) / (1 + beta))` for every `beta`,
+    and returns `0` on a zero moment."""
+    torch.manual_seed(0)
+    unit = torch.randn(ROWS, RANK)
+    unit = unit / unit.norm()
+    for beta in (0.0, 0.5, 0.9, 0.95, 0.98):
+        noise_floor = math.sqrt((1.0 - beta) / (1.0 + beta))
+        w = torch.tensor(0.6)
+        # At the white-noise floor, eta == eta_base regardless of beta.
+        eta_noise = frame.follow_eta(unit * (w * noise_floor), w, beta, eta_base=0.07, eta_max=0.30)
+        assert float(eta_noise) == pytest.approx(0.07, rel=1e-5)
+        # Fully coherent moment (||M|| / w == 1) saturates at eta_max (except beta=0 where noise_floor=1).
+        eta_coh = frame.follow_eta(unit * w, w, beta, eta_base=0.07, eta_max=0.30)
+        expected = min(0.07 / noise_floor, 0.30)
+        assert float(eta_coh) == pytest.approx(expected, rel=1e-5)
+        # Zero moment gives zero angle.
+        assert float(frame.follow_eta(torch.zeros_like(unit), w, beta)) == 0.0
+

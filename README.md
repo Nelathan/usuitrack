@@ -84,8 +84,9 @@ uv add usuitrack
 uv add git+https://github.com/Nelathan/usuitrack
 ```
 
-Requires Python `>=3.11` and `torch>=2.1`. On CUDA, the weight write, small-rank
-polar loop (`r <= 96`), and fused `StochasticAdamW` run as Triton kernels
+Requires Python `>=3.11` and `torch>=2.9`. On CUDA, the weight write, moment
+blend, bf16 stochastic rounding, `r x r` polar/retraction loop (all ranks), and
+fused `StochasticAdamW` run as Triton kernels
 (bundled with PyTorch's Linux CUDA wheels); off CUDA everything runs in plain
 PyTorch.
 
@@ -174,11 +175,11 @@ out = mole.grouped_linear(tokens, moe.expert_weight, group_offsets)
 
 - **Rank (`rank_fraction=0.05`):** Sized per matrix as
   `rank_fraction * sqrt(m * n)` rounded to the nearest multiple of `32` (min
-  `32`, max `256`). Any matrix where `2 * r >= min(m, n)` steps in its full
+  `32`). Any matrix where `2 * r >= min(m, n)` steps in its full
   space (`r = min(m, n)`).
 - **Side (`side="right"`):** Tracks every matrix's input side by default. Set
   `side="left"` or `side="auto"` (shorter side) per param group where needed.
-- **Learning rate and schedule:** Under the default `"trust"` rule, `lr` is the
+- **Learning rate and schedule:** Under the default `max_norm=None`, `lr` is the
   relative step `||dW|| / ||W||` per matrix across every module. Drive warmup
   and decay (WSD or cosine) with any standard PyTorch scheduler. Measured
   optima at batch 16 x 1024:
@@ -186,17 +187,30 @@ out = mole.grouped_linear(tokens, moe.expert_weight, group_offsets)
   - `275M–350M` LLMs: `1e-4` to `4e-4`
   - `2B` image DiT (batch 8): `~1.3e-5`
 
-### Fine-tuning (`trust`) vs. Pretraining & zero-init (`fixed` + `norm_bounds`)
+### Fine-tuning (`max_norm=None`) vs. Pretraining & zero-init (`max_norm=R`)
 
-- **Fine-tuning (`step_rule="trust"`, default):** Scales every step against
-  `||W||_F`. Requires nonzero initial weights.
-- **Pretraining and zero-initialized layers (`step_rule="fixed"` +
-  `norm_bounds`):** Scales every step by matrix shape
-  (`lr * sqrt(max(1, m/n) * r)`), moving zero-initialized projections (such as
-  adaLN-zero outputs) from step 1. `norm_bounds=(low, high)` radially clamps
-  each `[m, n]` matrix (or 3D slice) after every write to control weight scale
-  directly. For `1 / sqrt(fan_in)` pretraining init, group by `fan_out` with
-  ceiling `sqrt(fan_out)`:
+Every matrix steps by `lr` radians of its Frobenius radius — no separate step
+rule or weight decay:
+
+- **Fine-tuning (`max_norm=None`, default):** Scales every step against
+  `||W||_F` (`lr · ||W||_F`) with no norm cap. Pretrained models often span a
+  wide weight-RMS range across roles (e.g. `5–8×` between output projections and
+  modulation layers), so scaling by `||W||_F` lets a single fleet `lr` step
+  every module proportionally with zero extra state or clamp overhead. Requires
+  nonzero initial weights.
+- **Pretraining and zero-initialized layers (`max_norm=R`):** Scales every step
+  against the target ceiling `R` (`lr · R`) and radially caps each `[m, n]`
+  matrix (or 3D slice) at `||W||_F ≤ R` after every write. Zero-initialized
+  layers move from step 1, every shape and rank grows toward `R` in lockstep
+  without retuning `lr` across `rank_fraction`, and once `||W||_F = R` the step
+  becomes `lr` rad on the sphere of radius `R`. Typical pretraining LRs sit
+  around `4e-3`–`8e-3` rad (`~0.23°–0.46°`) with warmup, a stable plateau, and
+  linear or cosine cooldown.
+  - **Initialization:** Initialize main trunk matrices at `1 / sqrt(fan_in)`
+    (expected Frobenius norm `sqrt(fan_out)`) so they start isotropic; reserve
+    zero-init for identity-start residual writers or modulation gates (such as
+    `o_proj`, `down_proj`, `adaLN-zero`).
+  - **Grouping by `fan_out`:** Set `max_norm = math.sqrt(fan_out)` per group:
 
 ```python
 import math
@@ -208,19 +222,20 @@ for p in matrix_params:
     by_fan_out[p.shape[-2]].append(p)
 
 groups = [
-    {"params": ps, "step_rule": "fixed", "norm_bounds": (None, math.sqrt(fan_out))}
+    {"params": ps, "max_norm": math.sqrt(fan_out)}
     for fan_out, ps in by_fan_out.items()
 ]
-matrix_opt = UsuiTrack(groups, lr=1e-2)
+matrix_opt = UsuiTrack(groups, lr=6e-3)
 ```
 
-Groups choose `step_rule`, `side`, `lr`, and `norm_bounds` independently, so one
-optimizer can mix `"trust"` weights and `"fixed"` zero-init layers.
+Groups choose `max_norm`, `side`, and `lr` independently, so one optimizer can
+mix unbounded fine-tune weights and bounded zero-init layers.
 
 ### Diagnostics and weight geometry
 
 - **Per-step diagnostics (`diagnostics=True`):** Accumulates `relative_step`,
-  `grad_moment_cosine`, `projected_grad_norm`, `nonfinite_grads` (and
+  `grad_moment_cosine`, `projected_grad_norm`, `nonfinite_grads`,
+  `moment_participation`, `aim_orthogonal_share`, `transport_speed` (and
   `grad_capture` on single-backward `G`-path runs) on device;
   `matrix_opt.pop_diagnostics()` performs one host transfer at your logging
   cadence. See `usuitrack.diagnostics.READS`.
@@ -237,12 +252,11 @@ Top-level exports: `UsuiTrack`, `Molegrad`, `StackedLinear`, `GroupedLinear`,
 
 | `UsuiTrack` argument / group key | default | purpose |
 |---|---|---|
-| `lr` | `4e-5` | Relative step `||dW||/||W||` (`"trust"`) or absolute scale (`"fixed"`). |
+| `lr` | `4e-5` | Angular step in radians against `||W||_F` (`max_norm=None`) or `max_norm`. |
 | `beta` | `0.95` | Projected gradient EMA decay. |
-| `rank_fraction` | `0.05` | Subspace rank fraction (`round(c * sqrt(mn) / 32) * 32`, capped at `256`). |
+| `rank_fraction` | `0.05` | Subspace rank fraction (`round(c * sqrt(mn) / 32) * 32`, min `32`). |
 | `side` | `"right"` | Tracked axis: `"right"` (input), `"left"` (output), or `"auto"` (shorter). |
-| `step_rule` *(group key)* | `"trust"` | `"trust"` (scale by `||W||_F`) or `"fixed"` (scale by shape). |
-| `norm_bounds` *(group key)* | `(None, None)` | Optional `(low, high)` radial Frobenius norm clamp per matrix/slice. |
+| `max_norm` | `None` | Optional radial Frobenius ceiling `R` per matrix/slice; also sets step radius `lr · R`. |
 | `release_matrix_grads` | `False` | Free each `param.grad` in backward hooks when using the `G` path. |
 | `diagnostics` | `False` | Enable on-device per-step reads drained by `pop_diagnostics()`. |
 
@@ -259,9 +273,10 @@ behind the name and intuition.
   with yesterday's moment (`A_t = G_o^T M_{t-1}`). Zero-mean batch noise cancels
   in expectation, overshooting curvature walls flip sign and push `Q` into
   persistent bulk directions, and strict linearity in `G` makes `Molegrad` and
-  micro-batch accumulation exact. Stepping `eta = 0.07` rad along the polar
-  horizontal tangent `polar(A - Q(Q^T A))` closes in one exact IEEE-fp32 `r x r`
-  Gram retraction.
+  micro-batch accumulation exact. Stepping by a coherence-scaled angle `eta_t`
+  (`0.07` rad white-noise cruise up to `0.30` rad on coherent signal) along the
+  polar horizontal tangent `polar(A - Q(Q^T A))` closes in two Polar Express
+  retraction steps on the exact IEEE-fp32 `r x r` Gram.
 - **Moving-frame transport:** The weight update lifts through the held frame
   `Q_t` before `Q` moves. Once `Q_+` is stored, `M_t` rotates by the orthogonal
   polar factor `R_s` of the stored overlap `Q_t^T Q_+`, preserving coordinates
@@ -270,20 +285,21 @@ behind the name and intuition.
   gradients first, then runs one Aurora leverage-balancing row rescale followed
   by a 5-step quintic Newton-Schulz polar map on the exact IEEE-fp32 short-side
   Gram.
-- **Trust / fixed sizing & bf16 stochastic rounding:** Updates accumulate in
-  fp32 and round once on write — stochastically for bf16 via Triton Philox on
-  CUDA, keeping sub-ulp updates unbiased. `StochasticAdamW` applies the same
-  rule to fallback tensors.
+- **Angular radius sizing & bf16 stochastic rounding:** Updates scale by `lr`
+  radians of `||W||_F` (`max_norm=None`) or `max_norm` (radially capped),
+  accumulate in fp32, and round once on write — stochastically for bf16 via
+  Triton Philox on CUDA, keeping sub-ulp updates unbiased. `StochasticAdamW`
+  applies the same rule to fallback tensors.
 
 ## Scope and limits
 
 - Single-GPU only (DDP/FSDP and multi-process `Molegrad` leaf all-reduce are
   unimplemented).
 - Untested under `autocast`/`GradScaler` and `torch.compile` of `step()`.
-- CUDA kernels support `bfloat16`, `float16`, and `float32` (`float64` runs on
-  CPU).
-- Measured on Ada (`RTX 4070 SUPER`); the CUDA write's register lift uses TF32
-  (Ampere+ hardware).
+- Supports `bfloat16`, `float16`, and `float32` (`float64` is unsupported).
+- Measured on Ada (`RTX 4070 SUPER`); the CUDA write's register lift uses
+  native bf16/fp16 Tensor Core dots on low-precision weights and TF32 on fp32
+  weights (Ampere+ hardware).
 
 ## Credits
 

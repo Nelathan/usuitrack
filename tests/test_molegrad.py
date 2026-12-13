@@ -413,7 +413,7 @@ def test_a_zero_initialized_output_trains_from_random_frames():
     model = torch.nn.Sequential(torch.nn.Linear(IN, HIDDEN, bias=False), torch.nn.GELU(), torch.nn.Linear(HIDDEN, IN, bias=False))
     torch.nn.init.zeros_(model[2].weight)
     first, last = model[0].weight, model[2].weight
-    groups = [{"params": [first]}, {"params": [last], "step_rule": "fixed"}]
+    groups = [{"params": [first]}, {"params": [last], "max_norm": math.sqrt(IN)}]
     optimizer = UsuiTrack(groups, lr=1e-2, rank_fraction=0.1)
     Molegrad(model, optimizer)
     frame_before, first_before = optimizer.state[first]["frame"].clone(), first.detach().clone()
@@ -861,3 +861,33 @@ def test_3d_molegrad_sanitizes_and_counts_nonfinite_per_slice():
     assert torch.equal(layer.weight[1], before[1])  # zeroed slice held still on step 1
     assert not torch.equal(layer.weight[2], before[2])
     assert opt.pop_diagnostics()["nonfinite_grads"] == 1.0
+
+
+def test_molegrad_skips_frozen_weights_and_rebinds_side_on_load():
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(
+        torch.nn.Linear(IN, HIDDEN, bias=False),
+        torch.nn.Linear(HIDDEN, IN, bias=False),
+    )
+    model[0].weight.requires_grad_(False)
+    frozen_before = model[0].weight.detach().clone()
+    opt = UsuiTrack(model.parameters(), lr=1e-2, rank_fraction=0.1, side="right")
+    mole = Molegrad(model, opt)
+    assert type(model[0]) is torch.nn.Linear
+    assert model[0].weight not in mole._bindings
+    model(torch.randn(4, IN)).sum().backward()
+    opt.step()
+    assert torch.equal(model[0].weight.detach(), frozen_before)
+
+    # Loading a checkpoint with a different side rebinds right/z/action shapes cleanly.
+    other = torch.nn.Linear(HIDDEN, IN, bias=False)
+    other_opt = UsuiTrack([other.weight], lr=1e-2, rank_fraction=0.1, side="left")
+    other(torch.randn(4, HIDDEN)).sum().backward()
+    other_opt.step()
+    live = torch.nn.Linear(HIDDEN, IN, bias=False)
+    live_opt = UsuiTrack([live.weight], lr=1e-2, rank_fraction=0.1, side="right")
+    live_mole = Molegrad(live, live_opt)
+    live_opt.load_state_dict(copy.deepcopy(other_opt.state_dict()))
+    assert live_mole._bindings[live.weight].right is False
+    live(torch.randn(4, HIDDEN)).sum().backward()
+    live_opt.step()

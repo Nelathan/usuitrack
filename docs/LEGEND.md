@@ -98,10 +98,11 @@ single axle hogs the torque. Then **Newton-Schulz**, a five-gear close-ratio
 box on the short-side Gram, turning raw torque into pure orthogonal geometry
 with no heavy SVD in the trunk.
 
-Finally, the write matches the chassis: under `"trust"`, every module steps by
-the same fraction of its own weight (`lr = ||dW|| / ||W||`). In bf16, a clean
-step is often a fraction of a single ulp. Round-to-nearest would throw the whole
-run in the ditch, so the write rolls stochastic dice and lands the exact
+Finally, the write matches the chassis: by default (`max_norm=None`), every
+module steps by the same fraction of its own weight (`lr = ||dW|| / ||W||`), or
+against a fixed ceiling radius `max_norm` when growing from scratch. In bf16, a
+clean step is often a fraction of a single ulp. Round-to-nearest would throw the
+whole run in the ditch, so the write rolls stochastic dice and lands the exact
 expectation without stalling.
 
 Biases, norms, and embeddings ride behind in an ordinary support van called
@@ -115,7 +116,7 @@ persistence aim       G_t^T M_{t-1}: cancels chatter, repels off sharp walls
 Grassmann slide       turns smoothly with one r x r retraction
 rotation transport    keeps speed through the corner
 Aurora + NS           splits the torque and squares the geometry
-trust / fixed write   matches the step to the weight, rounded stochastically
+angular write         matches the step to ||W|| or max_norm, rounded stochastically
 ```
 
 ---

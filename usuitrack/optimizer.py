@@ -20,17 +20,15 @@ from .diagnostics import Diagnostics, weight_reads as _weight_reads
 from .polar import unit_polar
 from .stochastic import round_into
 
-# The frame's Grassmann geodesic angle per step, in radians (SPEC step 6).
+# The frame's Grassmann geodesic angle per step, in radians (SPEC step 6):
+# base cruise angle at the moment's white-noise floor, and ceiling on coherent signal.
 TRACKER_ETA = 0.07
-
-# How a param group sizes its write (SPEC step 5): against the weight's norm, or
-# by the matrix's shape alone.
-STEP_RULES = ("trust", "fixed")
+TRACKER_ETA_MAX = 0.30
 
 # A block's transient cap (SPEC "Blocks"): same-shaped matrices step together
 # until their batched work would pass it.
 BLOCK_BYTES = 256 * 2**20
-# The CUDA write launches one grid row per member, and a grid's third axis holds 65535.
+# The CUDA write and Gram kernels launch members on grid axis 1, whose CUDA limit is 65535.
 BLOCK_MEMBERS = 65535
 
 
@@ -43,7 +41,7 @@ class Prepared:
     aim: Tensor | None
     """The persistence action `G^T M` `[d, r]`, fp32; `None` in the full space."""
     raw_norm: Tensor
-    """`||G||_F` before sanitizing when `exact_raw_norm`, else a non-finite sentinel, fp32."""
+    """`||G||_F` before sanitizing when `exact_raw_norm`, else a pre-sanitized norm (finite iff the stream was finite), fp32."""
     exact_raw_norm: bool = True
     """`True` when `raw_norm` is exact `||G||_F` (single-backward `G` path), enabling `grad_capture`."""
 
@@ -75,11 +73,15 @@ class Block:
         param, idx = self.params[member]
         return param if idx is None else param[idx]
 
-    def index(self, members: list[int]) -> Tensor | None:
-        """`None` for the whole block, which then reads its buffers as they are."""
+    def index(self, members: list[int]) -> slice | Tensor | None:
+        """`None` for the whole block, a `slice` for a contiguous sub-range (both zero-copy
+        views into buffers), or a cached index tensor for scattered subsets."""
 
         if len(members) == len(self.params):
             return None
+        first, last = members[0], members[-1]
+        if last - first + 1 == len(members) and all(m == first + i for i, m in enumerate(members)):
+            return slice(first, last + 1)
         key = tuple(members)
         if key not in self.indices:
             self.indices[key] = torch.tensor(members, device=self.params[0][0].device)
@@ -91,23 +93,23 @@ class Block:
             self.pointers[key] = torch.tensor(key, dtype=torch.int64, device=params[0].device)
         return self.pointers[key]
 
-    def take(self, name: str, index: Tensor | None) -> Tensor:
+    def take(self, name: str, index: slice | Tensor | None) -> Tensor:
         buffer = self.buffers[name]
         return buffer if index is None else buffer[index]
 
-    def put(self, name: str, index: Tensor | None, value: Tensor) -> None:
+    def put(self, name: str, index: slice | Tensor | None, value: Tensor) -> None:
         buffer = self.buffers[name]
-        if index is None:
-            buffer.copy_(value)
+        if index is None or isinstance(index, slice):
+            (buffer if index is None else buffer[index]).copy_(value)
         else:
             buffer[index] = value.to(buffer.dtype)
 
-    def put_rounded(self, name: str, index: Tensor | None, value: Tensor) -> None:
+    def put_rounded(self, name: str, index: slice | Tensor | None, value: Tensor) -> None:
         """`round_into` the block's buffer, stochastically for bf16."""
 
         buffer = self.buffers[name]
-        if index is None:
-            round_into(buffer, value)
+        if index is None or isinstance(index, slice):
+            round_into(buffer if index is None else buffer[index], value)
         else:
             rounded = buffer.new_empty(value.shape)
             round_into(rounded, value)
@@ -129,18 +131,18 @@ class UsuiTrack(Optimizer):
     `G`, multiple micro-batch backwards accumulate into the pending rank-sized
     buffers identically to summing `G`.
 
-    A param group's `step_rule` is `"trust"` (default): `lr` is the relative
-    step, against `||W||`. `"fixed"` sizes the step by the matrix's shape
-    instead, so a zero-initialized matrix moves (SPEC step 5); a zero matrix under
-    `"trust"` would never move and is refused.
+    A param group's `max_norm` is `None` (default, fine-tuning) or a positive
+    Frobenius ceiling `R` per `[m, n]` matrix (per slice for a 3D `[k, m, n]`
+    stack, pretraining). When `max_norm` is `None`, each matrix steps by
+    `lr * ||W||_F` (`lr` radians of its current norm) unbounded; a zero matrix
+    would never move and is refused. When `max_norm` is set, each matrix steps
+    by `lr * max_norm` (`lr` radians of the target ceiling, moving zero-init
+    matrices cleanly and transitioning smoothly into `lr * ||W||_F` at the
+    ceiling) and is radially capped at `||W||_F <= max_norm` after each write
+    (SPEC step 5).
 
     Each tracked matrix draws a random orthonormal frame on its device when its
     group is added, so place the model first (SPEC "Frame initialization").
-
-    A param group's `norm_bounds` is `(low, high)`, absolute Frobenius norms
-    for each `[m, n]` matrix (per slice for a 3D `[k, m, n]` stack), either side
-    `None` for open; the default `(None, None)` bounds nothing. After each write
-    the norm is clamped into the bounds; `low == high` pins it (SPEC step 5).
     """
 
     def __init__(
@@ -150,21 +152,24 @@ class UsuiTrack(Optimizer):
         beta: float = 0.95,
         rank_fraction: float = 0.05,
         side: str = "right",
+        max_norm: float | None = None,
         release_matrix_grads: bool = False,
         diagnostics: bool = False,
     ) -> None:
-        if lr <= 0:
-            raise ValueError(f"lr must be positive, got {lr}")
-        if not 0 <= beta < 1:
-            raise ValueError(f"beta must be in [0, 1), got {beta}")
-        if rank_fraction <= 0:
-            raise ValueError(f"rank_fraction must be positive, got {rank_fraction}")
+        if not (math.isfinite(lr) and lr > 0):
+            raise ValueError(f"lr must be positive and finite, got {lr}")
+        if not (math.isfinite(beta) and 0 <= beta < 1):
+            raise ValueError(f"beta must be finite and in [0, 1), got {beta}")
+        if not (math.isfinite(rank_fraction) and rank_fraction > 0):
+            raise ValueError(f"rank_fraction must be positive and finite, got {rank_fraction}")
+        if not _valid_max_norm(max_norm):
+            raise ValueError(f"max_norm must be a positive finite float or None, got {max_norm!r}")
         self.release_matrix_grads = release_matrix_grads
         self.diagnostics: Diagnostics | None = Diagnostics() if diagnostics else None
         self._pending: dict[Tensor, Prepared] = {}
         self._group_of: dict[Tensor, dict] = {}
         self._block_of: dict[Tensor, tuple[Block, int, int]] = {}
-        self._bounds: list | None = None
+        self._max_norms: list[float | None] | None = None
         self._frame_generators: dict[torch.device, torch.Generator] = {}
         owner = weakref.ref(self)
 
@@ -174,7 +179,7 @@ class UsuiTrack(Optimizer):
                 optimizer._prepare(param)
 
         self._release_hook = release
-        defaults = dict(lr=lr, beta=beta, rank_fraction=rank_fraction, side=side, step_rule="trust", norm_bounds=(None, None))
+        defaults = dict(lr=lr, beta=beta, rank_fraction=rank_fraction, side=side, max_norm=max_norm)
         super().__init__(params, defaults)
         self.register_load_state_dict_post_hook(self._after_load, prepend=True)
 
@@ -186,20 +191,25 @@ class UsuiTrack(Optimizer):
             problem = next((f"3D stack of {p.shape[0]} matrices, above CUDA grid limit {BLOCK_MEMBERS}"
                             for p in group["params"] if p.ndim == 3 and p.shape[0] > BLOCK_MEMBERS), None)
         if problem is None:
-            problem = next(("float64 on CUDA, which the CUDA write kernel does not support"
-                            for p in group["params"] if p.is_cuda and p.dtype is torch.float64), None)
-        if group["side"] not in frame.SIDES:
+            problem = next(("float64, which UsuiTrack does not support"
+                            for p in group["params"] if p.dtype is torch.float64), None)
+        if problem is None and not (math.isfinite(group["lr"]) and group["lr"] > 0):
+            problem = f"lr {group['lr']!r}, not positive and finite"
+        if problem is None and not (math.isfinite(group["beta"]) and 0 <= group["beta"] < 1):
+            problem = f"beta {group['beta']!r}, not finite and in [0, 1)"
+        if problem is None and not (math.isfinite(group["rank_fraction"]) and group["rank_fraction"] > 0):
+            problem = f"rank_fraction {group['rank_fraction']!r}, not positive and finite"
+        if problem is None and group["side"] not in frame.SIDES:
             problem = f"side {group['side']!r}, not one of {frame.SIDES}"
-        if group["step_rule"] not in STEP_RULES:
-            problem = f"step_rule {group['step_rule']!r}, not one of {STEP_RULES}"
-        if not _valid_bounds(group["norm_bounds"]):
-            problem = f"norm_bounds {group['norm_bounds']!r}, not (low, high) with each positive or None and low <= high"
-        if problem is None and group["step_rule"] == "trust" and _holds_a_zero_matrix(group["params"]):
-            problem = "a zero matrix under step_rule 'trust', which never moves; 'fixed' moves it"
+        if problem is None and not _valid_max_norm(group["max_norm"]):
+            problem = f"max_norm {group['max_norm']!r}, not a positive finite float or None"
+        if problem is None and group["max_norm"] is None and _holds_a_zero_matrix(group["params"]):
+            problem = "a zero matrix with max_norm=None, which never moves; set max_norm to give it a target radius"
         if problem is not None:
             self.param_groups.pop()
-            raise ValueError(f"UsuiTrack takes 2D matrix (or stacked 3D) parameters with a valid side, step_rule and norm_bounds; got {problem}")
-        group["norm_bounds"] = tuple(group["norm_bounds"])
+            raise ValueError(f"UsuiTrack takes 2D matrix (or stacked 3D) parameters with a valid side and max_norm; got {problem}")
+        if group["max_norm"] is not None:
+            group["max_norm"] = float(group["max_norm"])
         for param in group["params"]:
             self._group_of[param] = group
             if not param.is_meta and not self._is_full(param, group):
@@ -272,6 +282,7 @@ class UsuiTrack(Optimizer):
             block.buffers = {"moment": torch.zeros(total, other, block.rank, device=device, dtype=dtype)}
             if not block.full:
                 block.buffers["frame"] = torch.zeros(total, length, block.rank, device=device, dtype=dtype)
+                block.buffers["ema_weight"] = torch.zeros(total, device=device, dtype=torch.float32)
         state = self.state[param]
         slot = start if param.ndim == 2 else slice(start, start + count)
         for name, buffer in block.buffers.items():
@@ -279,17 +290,17 @@ class UsuiTrack(Optimizer):
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
-        self._bounds = [group["norm_bounds"] for group in self.param_groups]
+        self._max_norms = [group["max_norm"] for group in self.param_groups]
         try:
             super().load_state_dict(state_dict)
         finally:
-            self._bounds = None
+            self._max_norms = None
 
     def _after_load(self, _optimizer: Optimizer) -> None:
         self._pending.clear()
-        # `norm_bounds` is configuration, not state: keep the configured bounds on load.
-        for group, bounds in zip(self.param_groups, self._bounds, strict=True):
-            group["norm_bounds"] = bounds
+        # `max_norm` is configuration, not state: keep the configured ceiling on load.
+        for group, max_norm in zip(self.param_groups, self._max_norms, strict=True):
+            group["max_norm"] = max_norm
         # torch rebuilds the group dicts, so re-point the index at the live ones.
         self._group_of = {param: group for group in self.param_groups for param in group["params"]}
         # The loaded state is packed into fresh blocks.
@@ -302,8 +313,16 @@ class UsuiTrack(Optimizer):
                 if "frame" in loaded and self._is_full(param, group):
                     # Its moment is in the tracked frame's coordinates, not the full space's.
                     raise ValueError(f"UsuiTrack: the checkpoint tracks a frame for a {tuple(param.shape)} matrix that now steps in its full space; this optimizer is left half-loaded")
+                if "frame" not in loaded and not self._is_full(param, group):
+                    raise ValueError(f"UsuiTrack: the checkpoint has a full-space moment for a {tuple(param.shape)} matrix that is now subspace-tracked; this optimizer is left half-loaded")
                 if "frame" in loaded:
                     self._hold_frame(param, loaded["frame"])
+                    if "ema_weight" in loaded:
+                        self.state[param]["ema_weight"].copy_(loaded["ema_weight"])
+                    else:
+                        # Legacy checkpoint without ema_weight: treat non-zero loaded moments as warmed up.
+                        warmed = (loaded["moment"].abs().amax(dim=(-2, -1)) > 0).to(torch.float32)
+                        self.state[param]["ema_weight"].copy_(warmed)
                 else:
                     self._bind_state(param)
                 self.state[param]["moment"].copy_(loaded["moment"])
@@ -340,7 +359,7 @@ class UsuiTrack(Optimizer):
         reference_norms: Mapping[Tensor, float] | None = None,
     ) -> dict[str, float]:
         """On-demand weight geometry over all tracked 2D matrices and 3D slices:
-        Frobenius norm, ratio to `norm_bounds` ceiling or `reference_norms`,
+        Frobenius norm, ratio to `max_norm` ceiling or `reference_norms`,
         normalized stable rank, and exact Gram participation ratio (zero step cost)."""
 
         return _weight_reads(self.param_groups, roles=roles, reference_norms=reference_norms)
@@ -393,89 +412,114 @@ class UsuiTrack(Optimizer):
                         self._bind_state(param)
                     block, start, count = self._block_of[param]
                     parts.setdefault((block, prepared.exact_raw_norm), []).append((start, count, prepared))
-            for (block, _exact_raw_norm), entries in parts.items():
-                self._step_block(group, block, entries)
+            for key in list(parts):
+                block, _exact_raw_norm = key
+                self._step_block(group, block, parts.pop(key))
         if self.diagnostics is not None:
             self.diagnostics.step_end()
         return loss
 
     def _step_block(self, group: dict, block: Block, entries: list[tuple[int, int, Prepared]]) -> None:
         """Phase two for a block's members, batched: SPEC steps 3-7 (blend moment,
-        polar direction, write weights, move frame, transport and commit moment)."""
+        polar direction, write weights, move frame, transport and commit moment).
+        Oversized blocks (e.g. wide 3D MoE stacks) are chunked along the batch axis
+        so transient VRAM stays bounded by `BLOCK_BYTES`."""
 
+        total = sum(count for _start, count, _prepared in entries)
+        limit = max(1, BLOCK_BYTES // max(_work_bytes(block.slice(0), block.rank), 1))
+        if total <= limit:
+            self._step_chunk(group, block, entries)
+            return
+        for chunk in _chunk_entries(entries, limit):
+            self._step_chunk(group, block, chunk)
+
+    def _step_chunk(self, group: dict, block: Block, entries: list[tuple[int, int, Prepared]]) -> None:
         members = [i for start, count, _prepared in entries for i in range(start, start + count)]
         prepared = [item for _start, _count, item in entries]
         index = block.index(members)
         slices = [block.slice(member) for member in members]
         owners = [block.params[member][0] for member in members]
-        moment = self._blend_moment(owners, block.take("moment", index), prepared, group["beta"], block.full)
+        beta = group["beta"]
+        moment, active = self._blend_moment(owners, block.take("moment", index), prepared, beta, block.full)
         frames = None if block.full else block.take("frame", index)
-        self._write_weights(group, block, slices, owners, unit_polar(moment), frames)
+        direction = unit_polar(moment)
+        self._write_weights(group, block, slices, owners, direction, frames)
+        del direction
         # The weights were lifted through the held frames; only now do they move (SPEC steps 6-7).
         # Full-space matrices have no frame (`aim is None`) and skip frame motion.
         if prepared[0].aim is not None:
-            moved = frame.follow(frames, _batch([item.aim for item in prepared], 2), TRACKER_ETA)
+            ema_weight = beta * block.take("ema_weight", index) + (1.0 - beta) * active
+            eta = frame.follow_eta(moment, ema_weight, beta, TRACKER_ETA, TRACKER_ETA_MAX)
+            aims = _batch([item.aim for item in prepared], 2)
+            moved = frame.follow(frames, aims, eta)
+            del aims
             if self.diagnostics is not None:
                 self.diagnostics.frame_move(owners, frames, moved)
             # SPEC step 7: the frame is stored, the moment follows its in-span
             # rotation, then is rounded once.
             block.put("frame", index, moved.frame)
+            block.put("ema_weight", index, ema_weight)
             moment = moment @ moved.rotation
         block.put_rounded("moment", index, moment)
 
-    def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float, full: bool) -> Tensor:
-        """SPEC step 3: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit."""
+    def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float, full: bool) -> tuple[Tensor, Tensor]:
+        """SPEC step 3: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit.
+        Returns `(moment, active)` where `active` (`[b]`, fp32) is `1` on nonzero projected gradients."""
 
-        projected = _batch([item.projected for item in prepared], 2).float()
-        projected_norm = torch.linalg.vector_norm(projected, dim=(-2, -1))
-        unit = projected / projected_norm.clamp_min(1e-12)[:, None, None]
-        before = held.float()
-        moment = beta * before + (1.0 - beta) * unit
-        if self.diagnostics is not None:
+        projected = _batch([item.projected for item in prepared], 2)
+        need_diag = self.diagnostics is not None
+        if held.is_cuda:
+            from .write import blend_moment
+
+            moment, projected_norm, cosine = blend_moment(held, projected, beta, need_cosine=need_diag)
+        else:
+            pf = projected.float()
+            projected_norm = torch.linalg.vector_norm(pf, dim=(-2, -1))
+            safe_norm = projected_norm.clamp_min(1e-12)
+            before = held.float()
+            cosine = None
+            if need_diag:
+                cosine = ((pf * before).sum(dim=(-2, -1)) / safe_norm) / torch.linalg.vector_norm(before, dim=(-2, -1)).clamp_min(1e-12)
+            moment = before.mul(beta).addcmul_(pf, ((1.0 - beta) / safe_norm)[:, None, None])
+        if need_diag:
             raw_norm = _batch([item.raw_norm for item in prepared], 0)
             self.diagnostics.gradient(params, projected_norm, raw_norm, exact_raw_norm=prepared[0].exact_raw_norm, full=full)
-            self.diagnostics.moment(params, unit, before, moment, beta)
-        return moment
+            self.diagnostics.moment(params, cosine, moment)
+        return moment, (projected_norm > 0).float()
 
     def _write_weights(self, group: dict, block: Block, params: list[Tensor], owners: list[Tensor], direction: Tensor, frames: Tensor | None) -> None:
-        """SPEC step 5: `W -= lr size lift(O)` for each member, norm-clamped and rounded once
-        (`O` itself, oriented back, in the full space, `frames` `None`);
+        """SPEC step 5: `W -= lr * radius * lift(O)` for each member (`radius` is `max_norm` when set,
+        else `||W||_F`), capped at `max_norm` and rounded once (`O` itself, oriented back, in the full space);
         on CUDA by the Triton write (`write.py`), elsewhere in eager PyTorch."""
 
         lr = group["lr"]
-        fixed_scale = None
-        if group["step_rule"] == "fixed":
-            # Muon's aspect factor on the stored [out, in] shape, times the polar factor's norm.
-            rows, cols = params[0].shape
-            fixed_scale = lr * math.sqrt(max(1.0, rows / cols) * block.rank)
-        bounds = group["norm_bounds"]
+        max_norm = group["max_norm"]
         if params[0].is_cuda:
             from .write import write_block
 
-            scale = write_block(params, block.pointer_table(params), block.side, direction, frames, lr, fixed_scale, bounds)
+            scale = write_block(params, block.pointer_table(params), block.side, direction, frames, lr, max_norm)
         else:
-            scale = _write_eager(block.side, params, direction, frames, lr, fixed_scale, bounds)
+            scale = _write_eager(block.side, params, direction, frames, lr, max_norm)
         if self.diagnostics is not None:
-            # The lift is an isometry, so `||U|| = ||O|| lr size` without a pass over `W`.
+            # The lift is an isometry, so `||U|| = ||O|| lr radius` without a pass over `W`.
             self.diagnostics.update(owners, torch.linalg.vector_norm(direction, dim=(-2, -1)) * scale)
 
 
 def _write_eager(side: str, params: list[Tensor], direction: Tensor, frames: Tensor | None, lr: float,
-                 fixed_scale: float | None, bounds: tuple) -> Tensor:
+                 max_norm: float | None) -> Tensor:
     """`write_block`'s maths without its kernel: the members are stacked, written, rounded and copied back."""
 
     lift = frame.orient(direction if frames is None else direction @ frames.float().mT, side)
     # One member is written in place; more are stacked, then copied back in one call.
     weights = params[0].unsqueeze(0) if len(params) == 1 else torch.stack(params)
-    if fixed_scale is None:
+    if max_norm is None:
         scale = lr * torch.linalg.vector_norm(weights, dim=(-2, -1), dtype=torch.float32)
     else:
-        scale = torch.full((len(params),), fixed_scale, device=weights.device)
+        scale = torch.full((len(params),), lr * max_norm, device=weights.device, dtype=torch.float32)
     written = weights.float() - scale[:, None, None] * lift
-    if bounds != (None, None):
-        # A zero write has no direction to lift along and stays zero.
+    if max_norm is not None:
         norm = torch.linalg.vector_norm(written, dim=(-2, -1), keepdim=True)
-        written = written * (norm.clamp(*bounds) / norm.clamp_min(1e-12))
+        written = written * (norm.clamp(max=max_norm) / norm.clamp_min(1e-12))
     round_into(weights, written)
     if len(params) > 1:
         torch._foreach_copy_(params, list(weights.unbind(0)))
@@ -487,13 +531,48 @@ def _matrix_shape(param: Tensor) -> torch.Size:
 
 
 def _batch(tensors: list[Tensor], item_ndim: int) -> Tensor:
+    if len(tensors) == 1:
+        tensor = tensors[0]
+        return tensor.unsqueeze(0) if tensor.ndim == item_ndim else tensor
     return torch.cat([t.unsqueeze(0) if t.ndim == item_ndim else t for t in tensors], dim=0)
+
+
+def _slice_prepared(item: Prepared, lo: int, hi: int) -> Prepared:
+    return Prepared(
+        item.projected[lo:hi],
+        None if item.aim is None else item.aim[lo:hi],
+        item.raw_norm[lo:hi],
+        exact_raw_norm=item.exact_raw_norm,
+    )
+
+
+def _chunk_entries(entries: list[tuple[int, int, Prepared]], limit: int) -> list[list[tuple[int, int, Prepared]]]:
+    """Split block entries into sub-chunks of at most `limit` matrix slices, slicing
+    3D `Prepared` tensors as zero-copy views."""
+
+    chunks: list[list[tuple[int, int, Prepared]]] = []
+    current: list[tuple[int, int, Prepared]] = []
+    used = 0
+    for start, count, item in entries:
+        offset = 0
+        while offset < count:
+            take = min(limit - used, count - offset)
+            sub = item if take == count else _slice_prepared(item, offset, offset + take)
+            current.append((start + offset, take, sub))
+            offset += take
+            used += take
+            if used == limit:
+                chunks.append(current)
+                current, used = [], 0
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def _work_bytes(param: Tensor, rank: int) -> int:
     """A matrix slice's share of its block's transient: about four fp32 copies of its moment and
-    frame, and off CUDA the eager write's stacked weight and its four fp32 temporaries (the
-    lift, the decayed copy, the scaled lift, the result); the CUDA write holds none."""
+    frame, and off CUDA the eager write's stacked weight and its fp32 temporaries (the lift,
+    scaled lift, and result); the CUDA write holds none."""
 
     rows, cols = _matrix_shape(param)
     write = 0 if param.is_cuda else (param.element_size() + 16) * rows * cols
@@ -511,10 +590,5 @@ def _holds_a_zero_matrix(params: list[Tensor]) -> bool:
                for members in by_device.values())
 
 
-def _valid_bounds(bounds) -> bool:
-    if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
-        return False
-    low, high = bounds
-    if any(side is not None and not (isinstance(side, (int, float)) and not isinstance(side, bool) and side > 0) for side in bounds):
-        return False
-    return low is None or high is None or low <= high
+def _valid_max_norm(value) -> bool:
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0)

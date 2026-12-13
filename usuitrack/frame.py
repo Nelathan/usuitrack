@@ -14,19 +14,19 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from .polar import NEWTON_SCHULZ_COEFFICIENTS, ieee_fp32, newton_schulz
+from .polar import NEWTON_SCHULZ_COEFFICIENTS, gram_polynomial, ieee_fp32, newton_schulz
 
 SIDES = ("auto", "left", "right")
 # Ranks come in multiples of the r x r polar kernel's tile, which pads to it anyway (SPEC "Coordinates").
 RANK_STEP = 32
-RANK_CAP = 256
 # A rank of half the shorter side or more takes the full space: near the memory crossover where
 # tracked state approaches full-space state, while keeping wide matrices tracked (SPEC "Coordinates").
 FULL_SHARE = 2
 
-# Polar Express's converged triple: one step pulls a near-orthonormal frame back
-# onto the Stiefel manifold (SPEC step 6).
+# Polar Express's converged triple: two steps pull a near-orthonormal frame back
+# onto the Stiefel manifold to fp32 precision (SPEC step 6).
 RETRACTION_COEFFICIENTS = (1.875, -1.25, 0.375)
+RETRACTION_SCHEDULE = (RETRACTION_COEFFICIENTS, RETRACTION_COEFFICIENTS)
 # The frame's polar: Newton-Schulz, then the retraction as one more iteration on the same Gram.
 FOLLOW_SCHEDULE = NEWTON_SCHULZ_COEFFICIENTS + (RETRACTION_COEFFICIENTS,)
 
@@ -52,12 +52,12 @@ def orient(matrix: Tensor, side: str) -> Tensor:
 
 
 def rank(shape: torch.Size, rank_fraction: float) -> int:
-    """`rank_fraction * sqrt(m n)` to the nearest multiple of `RANK_STEP`, at least one step, at most `RANK_CAP`;
+    """`rank_fraction * sqrt(m n)` to the nearest multiple of `RANK_STEP`, at least one step;
     the shorter side, the full space, once that reaches half of it (SPEC "Coordinates")."""
 
     rows, cols = shape
     steps = max(1, math.floor(rank_fraction * math.sqrt(rows * cols) / RANK_STEP + 0.5))
-    wanted = min(RANK_STEP * steps, RANK_CAP)
+    wanted = RANK_STEP * steps
     short = min(rows, cols)
     return short if FULL_SHARE * wanted >= short else wanted
 
@@ -79,23 +79,36 @@ def project_and_aim(grad: Tensor, frame: Tensor, moment: Tensor) -> tuple[Tensor
 
 
 def _retract_gram(gram: Tensor) -> Tensor:
-    """One Polar Express retraction factor `C` for a near-identity Gram `G = T^T T`,
-    so `T @ C` lands on the Stiefel manifold with `O((||G - I|| / 2)^3)` error."""
+    """Two Polar Express retraction steps on a near-identity Gram `G = T^T T`,
+    restoring orthonormality to fp32 precision (`~1e-6`) for geodesic angles up
+    to `0.45`, including rank-deficient tangents and `Q^T Q_+` overlaps."""
 
-    a, b, c = RETRACTION_COEFFICIENTS
-    correction = c * gram
-    correction.diagonal(dim1=-2, dim2=-1).add_(b)
-    correction = correction @ gram
-    correction.diagonal(dim1=-2, dim2=-1).add_(a)
-    return correction
+    return gram_polynomial(gram, RETRACTION_SCHEDULE, normalize=False)
 
 
 def retract(frame: Tensor) -> Tensor:
-    """One Polar Express step toward the nearest orthonormal frame, per frame of
-    a stack; exact enough only for a frame already within small principal angles of one."""
+    """Polar Express retraction toward the nearest orthonormal frame, per frame
+    of a stack; exact to fp32 precision for frames within moderate principal angles."""
 
     with ieee_fp32():
         return frame @ _retract_gram(frame.mT @ frame)
+
+
+def follow_eta(
+    moment: Tensor,
+    ema_weight: Tensor,
+    beta: float,
+    eta_base: float = 0.07,
+    eta_max: float = 0.30,
+) -> Tensor:
+    """Per-matrix Grassmann geodesic angle scaled by bias-corrected moment
+    coherence relative to the white-noise floor `sqrt((1 - beta) / (1 + beta))`
+    (SPEC step 6). Snaps up to `eta_max` on coherent signal and cruises near
+    `eta_base` once the moment sits at the white-noise floor."""
+
+    noise_floor = math.sqrt((1.0 - beta) / (1.0 + beta))
+    coherence = (torch.linalg.vector_norm(moment, dim=(-2, -1)) / ema_weight.clamp_min(1e-12)).clamp(0.0, 1.0)
+    return (eta_base * (coherence / noise_floor)).clamp(max=eta_max)
 
 
 class Moved(NamedTuple):
@@ -104,42 +117,89 @@ class Moved(NamedTuple):
     rotation: Tensor
     """`[r, r]`, fp32: the in-span rotation between the old and new frames as
     stored, which the moment is carried by (SPEC step 7)."""
+    aim_orthogonal_share: Tensor
+    """`||H||_F / ||A||_F` (`sin(phi)`) in `[0, 1]`, `0` when `A = 0`."""
+    overlap: Tensor
+    """`[r, r]`, fp32: raw `Q^T Q_+` overlap before retraction (reused by diagnostics)."""
 
 
-def follow(stored: Tensor, aim: Tensor, eta: float = 0.07) -> Moved:
-    """One Grassmann geodesic step of angle `eta` along the polar factor of
-    `aim`'s horizontal tangent `H = A - Q (Q^T A)` (SPEC step 6); per frame of a
-    `[b, d, r]` stack too.
+def _addmm(base: Tensor, left: Tensor, right: Tensor, *, alpha: float = 1.0) -> Tensor:
+    """`base + alpha * (left @ right)` in one fused BLAS call for 2D/3D tensors,
+    avoiding an intermediate `left @ right` allocation."""
+
+    if base.ndim == 2:
+        return torch.addmm(base, left, right, beta=1.0, alpha=alpha)
+    if base.ndim == 3:
+        return torch.baddbmm(base, left, right, beta=1.0, alpha=alpha)
+    return base + alpha * (left @ right)
+
+
+def _addmm_(acc: Tensor, left: Tensor, right: Tensor) -> Tensor:
+    """In-place `acc += left @ right` in one fused BLAS call for 2D/3D tensors."""
+
+    if acc.ndim == 2:
+        return acc.addmm_(left, right)
+    if acc.ndim == 3:
+        return acc.baddbmm_(left, right)
+    return acc.add_(left @ right)
+
+
+def follow(stored: Tensor, aim: Tensor, eta: float | Tensor = 0.07) -> Moved:
+    """One Grassmann geodesic step of angle `eta` (scalar or per-frame tensor)
+    along the polar factor of `aim`'s horizontal tangent `H = A - Q (Q^T A)`
+    (SPEC step 6); per frame of a `[b, d, r]` stack too.
 
     `H` is normalized before Newton-Schulz so scale invariance holds even for
     tiny gradients, and `U_H = polar(H)` is re-projected into `Q_perp` so any
     residual amplified on a spiky or rank-deficient `H` never leaks back into
-    the span. Since `T = Q + tan(eta) U_H` has `G_T = T^T T` within `tan(eta)^2`
-    of identity (~`1.005` at `eta = 0.07`), one Polar Express retraction on the
-    exact `r x r` Gram `G_T` restores orthonormality to `< 1e-7` in fp32, corrects
-    bf16 `Q` drift, and holds zero planes of a rank-deficient `H` at `Q`.
-    There is no `eigh` and nothing read back to the host.
+    the span. Stepping by `T = cos(eta) Q + sin(eta) U_H` is already orthonormal
+    on active planes at any `eta`; two Polar Express retraction steps on the
+    exact IEEE fp32 `r x r` Gram `G_T` restore orthonormality to `~1e-6` on
+    rank-deficient tangents (where inactive planes start at `cos^2(eta)`) and
+    correct bf16 `Q` drift, with no `eigh` and nothing read back to the host.
     """
 
     q = stored.float()
     a = aim.float()
-    h = a - q @ (q.mT @ a)
+    h = _addmm(a, q, q.mT @ a, alpha=-1.0)
     a_norm = torch.linalg.vector_norm(a, dim=(-2, -1), keepdim=True)
+    del a
     h_norm = torch.linalg.vector_norm(h, dim=(-2, -1), keepdim=True)
-    u_h = newton_schulz(h / h_norm.clamp_min(1e-30), FOLLOW_SCHEDULE)
-    u_h = torch.where(h_norm > 1e-5 * a_norm.clamp_min(1e-30), u_h, torch.zeros_like(u_h))
-    u_h = u_h - q @ (q.mT @ u_h)
+    h.div_(h_norm.clamp_min(1e-30))
+    u_h = newton_schulz(h, FOLLOW_SCHEDULE)
+    del h
 
-    tan_eta = math.tan(eta)
+    active = h_norm > 1e-5 * a_norm.clamp_min(1e-30)
+    if isinstance(eta, Tensor):
+        angle = eta.to(device=q.device, dtype=torch.float32)
+        while angle.ndim < q.ndim:
+            angle = angle.unsqueeze(-1)
+        cos_eta = torch.where(active, torch.cos(angle), 1.0)
+        sin_eta = torch.where(active, torch.sin(angle), 0.0)
+    else:
+        cos_val = torch.tensor(math.cos(eta), device=q.device, dtype=torch.float32)
+        sin_val = torch.tensor(math.sin(eta), device=q.device, dtype=torch.float32)
+        cos_eta = torch.where(active, cos_val, 1.0)
+        sin_eta = torch.where(active, sin_val, 0.0)
+
+    # Fuse re-projection and geodesic combination in one in-place BLAS call:
+    # T = cos(eta) Q + sin(eta) (U_H - Q (Q^T U_H)) = sin(eta) U_H + Q (cos(eta) I - sin(eta) Q^T U_H).
+    k = (q.mT @ u_h).mul_(-sin_eta)
+    k.diagonal(dim1=-2, dim2=-1).add_(cos_eta.squeeze(-1))
+    u_h.mul_(sin_eta)
+    _addmm_(u_h, q, k)
+    del k
+
     with ieee_fp32():
-        g_q = q.mT @ q
-        g_u = u_h.mT @ u_h
-        g_qu = q.mT @ u_h
-        g_t = g_q + tan_eta * (g_qu + g_qu.mT) + (tan_eta * tan_eta) * g_u
-        c_t = _retract_gram(g_t)
-    # Round-to-nearest, unlike the moment: the frame moves by a real angle
-    # every update, so there is no sub-ulp step to lose, and stochastic
-    # rounding measured sqrt(2) more in-span rotation.
-    new = (q @ c_t + u_h @ (tan_eta * c_t)).to(stored.dtype)
-    rotation = retract(q.mT @ new.float())
-    return Moved(new, rotation)
+        # `u_h` now holds `T = cos(eta) Q + sin(eta) U_H`; one Gram and one closing
+        # product replace separate Q/U_H Grams and lifts at equal fp32 precision.
+        c_t = _retract_gram(u_h.mT @ u_h)
+        # Round-to-nearest, unlike the moment: the frame moves by a real angle
+        # every update, so there is no sub-ulp step to lose, and stochastic
+        # rounding measured sqrt(2) more in-span rotation.
+        new = (u_h @ c_t).to(stored.dtype)
+        del u_h, c_t
+        overlap = q.mT @ new.float()
+    rotation = retract(overlap)
+    aim_orthogonal_share = (h_norm / a_norm.clamp_min(1e-30)).squeeze(-1).squeeze(-1)
+    return Moved(new, rotation, aim_orthogonal_share, overlap)

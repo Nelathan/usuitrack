@@ -27,6 +27,22 @@ def test_copy_stochastic_is_unbiased_for_sub_ulp_values():
     assert torch.isclose(target.float().mean(), source, rtol=0, atol=float(ulp) * 0.02)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton stochastic rounding runs on CUDA")
+def test_cuda_copy_stochastic_is_unbiased_and_within_one_ulp():
+    """The CUDA Triton rounding matches eager stochastic rounding in expectation and stays within 1 bf16 ulp."""
+    torch.manual_seed(0)
+    low = torch.tensor(0.01, dtype=torch.bfloat16, device="cuda")
+    ulp = torch.nextafter(low, torch.tensor(1.0, dtype=torch.bfloat16, device="cuda")) - low
+    fraction = 0.25
+    source = (low.float() + fraction * ulp.float()).expand(200_000).contiguous()
+    target = torch.empty_like(source, dtype=torch.bfloat16)
+    copy_stochastic_(target, source)
+    hits = (target > low).float().mean().item()
+    assert abs(hits - fraction) < 0.01
+    assert float((target.float() - source).abs().max()) <= float(ulp) * 1.01
+    assert torch.isclose(target.float().mean(), source[0], rtol=0, atol=float(ulp) * 0.02)
+
+
 def test_round_into_fp16_keeps_fp16_precision():
     """Stochastic rounding is bf16's bit layout; an fp16 target is rounded to
     its own grid, not to bf16's eight-times coarser one."""
@@ -195,3 +211,26 @@ def test_a_copied_optimizer_steps():
     twin.grad = torch.randn_like(twin)
     copied.step()
     assert copied.state[twin]["step"] == 2
+
+
+def test_copy_stochastic_validation_and_adamw_edge_guards():
+    with pytest.raises(ValueError, match="float32"):
+        copy_stochastic_(torch.zeros(4, dtype=torch.bfloat16), torch.zeros(4, dtype=torch.bfloat16))
+
+    p = torch.nn.Parameter(torch.randn(16))
+    for bad in (dict(lr=float("nan")), dict(eps=float("inf")), dict(betas=(0.9, 1.0)), dict(weight_decay=float("nan"))):
+        with pytest.raises(ValueError):
+            StochasticAdamW([p], **bad)
+    with pytest.raises(ValueError):
+        StochasticAdamW([{"params": [p], "betas": (0.9, float("nan"))}])
+
+    # Mixed-dtype grad (when grad_dtype allows it) and 0-element tensors fall back cleanly.
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    w = torch.nn.Parameter(torch.ones(16, device=device, dtype=torch.bfloat16))
+    w.grad_dtype = torch.float32
+    empty = torch.nn.Parameter(torch.empty(0, device=device, dtype=torch.bfloat16))
+    opt = StochasticAdamW([w, empty], lr=1e-2)
+    w.grad = torch.full((16,), 0.5, device=device, dtype=torch.float32)
+    empty.grad = torch.empty(0, device=device, dtype=torch.bfloat16)
+    opt.step()
+    assert torch.isfinite(w).all() and (w.float() < 1.0).all()

@@ -30,6 +30,8 @@ Reimplemented from those sources; not a runtime dependency.
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import Tensor
 from torch.optim import Optimizer
@@ -45,6 +47,21 @@ def copy_stochastic_(target: Tensor, source: Tensor) -> None:
     probability equal to the fraction being discarded, which is stochastic
     rounding with no branching and no extra precision.
     """
+    if source.dtype is not torch.float32:
+        raise ValueError(f"copy_stochastic_ requires a float32 source tensor, got {source.dtype}")
+    if (
+        target.is_cuda
+        and source.device == target.device
+        and target.dtype is torch.bfloat16
+        and source.dtype is torch.float32
+        and target.shape == source.shape
+        and target.is_contiguous()
+        and source.is_contiguous()
+    ):
+        from . import adamw
+
+        adamw.round_stochastic(target, source)
+        return
     result = torch.randint_like(source, dtype=torch.int32, low=0, high=(1 << 16))
     result.add_(source.view(dtype=torch.int32))
     result.bitwise_and_(-65536)  # -65536 == 0xFFFF0000 as a signed int32
@@ -103,16 +120,17 @@ class StochasticAdamW(Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0.0,
     ) -> None:
-        if lr < 0.0:
-            raise ValueError(f"lr must be non-negative, got {lr}")
-        if eps < 0.0:
-            raise ValueError(f"eps must be non-negative, got {eps}")
-        if not 0.0 <= betas[0] < 1.0 or not 0.0 <= betas[1] < 1.0:
-            raise ValueError(f"betas must each be in [0, 1), got {betas}")
-        if weight_decay < 0.0:
-            raise ValueError(f"weight_decay must be non-negative, got {weight_decay}")
+        _validate_adamw_group(dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay))
         super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay))
         self._tables: dict[tuple, tuple] = {}
+
+    def add_param_group(self, param_group: dict) -> None:
+        super().add_param_group(param_group)
+        try:
+            _validate_adamw_group(self.param_groups[-1])
+        except ValueError:
+            self.param_groups.pop()
+            raise
 
     def __setstate__(self, state):
         super().__setstate__(state)
@@ -146,7 +164,14 @@ class StochasticAdamW(Optimizer):
                 state["step"] += 1
                 scalars = (beta1, beta2, group["eps"], 1.0 - lr * group["weight_decay"],
                            lr / (1.0 - beta1 ** state["step"]), 1.0 / (1.0 - beta2 ** state["step"]) ** 0.5)
-                if p.is_cuda and p.dtype in KERNEL_DTYPES and p.is_contiguous() and p.grad.is_contiguous():
+                if (
+                    p.is_cuda
+                    and p.numel() > 0
+                    and p.dtype in KERNEL_DTYPES
+                    and p.grad.dtype is p.dtype
+                    and p.is_contiguous()
+                    and p.grad.is_contiguous()
+                ):
                     launches.setdefault((p.device, p.dtype, state["exp_avg"].dtype), []).append((p, state, scalars))
                 else:
                     _step_eager(p, state["exp_avg"], state["exp_avg_sq"], scalars)
@@ -178,3 +203,15 @@ def _step_eager(p: Tensor, avg: Tensor, square: Tensor, scalars: tuple[float, ..
     round_into(p, work)
     round_into(avg, exp_avg)
     round_into(square, exp_avg_sq)
+
+
+def _validate_adamw_group(group: dict) -> None:
+    lr, eps, betas, weight_decay = group["lr"], group["eps"], group["betas"], group["weight_decay"]
+    if not (math.isfinite(lr) and lr >= 0.0):
+        raise ValueError(f"lr must be finite and non-negative, got {lr}")
+    if not (math.isfinite(eps) and eps >= 0.0):
+        raise ValueError(f"eps must be finite and non-negative, got {eps}")
+    if not (len(betas) == 2 and all(math.isfinite(b) and 0.0 <= b < 1.0 for b in betas)):
+        raise ValueError(f"betas must each be finite and in [0, 1), got {betas}")
+    if not (math.isfinite(weight_decay) and weight_decay >= 0.0):
+        raise ValueError(f"weight_decay must be finite and non-negative, got {weight_decay}")

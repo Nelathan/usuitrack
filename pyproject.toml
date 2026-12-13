@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "usuitrack"
-version = "0.2.0"
+version = "0.3.0"
 description = "A memory-efficient matrix optimizer with moving subspace tracking for consumer-GPU training"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "Daniel Jonas Gaderbauer" }]
-dependencies = ["torch>=2.1"]
+dependencies = ["torch>=2.9"]
 classifiers = [
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
@@ -36,3 +36,6 @@ pythonpath = ["."]
 
 [tool.setuptools.packages.find]
 include = ["usuitrack*"]
+
+[tool.setuptools.package-data]
+usuitrack = ["py.typed"]

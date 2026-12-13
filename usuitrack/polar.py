@@ -20,10 +20,6 @@ NEWTON_SCHULZ_COEFFICIENTS = (
     (2.8769, -3.1427, 1.2046),
     (2.8366, -3.0525, 1.2012),
 )
-# The r x r iterations run in one Triton program per matrix up to this rank (`gram.py`): one program cannot
-# spread a wider matrix across the GPU. At 128 it is slower than the batched GEMMs' launches; at 96 faster than
-# their launches, slower than their GPU time.
-KERNEL_RANK = 96
 
 
 @contextlib.contextmanager
@@ -35,14 +31,14 @@ def ieee_fp32():
     drives small eigenvalues negative and blows up singular values by >10x
     on ill-conditioned frames or moments.
     """
-    prev = torch.backends.cuda.matmul.allow_tf32
-    if prev:
-        torch.backends.cuda.matmul.allow_tf32 = False
+    prev = torch.backends.cuda.matmul.fp32_precision
+    if prev != "ieee":
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
     try:
         yield
     finally:
-        if prev:
-            torch.backends.cuda.matmul.allow_tf32 = True
+        if prev != "ieee":
+            torch.backends.cuda.matmul.fp32_precision = prev
 
 
 def newton_schulz(matrix: Tensor, schedule: tuple[tuple[float, float, float], ...] = NEWTON_SCHULZ_COEFFICIENTS) -> Tensor:
@@ -61,26 +57,33 @@ def newton_schulz(matrix: Tensor, schedule: tuple[tuple[float, float, float], ..
     return polar.mT if transposed else polar
 
 
-def gram_polynomial(gram: Tensor, schedule: tuple[tuple[float, float, float], ...]) -> Tensor:
-    """`C` with `X C` the schedule's last iterate, from `G = X^T X` `[..., r, r]`: on CUDA up
-    to `KERNEL_RANK` the Triton kernel (`gram.py`), elsewhere this loop."""
+def gram_polynomial(gram: Tensor, schedule: tuple[tuple[float, float, float], ...], *, normalize: bool = True) -> Tensor:
+    """`C` with `X C` the schedule's last iterate, from symmetric `G = X^T X` `[..., r, r]`:
+    on CUDA by the Triton kernels (`gram.py`), elsewhere this loop. With `normalize=False`,
+    skips Frobenius scaling (used for near-identity Polar Express retraction)."""
 
-    if gram.is_cuda and gram.shape[-1] <= KERNEL_RANK:
+    if gram.is_cuda:
         from .gram import polynomial
 
-        return polynomial(gram, schedule)
-    # Newton-Schulz's Frobenius normalization of X: ||X||^2 = trace G.
-    scale = gram.diagonal(dim1=-2, dim2=-1).sum(-1).sqrt().clamp_min(1e-7).reciprocal()[..., None, None]
+        return polynomial(gram, schedule, normalize=normalize)
     eye = torch.eye(gram.shape[-1], device=gram.device, dtype=gram.dtype)
-    c = scale * eye
-    m = gram * scale.square()
+    if normalize:
+        # Newton-Schulz's Frobenius normalization of X: ||X||^2 = trace G.
+        scale = gram.diagonal(dim1=-2, dim2=-1).sum(-1).sqrt().clamp_min(1e-7).reciprocal()[..., None, None]
+        m = gram * scale.square()
+    else:
+        scale = None
+        m = gram
+    c = None
     # With M = C^T G C the iterate's Gram, an iteration is C <- P C, M <- P^2 M:
     # every factor is a polynomial in G, so they commute.
+    steps = len(schedule)
     with ieee_fp32():
-        for a, b, coefficient in schedule:
+        for step, (a, b, coefficient) in enumerate(schedule):
             p = a * eye + b * m + coefficient * (m @ m)
-            c = p @ c
-            m = p @ (p @ m)
+            c = (p if scale is None else p * scale) if c is None else (p @ c)
+            if step < steps - 1:
+                m = p @ (p @ m)
     return c
 
 
@@ -109,4 +112,4 @@ def unit_polar(moment: Tensor) -> Tensor:
     where it lands.
     """
 
-    return balanced_polar(moment) * (1.0 / math.sqrt(min(moment.shape[-2:])))
+    return balanced_polar(moment).mul_(1.0 / math.sqrt(min(moment.shape[-2:])))
