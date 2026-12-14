@@ -153,7 +153,13 @@ def _blend_pass(held, projected, scale, out, partials, beta, stride, num_chunks,
         tl.store(partials + slot + 1, tl.sum(h * h))
 
 
-def blend_moment(held: Tensor, projected: Tensor, beta: float, need_cosine: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
+def blend_moment(
+    held: Tensor,
+    projected: Tensor,
+    beta: float,
+    need_cosine: bool = False,
+    projected_norm: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor | None]:
     """SPEC step 3 on CUDA: `M = beta * held + (1 - beta) * projected / ||projected||_F`
     in one fused pass, allocating only the fp32 output `moment` (1x instead of 6x fp32 copies).
     When `need_cosine`, accumulates `<projected, held>` and `||held||^2` in the same pass
@@ -163,7 +169,8 @@ def blend_moment(held: Tensor, projected: Tensor, beta: float, need_cosine: bool
     proj_c = projected.contiguous()
     b = held_c.shape[0]
     stride = held_c.numel() // b
-    projected_norm = torch.linalg.vector_norm(proj_c, dim=(-2, -1), dtype=torch.float32)
+    if projected_norm is None:
+        projected_norm = torch.linalg.vector_norm(proj_c, dim=(-2, -1), dtype=torch.float32)
     safe_proj_norm = projected_norm.clamp_min(1e-12)
     scale = (1.0 - beta) / safe_proj_norm
     out = torch.empty(held_c.shape, device=held_c.device, dtype=torch.float32)

@@ -17,7 +17,7 @@ from torch.optim import Optimizer
 
 from . import frame
 from .diagnostics import Diagnostics, weight_reads as _weight_reads
-from .polar import unit_polar
+from .polar import ieee_fp32, unit_polar
 from .stochastic import round_into
 
 # The frame's Grassmann geodesic angle per step, in radians (SPEC step 6):
@@ -170,6 +170,7 @@ class UsuiTrack(Optimizer):
         self._group_of: dict[Tensor, dict] = {}
         self._block_of: dict[Tensor, tuple[Block, int, int]] = {}
         self._max_norms: list[float | None] | None = None
+        self._loaded_fp32: dict[Tensor, dict[str, Tensor]] | None = None
         self._frame_generators: dict[torch.device, torch.Generator] = {}
         owner = weakref.ref(self)
 
@@ -283,6 +284,7 @@ class UsuiTrack(Optimizer):
             if not block.full:
                 block.buffers["frame"] = torch.zeros(total, length, block.rank, device=device, dtype=dtype)
                 block.buffers["ema_weight"] = torch.zeros(total, device=device, dtype=torch.float32)
+                block.buffers["alignment"] = torch.zeros(total, block.rank, block.rank, device=device, dtype=torch.float32)
         state = self.state[param]
         slot = start if param.ndim == 2 else slice(start, start + count)
         for name, buffer in block.buffers.items():
@@ -291,10 +293,33 @@ class UsuiTrack(Optimizer):
 
     def load_state_dict(self, state_dict: dict) -> None:
         self._max_norms = [group["max_norm"] for group in self.param_groups]
+        # PyTorch's `Optimizer.load_state_dict` casts every non-`step` float tensor in
+        # `state` to `param.dtype`, which would quantize fp32 `ema_weight` and `alignment`
+        # on bf16/fp16 models. Preserve their fp32 tensors keyed by live param for `_after_load`.
+        fp32_state: dict[Tensor, dict[str, Tensor]] = {}
+        saved_state = state_dict.get("state", {})
+        saved_groups = state_dict.get("param_groups", [])
+        if len(saved_groups) == len(self.param_groups):
+            for live_group, saved_group in zip(self.param_groups, saved_groups, strict=True):
+                saved_params = saved_group.get("params", ())
+                if len(live_group["params"]) != len(saved_params):
+                    continue
+                for param, pid in zip(live_group["params"], saved_params, strict=True):
+                    entry = saved_state.get(pid)
+                    if isinstance(entry, Mapping):
+                        kept = {
+                            k: entry[k]
+                            for k in ("ema_weight", "alignment")
+                            if k in entry and isinstance(entry[k], Tensor)
+                        }
+                        if kept:
+                            fp32_state[param] = kept
+        self._loaded_fp32 = fp32_state
         try:
             super().load_state_dict(state_dict)
         finally:
             self._max_norms = None
+            self._loaded_fp32 = None
 
     def _after_load(self, _optimizer: Optimizer) -> None:
         self._pending.clear()
@@ -315,14 +340,19 @@ class UsuiTrack(Optimizer):
                     raise ValueError(f"UsuiTrack: the checkpoint tracks a frame for a {tuple(param.shape)} matrix that now steps in its full space; this optimizer is left half-loaded")
                 if "frame" not in loaded and not self._is_full(param, group):
                     raise ValueError(f"UsuiTrack: the checkpoint has a full-space moment for a {tuple(param.shape)} matrix that is now subspace-tracked; this optimizer is left half-loaded")
+                fp32 = self._loaded_fp32.get(param, {}) if self._loaded_fp32 is not None else {}
                 if "frame" in loaded:
                     self._hold_frame(param, loaded["frame"])
-                    if "ema_weight" in loaded:
-                        self.state[param]["ema_weight"].copy_(loaded["ema_weight"])
+                    if "ema_weight" in fp32 or "ema_weight" in loaded:
+                        src = fp32["ema_weight"] if "ema_weight" in fp32 else loaded["ema_weight"]
+                        self.state[param]["ema_weight"].copy_(src.to(device=param.device, dtype=torch.float32))
                     else:
                         # Legacy checkpoint without ema_weight: treat non-zero loaded moments as warmed up.
                         warmed = (loaded["moment"].abs().amax(dim=(-2, -1)) > 0).to(torch.float32)
                         self.state[param]["ema_weight"].copy_(warmed)
+                    if "alignment" in fp32 or "alignment" in loaded:
+                        src = fp32["alignment"] if "alignment" in fp32 else loaded["alignment"]
+                        self.state[param]["alignment"].copy_(src.to(device=param.device, dtype=torch.float32))
                 else:
                     self._bind_state(param)
                 self.state[param]["moment"].copy_(loaded["moment"])
@@ -440,7 +470,43 @@ class UsuiTrack(Optimizer):
         slices = [block.slice(member) for member in members]
         owners = [block.params[member][0] for member in members]
         beta = group["beta"]
-        moment, active = self._blend_moment(owners, block.take("moment", index), prepared, beta, block.full)
+        held_moment = block.take("moment", index)
+        projected = _batch([item.projected for item in prepared], 2)
+
+        speed = None
+        s_new = None
+        projected_norm = None
+        cosine = None
+        if prepared[0].aim is not None:
+            # Strictly lagged gate from S_{t-1} before observing Z_t; S_t updates from
+            # sym((M_{t-1}/||M||)^T (Z_t/||Z||)) and rotates into Q_+ at step 7 (SPEC steps 6-7).
+            s_prev = block.take("alignment", index)
+            speed = frame.soft_gate(s_prev)
+            mn = torch.linalg.vector_norm(held_moment, dim=(-2, -1), dtype=torch.float32)
+            projected_norm = torch.linalg.vector_norm(projected, dim=(-2, -1), dtype=torch.float32)
+            safe_mn = mn.clamp_min(1e-12)
+            safe_zn = projected_norm.clamp_min(1e-12)
+            with ieee_fp32():
+                if held_moment.is_cuda and held_moment.dtype is projected.dtype:
+                    k = torch.bmm(held_moment.mT, projected, out_dtype=torch.float32)
+                else:
+                    k = held_moment.float().mT @ projected.float()
+                if self.diagnostics is not None:
+                    # tr(M^T Z) == <Z, M>, avoiding a second pass over `[b, p, r]` for cosine.
+                    cosine = (k.diagonal(dim1=-2, dim2=-1).sum(dim=-1) / safe_zn) / safe_mn
+                # Sequential division avoids mn * zn overflow/underflow without extra [b, p, r] copies.
+                k.div_(safe_mn[:, None, None]).div_(safe_zn[:, None, None])
+                k_sym = 0.5 * (k + k.mT)
+                del k
+            has_both = (mn > 1e-12) & (projected_norm > 1e-12)
+            s_new = torch.where(has_both[:, None, None], beta * s_prev + (1.0 - beta) * k_sym, s_prev)
+            del k_sym
+
+        moment, active = self._blend_moment(
+            owners, held_moment, projected, prepared, beta, block.full,
+            projected_norm=projected_norm, cosine=cosine,
+        )
+        del held_moment, projected
         frames = None if block.full else block.take("frame", index)
         direction = unit_polar(moment)
         self._write_weights(group, block, slices, owners, direction, frames)
@@ -451,34 +517,53 @@ class UsuiTrack(Optimizer):
             ema_weight = beta * block.take("ema_weight", index) + (1.0 - beta) * active
             eta = frame.follow_eta(moment, ema_weight, beta, TRACKER_ETA, TRACKER_ETA_MAX)
             aims = _batch([item.aim for item in prepared], 2)
-            moved = frame.follow(frames, aims, eta)
-            del aims
+            moved = frame.follow(frames, aims, eta, speed=speed)
+            del aims, speed
             if self.diagnostics is not None:
                 self.diagnostics.frame_move(owners, frames, moved)
-            # SPEC step 7: the frame is stored, the moment follows its in-span
-            # rotation, then is rounded once.
+            # SPEC step 7: the frame is stored, the moment and alignment matrix
+            # follow its in-span rotation, then the moment is rounded once.
             block.put("frame", index, moved.frame)
             block.put("ema_weight", index, ema_weight)
             moment = moment @ moved.rotation
+            with ieee_fp32():
+                s_rot = moved.rotation.mT @ s_new @ moved.rotation
+                s_rot = 0.5 * (s_rot + s_rot.mT)
+            block.put("alignment", index, s_rot)
         block.put_rounded("moment", index, moment)
 
-    def _blend_moment(self, params: list[Tensor], held: Tensor, prepared: list[Prepared], beta: float, full: bool) -> tuple[Tensor, Tensor]:
+    def _blend_moment(
+        self,
+        params: list[Tensor],
+        held: Tensor,
+        projected: Tensor,
+        prepared: list[Prepared],
+        beta: float,
+        full: bool,
+        *,
+        projected_norm: Tensor | None = None,
+        cosine: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
         """SPEC step 3: `M = beta M + (1 - beta) Z / ||Z||`, in fp32 until the commit.
         Returns `(moment, active)` where `active` (`[b]`, fp32) is `1` on nonzero projected gradients."""
 
-        projected = _batch([item.projected for item in prepared], 2)
         need_diag = self.diagnostics is not None
+        need_cosine = need_diag and cosine is None
         if held.is_cuda:
             from .write import blend_moment
 
-            moment, projected_norm, cosine = blend_moment(held, projected, beta, need_cosine=need_diag)
+            moment, projected_norm, computed_cosine = blend_moment(
+                held, projected, beta, need_cosine=need_cosine, projected_norm=projected_norm
+            )
+            if need_cosine:
+                cosine = computed_cosine
         else:
             pf = projected.float()
-            projected_norm = torch.linalg.vector_norm(pf, dim=(-2, -1))
+            if projected_norm is None:
+                projected_norm = torch.linalg.vector_norm(pf, dim=(-2, -1))
             safe_norm = projected_norm.clamp_min(1e-12)
             before = held.float()
-            cosine = None
-            if need_diag:
+            if need_cosine:
                 cosine = ((pf * before).sum(dim=(-2, -1)) / safe_norm) / torch.linalg.vector_norm(before, dim=(-2, -1)).clamp_min(1e-12)
             moment = before.mul(beta).addcmul_(pf, ((1.0 - beta) / safe_norm)[:, None, None])
         if need_diag:
@@ -576,7 +661,7 @@ def _work_bytes(param: Tensor, rank: int) -> int:
 
     rows, cols = _matrix_shape(param)
     write = 0 if param.is_cuda else (param.element_size() + 16) * rows * cols
-    return write + 16 * (rows + cols) * rank
+    return write + 16 * ((rows + cols) * rank + rank * rank)
 
 
 def _holds_a_zero_matrix(params: list[Tensor]) -> bool:

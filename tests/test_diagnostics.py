@@ -97,18 +97,19 @@ def test_tracker_health_reads_measure_participation_aim_share_and_speed():
     assert d1["transport_speed"] == pytest.approx(0.0, abs=1e-6)
     assert d1["moment_participation"] == pytest.approx(1.0 / r, rel=1e-4)
 
-    # Step 2: M_1 is rank-1, so A_2 = G_2^T M_1 is rank-1 and turns 1 of r planes
-    # at the coherence-scaled startup cap (~sin(TRACKER_ETA_MAX) / sqrt(r)).
+    # Step 2: M_1 is rank-1, so A_2 = G_2^T M_1 is rank-1, and S_1 = 0 sets D = 0.5*I,
+    # turning 1 of r planes by atan(0.5 * tan(TRACKER_ETA_MAX)).
     from usuitrack.optimizer import TRACKER_ETA_MAX
 
     w.grad = torch.randn_like(w)
     opt.step()
     d2 = opt.pop_diagnostics()
     assert 0.0 < d2["aim_orthogonal_share"] <= 1.0
-    assert d2["transport_speed"] == pytest.approx(math.sin(TRACKER_ETA_MAX) / math.sqrt(r), rel=5e-2)
+    half_snap = math.sin(math.atan(0.5 * math.tan(TRACKER_ETA_MAX)))
+    assert d2["transport_speed"] == pytest.approx(half_snap / math.sqrt(r), rel=5e-2)
     assert d2["moment_participation"] > 1.0 / r
 
-    # Step 3: M_2 is now full-rank, so A_3 = G_3^T M_2 moves all r planes (~sin(eta_3)).
+    # Step 3: M_2 is now full-rank, so A_3 = G_3^T M_2 moves all r planes modulated by soft_gate(S_2).
     from usuitrack import frame
     from usuitrack.optimizer import TRACKER_ETA
 
@@ -117,4 +118,4 @@ def test_tracker_health_reads_measure_participation_aim_share_and_speed():
     d3 = opt.pop_diagnostics()
     eta3 = frame.follow_eta(opt.state[w]["moment"], opt.state[w]["ema_weight"], 0.95, TRACKER_ETA, TRACKER_ETA_MAX)
     assert 0.0 < d3["aim_orthogonal_share"] <= 1.0
-    assert d3["transport_speed"] == pytest.approx(math.sin(float(eta3)), rel=5e-2)
+    assert 0.25 * math.sin(float(eta3)) < d3["transport_speed"] <= math.sin(float(eta3)) * 1.02

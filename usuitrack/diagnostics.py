@@ -62,7 +62,8 @@ READS = {
     ),
     "transport_speed": (
         "Per-plane Grassmann turn ||Q_+ - Q(Q^T Q_+)||_F / sqrt(r) per step on tracked "
-        "matrices: equals sin(eta) when all r planes move, lower when H is rank-deficient or zero."
+        "matrices: bounded by sin(eta) on persistent full-rank aims, lower when smooth "
+        "alignment gating brakes bouncing modes or H is rank-deficient."
     ),
 }
 
