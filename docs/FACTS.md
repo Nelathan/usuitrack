@@ -237,6 +237,27 @@ Evaluated `arXiv:2608.01284v4` (*Training nGPT*, Dec 2026) schedules (`log15` wi
 
 Under `target_rad`, one fixed scalar `θ = 0.00707 rad` holds `norm_ratio` invariant across `r = 32 → 64 → 256` (`0.643/0.654/0.660` @500) and improves `gap` monotonically (`0.0112 → 0.0098 → 0.0071`, `-33%` vs `fixed` at `full`), whereas `fixed` overheats `full` by `2.83×` (`cos = -0.114`, finishing worse than `r=64`).
 
+### Smooth `eigh`-free post-polar alignment gate (`soft_raw`, 2026-12-14)
+
+4-model validation (seed 1) comparing raw `G_t^T M_{t-1}` (`-1`), binary `eigh` post-polar hold (`P_+(S_{t-1})`), smooth `eigh`-free `soft_raw` (`D = 0.5 * (I + s (s^2 + tau^2 I)^{-1/2})`, `s = S / ||S||_F`, `tau = 0.5 / r`; shipped `1174457`), and AB2 midpoint aim (`arm/ab2` `50cd86e`):
+
+| lane (metric, lower is better) | `raw` (`-1`) | `hold_gate` (`eigh`) | **`soft_raw` (`eigh`-free)** | `ab2` (`arm/ab2`) |
+|---|---:|---:|---:|---:|
+| `belief_train` (`gap @2.5k`, `r=32`, `0.00707 / 0.90`, `outputs/design_space/crossed/`) | `0.0112` (`234s`) | **`0.0098`** (`271s`) | `0.0110` (`249s`, `cap 0.412`) | `0.0113` (`250s`, `b12 0.875`) |
+| `olmicro-275m` (`tgt / Δsrc @1k`, `4e-4 / 0.95`, `outputs/olmicro275_packed_wsd1k_*_s1.log`) | **`2.2609 / +0.2256`** | `2.2656 / +0.2328` (`txwlmh1r`, `0.570s`) | `2.2645 / +0.2347` (`fpayj6tf`, `0.557s`) | **`2.2620 / +0.2334`** (`0ya7eacn`, `0.556s`) |
+| `genome_train` (`nll @2.5k`, `0.006 / 0.95`, `outputs/genome_prok_v2_ce_rad006_*_s1.json`) | `3.7564` (`870.5s`) | `3.7551` (`tvh6cvt9`, `888.5s`) | **`3.7542`** (record, `57ab5bkf`, `881.6s`) | `3.7557` (`3n2dd587`, `880.4s`) |
+| `nanodit` (`HO / LU @6k`, `0.0025 / 0.98`, `rf=0.10`, seed 41) | `1.22979 / 1.27274` (`482.2 img/s`) | `1.22558 / 1.26891` (`448.0 img/s`) | **`1.22464 / 1.26808`** (`469.2 img/s`, `ada SV1 45.4%`) | — (120-step `cap 0.718`, `453.9 img/s`) |
+
+- **Post-polar vs pre-polar (`belief_train`, matched `0.00707 / 0.90`, `outputs/belief_hold_prepolar*_rf005_s1.json`):** post-polar exact `eigh` (`0.0098`) beat both pre-polar zero-`eigh` (`0.0105`) and pre-polar exact `eigh` (`0.0109`), proving wall shielding inside `polar(H)`.
+- **Un-whitened `S_raw` vs whitened `S_cos` (`outputs/tools/aim_sensor_probe.py`):** `S_cos = EMA(sym(polar(M)^T polar(Z)))` had `0.007` correlation with true capture velocity (`0.97×` white-noise floor), whereas `S_raw` had `0.30` (`1.46×` above noise floor).
+- **`v0.3.1` (`1174457`, folded `C_H (tan η D)` + CUDA `bmm(out_dtype=fp32)` + free `tr(K)` cosine) `olmicro-1.4b` packed 1k WSD (`outputs/olmicro_1.4b_packed_wsd1k_v031_lr*_s1.log`):**
+  - **`lr=5e-5`** (`6ci41dvd`, `beta=0.95`, `rf=0.05`, Molegrad ON): target `@100 1.7987`, `@200 1.7181`, `@500 1.7151`, **final `@1k 1.7083`** (vs best LoRA `r=52, lr=2e-4` `1.7183`, `-0.0101`), source **`2.4856 (+0.1385)`** (`-0.0201` less forgetting than LoRA `+0.1586`), **`2.88 s/step`** (`11.4%` faster than LoRA `3.25 s/step`), peak alloc **`7.19 GB`** (`-561 MB` vs LoRA `7.75 GB`; optimizer peak `4.51` vs `4.61 GB` on Dec 8), state `379.5 MB` (`+13.7 MB` for 160 `[r, r]` fp32 `alignment` buffers), `norm_ratio = 1.00008`, `nonfinite_grads = 0`.
+  - `lr=1e-4` (`klasyp0c`, `beta=0.95`, `rf=0.05`, Molegrad ON): target `@100 1.7546`, `@200 1.6983`, `@500 1.7063`, final `@1k 1.7087`, source `2.5091 (+0.1620)`, `2.88 s/step`, peak alloc `7.19 GB`, state `379.5 MB`, `norm_ratio = 1.00027`, `nonfinite_grads = 0`.
+- **`v0.3.1` (`1174457`) `step()` microbench** (RTX 4070 SUPER, `torch 2.15.0+cu134`, bf16, Molegrad pending leaves):
+  - `olmicro-1.4b c=0.05`: `64.05 ms` (`diag=F`) / `65.83 ms` (`diag=T`), `111.0 MiB` transient (`diag` overhead cut from `+7.16 ms` to `+1.78 ms`).
+  - `nanodit-d768x24 c=0.10`: `27.98 ms` (`diag=F`) / `29.66 ms` (`diag=T`), `135.6 MiB` transient (`c=0.05`: `13.99 / 16.98 ms`, `105.0 MiB`).
+  - `27b-2layers c=0.05` (`r=256,480`): `63.09 ms` (`diag=F`) / `65.18 ms` (`diag=T`), `169.5 MiB` transient; `moe-1layer c=0.05` (`E=128`): `33.07 / 34.25 ms`, `169.9 MiB`.
+
 ---
 
 ## Kernel & step performance (V2 & fast-step)

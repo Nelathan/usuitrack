@@ -3,6 +3,37 @@
 Topic doc for PLAN group X, opened 2026-11-13. It holds this line's questions,
 framing and candidate reads; measured numbers go to FACTS, closures to `docs/archive/`.
 
+## Status (2026-12-14 — Persistence-aim anti-tracking audit & smooth `eigh`-free gate `soft_raw`, shipped `1174457`)
+
+The open risk noted under `G_t^T M_{t-1}` (item 2 below: sign flips under negative `grad_moment_cosine`) was audited across four regimes (`belief_train`, `olmicro-275m`, `genome_train`, and `nanodit` 24L DiT), decomposed mathematically, and closed with the smooth `eigh`-free post-polar speed matrix `soft_raw` (`docs/archive/frame-and-subspace.md`, commit `1174457`):
+
+### 1. The `{-1, 0, +1}` aim ladder is a quadrature rule on unit-polar limit cycles
+
+Under unit-polar steps (`‖U_t‖ = 1` regardless of `‖M_t‖`), step length `η` does not shrink as `g → 0`. Even at infinite batch size (`σ = 0`), any mode whose weight reaches `~η` of a valley floor enters a deterministic limit cycle (curvature adapts to `h ~ 1/η` by progressive sharpening, so lowering `lr` across trainable values cannot flip `cos > 0`; only cooldown breaks it because `lr` drops faster than `h` re-sharpens). Expanding `E[w_{t+1}^2] = E[w_t^2]` for any stationary quadratic mode with noise-free gradient `ḡ` gives three exact quadrature identities:
+
+| Statistic | Stationary wall | Behavior / Aim |
+|---|---|---|
+| Endpoint `E[ḡ_{t+1} u_t]` | `-(ηh/2) E[u²] < 0` | **Raw `G_t^T M_{t-1}` (`-1`)**: runs anti-PCA on every equilibrated mode, actively ejecting `Q` below random capture when `cos < 0`. |
+| Trapezoid `½E[(ḡ_t + ḡ_{t+1}) u_t]` | **`0`** | **True neutral hold (`0`)**: vanishes identically on any stationary self-excited wall while staying positive on drift or externally driven modes. |
+| Start `E[ḡ_t u_t]` | `+(ηh/2) E[u²] > 0` | **Same-batch `polar(M^T Z)` / lagged Oja `G_t^T Z_{t-1}` (`+1`)**: locks `Q` onto bouncing walls (lagged Oja stays positive whenever `ηh < (2β−1)/(2β)` of the stability edge, `44–49%` for `β ∈ [0.90, 0.98]`). |
+
+### 2. Why `nanodit` splits from `olmicro-275m` / `belief_train` / `genome_train` (mode-local barrier)
+
+- On **pretrained fine-tuning (`olmicro-275m`)** and well-conditioned **`belief_train` / `genome_train`**, stiff oscillating directions are genuinely "done" canyon walls; repelling (`-1`) or holding (`0`) lets `Q` spend its rank budget on softer unlearned directions, while `+1` alignment (`polar(M^T Z)` or lagged `polar(S_{t-1})`) regresses all three (`belief +14%`, `olmicro +0.018` target / `+0.046` source, `genome +0.0056` NLL).
+- On **from-scratch `nanodit` (`d=768`, `r/p = 1/8`)**, a 300-step lag-autocorrelation and cross-batch trapezoid-work probe at step 5000 proves that the uncaptured layers (`qkv`, `10.out`, `conv_in`, `time_mlp`) have `DC = 0` (`C(40..160) ≈ 0`), ~10-step oscillation (`C(1) = +0.14..+0.41`, `C(5) = -0.09..-0.28`), and `W_trap ≈ 0` (`|t| <= 1.19`) — **statistically indistinguishable from self-excited walls**. Thus no mode-local sign law (including slow persistence or a trapezoid work gate) can capture `nanodit`'s walls while repelling `olmicro`'s.
+- Yet raw `G_t^T M_{t-1}` hurts `nanodit` severely (`+0.012` HO, `cap = 0.188`, `0.10` on `qkv`, dumping load onto full-space `ada_proj.1` SV1 `74.7%`) because those ~10-step oscillations ride on the exact same narrow activation subspace `span(X)` that carries weak feature drift (~40× smaller per step than the bounce amplitude).
+
+### 3. Why smooth post-polar `soft_raw` (`eigh`-free) beats binary `eigh`, pre-polar, whitened `S_cos`, and `ab2`
+
+- **Post-polar wall shielding beats pre-polar (`polar(H) @ D` vs `polar(H @ D)`):** Inside `polar(H)`, braked wall columns still claim `v_wall` during orthogonalization, automatically projecting persistent columns orthogonal to quarantined walls before `D` brakes the wall columns. On `belief_train` (`0.00707 / 0.90`), post-polar exact `eigh` (`0.0098`) beat both pre-polar zero-`eigh` (`0.0105`) and pre-polar exact `eigh` (`0.0109`).
+- **Why un-whitened `S_raw` beats whitened `S_cos` (`polar(M)^T polar(Z)`):** Real-spectrum sensor probes (`outputs/tools/aim_sensor_probe.py`) showed `S_cos` compresses high-energy bouncing walls down to noise modes (correlation with true capture velocity `0.007`, white-noise floor `0.97×`), stalling capture at `0.31`. Un-whitened `S_raw = EMA(sym((M/‖M‖)^T (Z/‖Z‖)))` preserves the energy contrast (`0.30` correlation, `1.46×` above noise floor).
+- **Smooth `eigh`-free rational gate `soft_raw` (shipped `1174457`, SPEC step 6):** Normalize `s = S_{t-1} / max(‖S_{t-1}‖_F, 1e-30)`, set `tau = 0.5 / r`, and compute `D = 0.5 * (I + s (s^2 + tau^2 I)^{-1/2})` via `gram_polynomial(..., FOLLOW_SCHEDULE)` in exact IEEE fp32 (`cond(s^2 + tau^2 I) <= 1 + 4 r^2`, `<= 5e-5` spectral error for `r <= 64` and `<= 4e-3` up to `r = 256`, zero `eigh`, exact scale invariance and `O(r)` gauge equivariance). Fold `tan(eta) * D` into `C_H` so `V = H (C_H tan(eta) D)` costs zero extra `[d, r]` GEMMs and retract `T = Q + (V - Q(Q^T V))` with 2-step Polar Express (`G_T` eigenvalues in `[1, sec^2(eta)]`).
+- **Result across all 4 regimes (seed 1, `FACTS.md`):** `soft_raw` beats raw on `belief_train` (`0.0110` vs `0.0112`, `249s` vs `eigh` `271s`), sets an all-time record on `genome_train` (`3.7542` vs `3.7551` `eigh` / `3.7564` raw), beats `eigh` on `olmicro-275m` (`2.2645` vs `2.2656`, `+2.3%` faster), and beats `eigh` at all 6/6 checkpoints on `nanodit` (`1.22464` HO / `1.26808` LU vs `1.22558 / 1.26891`, `-0.00515 / -0.00467` vs raw, `ada_proj.1` SV1 `45.4%` vs `48.6%` `eigh` / `74.7%` raw, `+21.2 img/s` faster even before folding).
+- **Dropped candidates:**
+  - Binary `eigh` column deletion (`U_H @ P_+(S_{t-1})`): required `eigh` and hard-deleted near-zero modes; beaten by smooth `soft_raw` on 3 of 4 models (`genome`, `olmicro-275m`, `nanodit`).
+  - AB2 Midpoint Aim (`P_t = (3 O_{t-1} - O_{t-2}) / 2`, preserved on branch `arm/ab2` `50cd86e`): cancels `1 - ρ_1` of endpoint bias with zero gate and shines on fine-tuning (`olmicro-275m 2.2620 / +0.2334`, `belief b12 0.875`), but trailed `soft_raw` on both pretrains (`genome 3.7557`, `belief 0.0113`) and on `nanodit` (`cap 0.718` vs `0.836`, `-21 img/s` from extra `unit_polar`).
+  - Tikhonov-regularized `polar(H)` (`belief 0.0125`, damped weak drifting modes while leaving walls fast) and scalar brake (`belief 0.0126`, froze `spd = 0.001–0.002`).
+
 ## Status (2026-12-06 — X1, X2, X3 closed and shipped)
 
 - **Shipped (`a80593d`, `390ac6f`; `docs/archive/frame-and-subspace.md`, "persistence aim `G_t^T M_{t-1}` and Grassmann geodesic replace the energy aim and twin"):**

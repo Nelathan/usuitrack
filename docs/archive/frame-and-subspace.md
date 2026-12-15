@@ -666,3 +666,16 @@ PLAN R1, S1, V1, 2026-12-06 (`a3ca4ec`, `18a4a34`, and the S1 commit). Four foll
 - **V1 (`Z / ||Z||_F` kept):** Unnormalized `Z` (`z_raw`) slightly trailed `Z / ||Z||_F` on `elsa` after step 200 (`.0180` vs `.0177`) and on `olmicro-275m` (`z6sfiqq5`) tied target (`2.2231` vs `2.2235`) at `+0.010` worse source (`3.2020` vs `3.1920`) without burst protection; `z_softclip` also trailed (`.0182`) and added state.
 - **S1 (`release_matrix_grads` accumulation):** With `Z = G_o Q` and `A = G_o^T M_{t-1}` both linear in `G`, multiple micro-batch backwards under `release_matrix_grads=True` accumulate directly into pending buffers identically to summing `G`.
 
+
+---
+
+## CLOSED -- smooth `eigh`-free post-polar alignment gate (`soft_raw`) prevents anti-tracking ejection
+
+PLAN Group X follow-up, 2026-12-14 (shipped in `1174457`, SPEC steps 3, 6, 7). Under unit-polar steps, equilibrated curvature walls enter deterministic limit cycles whose endpoint correlation `E[ḡ_{t+1} u_t] = -(ηh/2) E[u^2] < 0` flips raw `G_t^T M_{t-1}` negative, causing anti-PCA ejection below random capture on noisy pretraining streams (`nanodit` plateau capture `0.188`, `ada_proj.1` SV1 `74.7%`). Conversely, `+1` sign alignment (`polar(M^T Z)` or lagged `polar(S_{t-1})`) locks onto bouncing walls and regresses `belief_train` (`+14%`), `olmicro-275m` (`+0.018` target / `+0.046` source), and `genome_train` (`+0.0056` NLL).
+
+Adding a strictly lagged fp32 symmetric alignment EMA `S = EMA(sym((M_{t-1}/‖M‖)^T (Z_t/‖Z‖)))` rotated with the frame (`R_s^T S R_s`) and modulating `polar(H)` **post-polar** with the smooth, `eigh`-free, `O(r)`-equivariant speed matrix `D = 0.5 * (I + s (s^2 + tau^2 I)^{-1/2})` (`s = S / max(‖S‖_F, 1e-30)`, `tau = 0.5 / r`, via `gram_polynomial(..., FOLLOW_SCHEDULE)`) in `T = Q + (V - Q(Q^T V))`, `V = H (C_H tan(eta) D)`:
+- **Preserves post-polar wall shielding** (braked wall columns still claim `v_wall` inside `polar(H)`, pushing active columns orthogonal to quarantined walls — pre-polar `polar(H @ P)` lost `0.0098 -> 0.0109` on `belief_train`) and **un-whitened energy contrast** (whitened `S_cos` collapsed to `0.007` velocity correlation vs `0.30` for `S_raw`).
+- **Needs zero `eigh`, zero binary column deletion, and zero extra `[d, r]` GEMMs** (`tan(eta) D` folds into `C_H`; CUDA `bmm(m^T, z, out_dtype=fp32)` computes `M^T Z` and free `tr(K)` `grad_moment_cosine` with zero extra `[b, p, r]` fp32 allocations).
+- **Measured wins across all 4 regimes:** beats raw on `belief_train` (`0.0110` vs `0.0112`), sets an all-time record on `genome_train` (`3.7542` vs `3.7551` `eigh` / `3.7564` raw), beats binary `eigh` on `olmicro-275m` (`2.2645` vs `2.2656`, `+2.3%` faster), and beats binary `eigh` at all 6/6 checkpoints on `nanodit` (`1.22464 / 1.26808` vs `1.22558 / 1.26891`, `-0.00515 / -0.00467` vs raw, `ada_proj.1` SV1 `45.4%` vs `48.6%` / `74.7%`). AB2 Midpoint Aim (`P_t = (3 O_{t-1} - O_{t-2}) / 2`) is archived on local branch `arm/ab2` (`50cd86e`).
+
+

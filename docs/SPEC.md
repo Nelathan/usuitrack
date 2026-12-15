@@ -26,8 +26,9 @@ results and usage.
 - **Energy is not persistence.** Same-batch gradient energy `G^T G` squares batch
   noise (`E[G^T G] = E[G]^T E[G] + Cov(G)`) and pins the frame onto high-variance
   chatter and sharp curvature walls. Crossing today's gradient with yesterday's
-  moment `G_t^T M_{t-1}` cancels batch variance and actively repels bouncing
-  directions off the frame.
+  moment `G_t^T M_{t-1}` cancels batch variance, while the lagged smooth
+  alignment gate `D = soft_gate(S_{t-1})` brakes oscillating walls toward hold
+  rather than ejecting the frame into the gradient nullspace.
 
 ## Coordinates
 
@@ -107,11 +108,11 @@ Every step executes in exact order below (phase one: steps 1–2; phase two: ste
 raw gradient G
   1. sanitize G
   2. project Z = G_o Q and form persistence aim A = G_o^T M_{t-1}; release G
-  3. accumulate projected EMA M_t of unit-norm Z / ||Z||_F
+  3. accumulate projected EMA M_t of unit-norm Z / ||Z||_F and update symmetric alignment EMA S_t
   4. compute balanced polar direction O_t = unit_polar(M_t) (Aurora + 5-step NS)
   5. scale by ||W||_F (max_norm=None) or max_norm, lift through Q, write & cap W
-  6. move frame Q -> Q_+ by coherence-scaled angle eta_t along polar(H), H = A - Q(Q^T A)
-  7. rotate M_t by stored-frame overlap R_s = retract(Q^T Q_+) and commit M_+
+  6. move frame Q -> Q_+ by coherence-scaled angle eta_t along polar(H) gated post-polar by D = soft_gate(S_{t-1})
+  7. rotate M_t by R_s = retract(Q^T Q_+) and S_t by R_s^T S_t R_s; commit M_+ and S_+
 ```
 
 The entire weight update reads one held frame `Q_t`. The frame moves only after
@@ -155,19 +156,21 @@ gradient agree with the recent persistent trend?"* Two causal consequences follo
    is independent of batch `t`'s noise, so
    `E[G_t^T M_{t-1}] = E[G]^T E[M_{t-1}]`. Zero-mean batch chatter cancels in
    expectation instead of occupying slots in `Q`.
-2. **Signed repulsion off bouncing walls.** Because `G_t^T M_{t-1}` is signed
-   (not positive semidefinite like `G^T G`), any sharp direction that overshoots
-   flips sign (`<Z_t, M_{t-1}> < 0`) and pushes `Q` off that wall into calmer,
-   persistent bulk directions. The frame sweeps the weight matrix's bulk instead
-   of locking onto its top-`r` edge and tolerates higher learning rates with less
-   oscillation.
+2. **Smooth braking on bouncing walls.** Under unit-polar steps, sharp valley
+   walls that reach the stability edge oscillate across steps (`<Z_t, M_{t-1}> < 0`).
+   Unmodulated `G_t^T M_{t-1}` runs anti-PCA on those modes and can eject `Q`
+   below random capture on noisy pretraining streams. Step 6's lagged smooth
+   alignment gate `D = soft_gate(S_{t-1})` brakes negative-alignment modes
+   toward zero motion while keeping positive persistent modes moving at full
+   speed — preventing both wall lock-in and anti-tracking ejection.
 
 Because both `Z_t` and `A_t` are strictly linear in `G_o`, micro-batches
 accumulate into the exact full-batch `Z` and `A` without holding `G`, and
 Molegrad computes both identically from activations and output gradients
 ("Molegrad"). Moreover, `M_{t-1}` is already an EMA over `~1 / (1 - beta)` steps,
-so the aim is denoised without keeping any extra frame-moment state; a tracked
-matrix holds only `frame`, `moment`, and a scalar fp32 `ema_weight`.
+so the aim is denoised without keeping any ambient-sized frame-moment buffer; a
+tracked matrix holds `frame`, `moment`, a scalar fp32 `ema_weight`, and an
+`r x r` fp32 symmetric alignment matrix `alignment` (`S`).
 
 ### 3. Accumulate momentum
 
@@ -177,9 +180,23 @@ $$M_t = \beta M_{t-1} + (1 - \beta)\frac{Z_t}{\|Z_t\|_F},\qquad \beta = 0.95.$$
 
 There is no EMA bias correction on the step direction: step 4's polar map
 discards `M_t`'s overall scale, so an early moment steps as far as a warmed-up
-one. Tracked matrices also maintain the scalar running EMA weight
-$w_t = \beta w_{t-1} + (1 - \beta)\,\mathbf{1}[\|Z_t\|_F > 0]$ ($w_0 = 0$) so
-step 6 can read bias-corrected moment coherence $\|M_t\|_F / w_t$.
+one. Tracked matrices also maintain two small fp32 statistics:
+- a scalar running EMA weight
+  $w_t = \beta w_{t-1} + (1 - \beta)\,\mathbf{1}[\|Z_t\|_F > 0]$ ($w_0 = 0$) so
+  step 6 can read bias-corrected moment coherence $\|M_t\|_F / w_t$; and
+- an `r x r` symmetric mode-alignment EMA $S_t$ ($S_0 = 0$) tracking the
+  normalized cross-step agreement between the held moment and incoming projected
+  gradient:
+
+$$K_t = \tfrac{1}{2}\!\left(\hat M_{t-1}^\top \hat Z_t + \hat Z_t^\top \hat M_{t-1}\right),\qquad
+\hat M_{t-1} = \frac{M_{t-1}}{\|M_{t-1}\|_F},\quad \hat Z_t = \frac{Z_t}{\|Z_t\|_F},$$
+
+$$S_t = \begin{cases}\beta S_{t-1} + (1 - \beta)\,K_t & \|M_{t-1}\|_F > 10^{-12}\text{ and }\|Z_t\|_F > 10^{-12},\\ S_{t-1} & \text{otherwise.}\end{cases}$$
+
+Step 6 reads the strictly lagged $S_{t-1}$ before $K_t$ enters $S_t$, preserving
+zero same-batch variance bias. Because $\operatorname{tr}(M_{t-1}^\top Z_t) = \langle Z_t, M_{t-1}\rangle$,
+diagnostics also read `grad_moment_cosine` directly from $M_{t-1}^\top Z_t$
+without a second pass over `[p, r]`.
 
 **Average first, orthogonalize once.** A batch's singular spectrum carries signal:
 strong planes align with the expected gradient while noise planes stay small.
@@ -316,19 +333,38 @@ coherent learning until updates approach an ulp.
 
 Full-space matrices have no frame and skip steps 6 and 7's rotation. For a
 tracked matrix, extract the exact Grassmann horizontal component of the
-persistence aim `A_t` (strictly orthogonal to `Q_t`), normalize it to avoid fp32
-underflow on tiny gradients, take its polar factor, and re-project into `Q_perp`:
+persistence aim `A_t` (strictly orthogonal to `Q_t`) and normalize it to avoid
+fp32 underflow on tiny gradients:
 
-$$H_t = A_t - Q_t(Q_t^\top A_t),\qquad
-U_H = \operatorname{polar}\!\left(\frac{H_t}{\|H_t\|_F}\right),\qquad
-U_H \leftarrow U_H - Q_t(Q_t^\top U_H).$$
+$$H_t = A_t - Q_t(Q_t^\top A_t),\qquad \hat H_t = \frac{H_t}{\max(\|H_t\|_F, 10^{-30})}.$$
 
-`U_H` is zeroed whenever `||H_t||_F <= 1e-5 ||A_t||_F` (guarding both `A_1 = 0`
-on step 1 and fp32 roundoff when `A_t` lies wholly inside `Q_t`). The tangent
-polar uses `FOLLOW_SCHEDULE`: step 4's five Newton-Schulz iterations plus one
-converged Polar Express retraction step `(1.875, -1.25, 0.375)` on the exact IEEE
-fp32 `r x r` Gram. Re-projecting `U_H` removes any small in-span component
-amplified on a spiky or rank-deficient `H_t`.
+Frame motion is zeroed whenever `||H_t||_F <= 1e-5 ||A_t||_F` (guarding both
+`A_1 = 0` on step 1 and fp32 roundoff when `A_t` lies wholly inside `Q_t`).
+The tangent polar $U_H = \hat H_t C_H$ uses `FOLLOW_SCHEDULE`: step 4's five
+Newton-Schulz iterations plus one converged Polar Express retraction step
+`(1.875, -1.25, 0.375)` on the exact IEEE fp32 `r x r` Gram $\hat H_t^\top \hat H_t$.
+
+**Smooth post-polar alignment gate (`soft_gate`).** From the strictly lagged
+symmetric alignment EMA $S_{t-1}$, form a smooth, `eigh`-free, $O(r)$-equivariant
+speed matrix $D_{t-1} \in \mathbb R^{r\times r}$ with eigenvalues in $(0, 1)$
+(or $0.5 I$ when $S_{t-1} = 0$):
+
+$$s = \frac{S_{t-1}}{\max(\|S_{t-1}\|_F,\; 10^{-30})},\qquad \tau = \frac{0.5}{r},\qquad
+D_{t-1} = \frac{1}{2}\!\left(I + s\,(s^2 + \tau^2 I)^{-1/2}\right),$$
+
+computing $(s^2 + \tau^2 I)^{-1/2}$ via `gram_polynomial(..., FOLLOW_SCHEDULE)`
+in exact IEEE fp32 (symmetrizing $s (s^2 + \tau^2 I)^{-1/2}$ before shifting).
+Normalizing $S_{t-1}$ first makes $D_{t-1}$ scale-invariant at every rank and
+bounds $\operatorname{cond}(s^2 + \tau^2 I) \le 1 + 4 r^2$, so `FOLLOW_SCHEDULE`
+converges without eigendecomposition (`<= 5e-5` spectral error for `r <= 64`,
+`<= 4e-3` up to `r = 256`, with benign shrinkage toward `0.5` at larger ranks).
+Persistent modes ($\lambda(S_{t-1}) > 0$) approach speed `1`, oscillating walls
+($\lambda(S_{t-1}) < 0$) brake smoothly toward `0`, and un-whitened $S_{t-1}$
+keeps the energy contrast that separates real bouncing walls from noise modes.
+Applying $D_{t-1}$ *after* `polar(H)` preserves **wall shielding**: inside
+`polar(H)`, braked wall columns still claim their ambient direction during
+orthogonalization, forcing active persistent columns orthogonal to quarantined
+walls before $D_{t-1}$ damps the wall columns.
 
 Size the Grassmann geodesic angle per matrix from the bias-corrected moment
 coherence relative to the exact asymptotic white-noise floor of a unit-norm EMA,
@@ -344,49 +380,54 @@ to `sqrt(p_noise)` once the optimizer reaches a noise-dominated plateau. Scaling
 by `1 / sqrt(p_noise)` makes the cruise speed independent of `beta`: coherent
 signal snaps `Q_t` onto the task subspace in ~10 steps instead of spending
 50–100 steps lifting updates through random directions, while the plateau
-automatically cruises near `0.07` so the frame keeps rotating into shifting
-residual gradients rather than stalling in a stale slice.
+automatically cruises calmly so the frame keeps rotating into shifting residual
+gradients rather than stalling in a stale slice.
 
-Step `Q_t` by $\eta_t$ along the Grassmann geodesic toward `U_H`,
-$T = \cos(\eta_t)\,Q_t + \sin(\eta_t)\,U_H$. On active planes (`U_H^T U_H = I`),
-$T$ is already orthonormal at any $\eta_t$; on inactive planes of a
-rank-deficient `H_t`, $G_T = T^T T$ has eigenvalue $\cos^2(\eta_t) \ge 0.91$.
-Two Polar Express retraction steps on the exact IEEE fp32 `r x r` Gram `G_T`
-restore orthonormality to `~1e-6` in fp32 for both full-rank and rank-deficient
-tangents with no eigendecomposition and no host sync:
+Fold $\tan(\eta_t)\,D_{t-1}$ into the `r x r` polar factor $C_H$ so the
+modulated horizontal step costs one `[d, r] @ [r, r]` multiply, then re-project
+into $Q_\perp$ (removing any in-span residual amplified on spiky or
+rank-deficient `H_t`) and add $Q_t$:
 
-$$G_T = \cos^2(\eta_t)\,Q_t^\top Q_t + \cos(\eta_t)\sin(\eta_t)\,(Q_t^\top U_H + U_H^\top Q_t) + \sin^2(\eta_t)\,U_H^\top U_H,$$
+$$V_t = \hat H_t\,\bigl(C_H\,(\tan(\eta_t)\,D_{t-1})\bigr),\qquad
+T = Q_t + \bigl(V_t - Q_t(Q_t^\top V_t)\bigr) = V_t + Q_t\,(I - Q_t^\top V_t).$$
+
+Because $D_{t-1}$ has eigenvalues in $[0, 1]$, every eigenvalue of the exact
+IEEE fp32 Gram $G_T = T^\top T = I + \tan^2(\eta_t)\,D_{t-1}(U_\perp^\top U_\perp)D_{t-1}$
+lies in $[1, \sec^2(\eta_t)]$ (`<= 1.096` at $\eta_{\max} = 0.30$) for both
+full-rank and rank-deficient tangents. Two Polar Express retraction steps on
+$G_T$ restore orthonormality to fp32 precision (for $\eta \le 0.45$) and correct
+bf16 `Q_t` drift with no eigendecomposition and no host sync:
+
 $$C_1 = P(G_T),\qquad C_T = C_1\,P(C_1^\top G_T C_1),\qquad P(G) = 1.875 I - 1.25 G + 0.375 G^2,$$
-$$Q_+ = Q_t(\cos(\eta_t)\,C_T) + U_H(\sin(\eta_t)\,C_T).$$
+$$Q_+ = T C_T.$$
 
-Including `Q_t^T Q_t` and `Q_t^T U_H` corrects bf16 drift in `Q_t` on every step;
-including `U_H^T U_H` holds inactive planes of a rank-deficient tangent at `Q_t`.
 `Q_+` is stored round-to-nearest in the parameter dtype (stochastic rounding adds
 in-span rotation drift). A matrix that receives no gradient on a step is skipped:
-its frame, moment, `ema_weight`, and weight hold.
+its frame, moment, `ema_weight`, `alignment`, and weight hold.
 
 ### 7. Transport and commit momentum
 
-The moment rides with the moving frame. In the shared subspace, its coordinates
-are transported onto `Q_+` by the orthogonal rotation of the overlap between the
-held and newly stored frames:
+The moment and alignment matrix ride with the moving frame. In the shared
+subspace, coordinates are transported onto `Q_+` by the orthogonal rotation of
+the overlap between the held and newly stored frames:
 
-$$M_+ = M_t R_s,\qquad R_s = \operatorname{retract}(Q_t^\top Q_+).$$
+$$M_+ = M_t R_s,\qquad S_+ = \tfrac{1}{2}\!\left(R_s^\top S_t R_s + (R_s^\top S_t R_s)^\top\right),\qquad R_s = \operatorname{retract}(Q_t^\top Q_+).$$
 
 Only the orthogonal polar factor `R_s` is applied — never the raw overlap `Q_t^T Q_+`,
 whose symmetric part would apply a principal-angle cosine contraction and bleed
 momentum energy. Stored coordinates and singular values therefore pass through
 the frame move unchanged.
 
-For an exact fp32 horizontal geodesic step, `Q_t^T Q_+ = C_T` is symmetric
-positive definite so `R_s = I`. Rounding `Q_+` into bf16 breaks that symmetry and
-twists coordinates inside the span; `R_s` removes that bf16 twist.
+For an exact fp32 horizontal step (`Q_t^T T = I`), `Q_t^T Q_+ = C_T` is symmetric
+positive definite so `R_s = I` for any speed matrix `D`. Rounding `Q_+` into
+bf16 breaks that symmetry and twists coordinates inside the span; `R_s` removes
+that bf16 twist.
 
 Because `M_t` must be blended in `Q_t`, used to write `W` through `Q_t`, and
 rotated only once `Q_+` is stored, `M_t` stays fp32 from step 3 through step 7
 and rounds into storage exactly once — stochastically in bf16 (so rotation
 rounding does not accumulate a directional bias), round-to-nearest in other
-dtypes.
+dtypes. `S_+` is stored directly in fp32.
 
 ## Two-phase execution
 
@@ -418,8 +459,9 @@ grouped in parameter order into blocks (`Block`), closing a block whenever addin
 the next parameter would exceed `BLOCK_BYTES` (256 MiB estimated transient work)
 or `BLOCK_MEMBERS` (65535 slices, matching CUDA's third grid axis). Each block
 allocates one contiguous `[b, ...]` buffer per state tensor (`moment`, plus
-`frame` and scalar fp32 `ema_weight` for tracked blocks), and each parameter's
-`optimizer.state[param]` entry is a view into that buffer.
+`frame`, scalar fp32 `ema_weight`, and `[r, r]` fp32 `alignment` for tracked
+blocks), and each parameter's `optimizer.state[param]` entry is a view into
+that buffer.
 
 Phase two runs as batched kernels over block buffers, so kernel launch count
 scales with distinct matrix shapes rather than matrix count. Partial steps (where
@@ -524,6 +566,7 @@ non-contiguous or fp64 tensors, eager PyTorch runs the same math.
 | `frame` | `[n, r]` | `[m, r]` | parameter dtype |
 | `moment` | `[m, r]` | `[n, r]` | parameter dtype |
 | `ema_weight` | `()` (scalar) | `()` (scalar) | `float32` |
+| `alignment` | `[r, r]` | `[r, r]` | `float32` |
 
 Full-space matrices store `moment` alone (`[max(m, n), s]`). 3D `[k, m, n]`
 parameters prepend `k` to each shape. State tensors are views into their block's
@@ -533,6 +576,11 @@ and `torch.optim.AdamW`), and step tensor in the fallback optimizer.
 
 **`load_state_dict` contract:**
 - Configured `max_norm` values are preserved across loads (configuration, not state).
+- fp32 `ema_weight` and `alignment` state tensors are preserved at full fp32
+  precision across loads even on bf16/fp16 models.
+- Checkpoints saved before `alignment` (or `ema_weight`) was added load cleanly
+  with zeroed `alignment` (`D = 0.5 * I` until the EMA warms up) and
+  `ema_weight = 1` on nonzero moments.
 - Pending prepared work and unconsumed Molegrad leaves are cleared.
 - State is repacked into fresh blocks and Molegrad modules rebind to the new
   state views automatically.
@@ -560,7 +608,7 @@ which is a total count. No read makes an extra pass over a full matrix.
 | `nonfinite_grads` | total count of matrix gradients with non-finite raw norm sanitized since the last pop. |
 | `moment_participation` | mean normalized participation ratio `(tr(M^T M))^2 / (r ||M^T M||_F^2)` in `(0, 1]` of the blended moment `M_t`: reads rank utilization inside the frame (near `1/r` when collapsed onto one mode, toward `1` when coherent momentum fills all `r` planes). |
 | `aim_orthogonal_share` | `||H||_F / ||A||_F = sin(phi)` in `[0, 1]` on tracked matrices: fraction of the persistence aim `A_t = G_o^T M_{t-1}` lying outside `Q` (`0` when `A_t = 0`). |
-| `transport_speed` | per-plane Grassmann turn `||Q_+ - Q(Q^T Q_+)||_F / sqrt(r)` per step on tracked matrices: equals `sin(eta)` when all `r` planes move, lower when `H` is rank-deficient or zero. |
+| `transport_speed` | per-plane Grassmann turn `||Q_+ - Q(Q^T Q_+)||_F / sqrt(r)` per step on tracked matrices: bounded by `sin(eta)` on persistent full-rank aims, lower when smooth alignment gating brakes bouncing modes or `H` is rank-deficient. |
 
 `usuitrack.diagnostics.READS` carries a one-line guide for every key. Custom
 diagnostics can subclass `usuitrack.diagnostics.Diagnostics` and override its
@@ -597,11 +645,14 @@ Passing `roles={param: role_name}` adds per-role `stable_rank/<role>`,
 3. **Random orthonormal initialization at group build:** eliminates first-step
    full-gradient fits so Molegrad never materializes `G` on any step and avoids
    step-0 batch-variance lock-in.
-4. **Persistence aim with a Grassmann geodesic:** turning `Q` by a
+4. **Persistence aim with smooth post-polar alignment gating:** turning `Q` by a
    coherence-scaled angle `eta_t` (`0.07` rad cruise up to `0.30` rad on
-   coherent signal) along `polar(H)` of `A_t = G_o^T M_{t-1}` cancels `Cov(G)`
-   variance bias, repels overshooting walls, needs no `eigh`, no host sync, and
-   no frame-moment buffers, and is exact under Molegrad and micro-batch
+   coherent signal) along `polar(H)` of `A_t = G_o^T M_{t-1}` modulated
+   post-polar by `D = soft_gate(S_{t-1})` cancels `Cov(G)` variance bias, brakes
+   oscillating walls toward neutral hold instead of locking onto them or
+   ejecting `Q` below random capture, preserves post-polar wall shielding and
+   exact `O(r)` gauge equivariance, needs no `eigh`, no host sync, and no
+   ambient frame-moment buffers, and is exact under Molegrad and micro-batch
    accumulation.
 5. **Moving-frame momentum transport:** rotating `M_t` by the stored overlap's
    orthogonal factor `R_s` preserves coordinates and singular values through

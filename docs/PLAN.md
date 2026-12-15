@@ -15,14 +15,15 @@ run yet; each "how to settle" is a proposal, not an agreed arm.
 
 Can the frame's rank evolve faster, and is energy the right thing for it to
 follow? Question, gates, the paper behind it and the candidate reads:
-`docs/topics/subspace-evolution.md`. State (2026-12-06): **X1, X2, and X3
-closed** (`docs/archive/frame-and-subspace.md`, "persistence aim `G_t^T M_{t-1}`
-and Grassmann geodesic replace the energy aim and twin"; shipped in `a80593d`). `G_t^T M_{t-1}`
-cancels `Cov(G)` variance bias, repels overshooting walls, drops `Y`/`S`
-buffers (`-29.4%` matrix state on `olmicro-275m`), makes Molegrad exact
-(`X^T (delta M_{t-1})`) and linear in `G`, beats `twin` on both `elsa` 12L and
-`olmicro-275m-base`, and unlocks 2x LR headroom (`2.2273` 2-seed mean at `4e-4`
-vs `twin` `2.2407`).
+`docs/topics/subspace-evolution.md`. State (2026-12-14): **X1, X2, X3, and the
+anti-tracking audit closed** (`docs/archive/frame-and-subspace.md`; persistence
+aim shipped in `a80593d`, smooth `eigh`-free post-polar alignment gate
+`soft_raw` shipped in `1174457`). `G_t^T M_{t-1}` cancels `Cov(G)` variance bias
+and makes Molegrad exact (`X^T (delta M_{t-1})`), while `soft_raw` brakes
+oscillating curvature walls smoothly without `eigh` or binary column deletion
+(beating raw on `belief_train`, setting a record on `genome_train`, and beating
+binary `eigh` on `genome_train`, `olmicro-275m`, and `nanodit`). AB2 midpoint
+aim is archived on branch `arm/ab2` (`50cd86e`).
 
 - X4. Does aggregate-then-polar reach the attention lock-in wall? Predates the
   persistence-aim + coherence-scaled tracker and may already be solved by it;
