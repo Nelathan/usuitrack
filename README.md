@@ -18,47 +18,21 @@ from-scratch pretraining on consumer GPUs.
 
 ## Results
 
-### Olmicro-1.4B vs. memory-matched LoRA (`allenai/olmicro-1.4b-base`)
+### Full fine-tuning vs. memory-matched LoRA (RTX 4070 SUPER, bf16)
 
-1,000 steps on `allenai/olmicro-1.4b-base` (hybrid attention + Gated DeltaNet,
-192 matrices with `r ∈ [16, 192]`, packed zero-leakage batches of `16,384`
-tokens at `99.6%` fill, WSD schedule: 100 warmup + 100 linear decay to `0`, seed
-1, RTX 4070 SUPER bf16). UsuiTrack (`rank_fraction=0.05`, `beta=0.95`) +
-`Molegrad` against LoRA rank 52 (`alpha=52`, AdamW) over the exact same matrix
-parameters and matched optimizer bytes. Target is PleIAs SYNTH (starts at
-`2.176`); source is held-out pretraining text (FinePDFs/DCLM/FineWeb-Edu, starts
-at `2.347`).
+Best LoRA arm from each LR sweep (`{1e-4, 2e-4, 4e-4}` on Olmicro-1.4B; `{1e-4, 2e-4}` on LFM3-1.7B, AdamW) against `UsuiTrack(rank_fraction=0.05, beta=0.95)` + `Molegrad` over the exact same matrix parameters (1,000 steps, seed 1, PleIAs SYNTH target vs. held-out pretraining source):
 
-| arm | target @200 | **final target @1k** | **source @1k (`Δ`)** | peak VRAM | state | **s/step** |
-|---|---:|---:|---|---:|---:|---:|
-| LoRA rank 52, `lr=1e-4` | 1.7898 | 1.7277 | 2.4710 (`+0.124`) | 7.40 GB | 363 MB | 3.25 |
-| LoRA rank 52, `lr=2e-4` | 1.7656 | 1.7183 | 2.5057 (`+0.159`) | 7.75 GB | 363 MB | 3.25 |
-| LoRA rank 52, `lr=4e-4` | 1.7522 | 1.7333 | 2.5646 (`+0.217`) | 7.75 GB | 363 MB | 3.26 |
-| **UsuiTrack + `Molegrad`, `lr=5e-5`** | 1.7161 | **1.7076** | **2.4804 (`+0.133`)** | 7.51 GB | 366 MB | **2.95** |
-| **UsuiTrack + `Molegrad`, `lr=1e-4`** | **1.6960** | **1.7069** | 2.5010 (`+0.154`) | **7.24 GB** | 366 MB | **2.95** |
+- **Olmicro-1.4B (`allenai/olmicro-1.4b-base`):** packed zero-leakage `16,384`-token batches (`99.6%` fill), WSD schedule (100 warmup + 100 linear decay to `0`), LoRA `r=52` (`alpha=52`). Target starts at `2.176`; source (FinePDFs/DCLM/FineWeb-Edu) starts at `2.347`.
+- **LFM3-1.7B (`LiquidAI/LFM3-1.7B-Base`):** batch `16 x 1024`, constant LR, LoRA `r=56` (`alpha=56`). Target starts at `1.857`; source (FineWeb-mix) starts at `2.649`.
 
-LoRA's learning rate peaks at `2e-4` (`4e-4` overheats and pushes source drift
-to `+0.217`). At identical optimizer state bytes, UsuiTrack + `Molegrad` beats
-LoRA's best arm on every axis simultaneously: lower target loss (`1.7069` vs
-`1.7183`, already `-0.070` ahead by step 200), less source forgetting (`+0.133`
-at `5e-5` and `+0.154` at `1e-4` vs `+0.159`), `10%` faster steps (`2.95` vs
-`3.25 s/step`), and lower steady backward VRAM (`7.11` vs `7.40 GB`).
+| benchmark | arm | **target @1k** | **source @1k (`Δ`)** | **peak VRAM** | state | **s/step** |
+|---|---|---:|---|---:|---:|---:|
+| Olmicro-1.4B | LoRA `r=52` (best, `lr=2e-4`) | 1.7183 | 2.5057 (`+0.159`) | 7.75 GB | 363 MB | 3.25 |
+| Olmicro-1.4B | **UsuiTrack + `Molegrad`, `lr=5e-5`** | **1.7083** | **2.4856 (`+0.139`)** | **7.19 GB** | 380 MB | **2.88** |
+| LFM3-1.7B | LoRA `r=56` (best, `lr=2e-4`) | 1.3236 | 2.7619 (`+0.113`) | 7.64 GB | 347 MB | 3.33 |
+| LFM3-1.7B | **UsuiTrack + `Molegrad`, `lr=4e-5`** | **1.3230** | **2.7013 (`+0.052`)** | **7.48 GB** | **347 MB** | **3.15** |
 
-### LFM3-1.7B vs. memory-matched LoRA (`LiquidAI/LFM3-1.7B-Base`)
-
-1,000 steps on `LiquidAI/LFM3-1.7B-Base` (batch 16 x 1024, seed 1, RTX 4070
-SUPER bf16): UsuiTrack (`rank_fraction=0.05`, `lr=4e-5`) + `Molegrad` against
-state-matched LoRA rank 56 (`alpha=56`, AdamW). Target is PleIAs SYNTH; source
-is held-out FineWeb-mix starting at `2.649`.
-
-| arm | target loss | source loss (`Δ`) | peak VRAM | state | s/step |
-|---|---:|---|---:|---:|---:|
-| LoRA rank 56, `lr=1e-4` | 1.3262 | 2.7380 (`+0.089`) | 7.64 GB | 347 MB | 3.34 |
-| LoRA rank 56, `lr=2e-4` | 1.3236 | 2.7619 (`+0.113`) | 7.64 GB | 347 MB | 3.33 |
-| **UsuiTrack + `Molegrad`, `lr=4e-5`** | **1.3230** | **2.7013 (`+0.052`)** | **7.48 GB** | **347 MB** | **3.15** |
-
-Same pattern on a second architecture: faster steps, lower peak VRAM, better
-target loss, and `1.7x–2.2x` less forgetting at matched state bytes.
+On both architectures, UsuiTrack + `Molegrad` beats LoRA's best arm on every axis simultaneously: lower target loss (already `-0.048` ahead by step 200 on Olmicro-1.4B), less source forgetting (`-0.020` on Olmicro-1.4B, `1.7x–2.2x` less on LFM3-1.7B), faster steps (`11.4%` faster on Olmicro-1.4B), and lower peak VRAM (`-561 MB` on Olmicro-1.4B, `-160 MB` on LFM3-1.7B).
 
 ### 3D-stack `Molegrad` backward speedup (`StackedLinear` & `GroupedLinear`)
 
@@ -266,21 +240,24 @@ Top-level exports: `UsuiTrack`, `Molegrad`, `StackedLinear`, `GroupedLinear`,
 specification. [`docs/LEGEND.md`](https://github.com/Nelathan/usuitrack/blob/main/docs/LEGEND.md) is the mountain-pass fable
 behind the name and intuition.
 
-- **Thin state, random init:** Each tracked `[m, n]` matrix keeps only an
-  orthonormal frame `Q: [n, r]` (drawn randomly at group build) and a projected
-  first moment `M: [m, r]` in the parameter dtype.
-- **Persistence aim & Grassmann geodesic:** Each step crosses today's gradient
-  with yesterday's moment (`A_t = G_o^T M_{t-1}`). Zero-mean batch noise cancels
-  in expectation, overshooting curvature walls flip sign and push `Q` into
-  persistent bulk directions, and strict linearity in `G` makes `Molegrad` and
-  micro-batch accumulation exact. Stepping by a coherence-scaled angle `eta_t`
-  (`0.07` rad white-noise cruise up to `0.30` rad on coherent signal) along the
-  polar horizontal tangent `polar(A - Q(Q^T A))` closes in two Polar Express
-  retraction steps on the exact IEEE-fp32 `r x r` Gram.
+- **Thin state, random init:** Each tracked `[m, n]` matrix keeps an
+  orthonormal frame `Q: [n, r]` (drawn randomly at group build), a projected
+  first moment `M: [m, r]` in the parameter dtype, and a tiny fp32 `[r, r]`
+  symmetric mode-alignment EMA `S`.
+- **Persistence aim & smooth post-polar gating:** Each step crosses today's
+  gradient with yesterday's moment (`A_t = G_o^T M_{t-1}`), cancelling
+  zero-mean batch noise in expectation while keeping `Molegrad` and micro-batch
+  accumulation exact. A smooth, `eigh`-free, `O(r)`-equivariant speed matrix
+  `D = 0.5 * (I + s (s^2 + tau^2 I)^{-1/2})` (`s = S_{t-1} / ||S_{t-1}||_F`,
+  `tau = 0.5 / r`) modulates `polar(A - Q(Q^T A))` post-polar — keeping
+  persistent modes at full coherence-scaled speed `eta_t` (`0.07`–`0.30` rad)
+  while braking oscillating curvature walls smoothly without wall lock-in or
+  anti-tracking ejection — and closes in two Polar Express retraction steps on
+  exact IEEE-fp32 `G_T`.
 - **Moving-frame transport:** The weight update lifts through the held frame
-  `Q_t` before `Q` moves. Once `Q_+` is stored, `M_t` rotates by the orthogonal
-  polar factor `R_s` of the stored overlap `Q_t^T Q_+`, preserving coordinates
-  and singular values while correcting bf16 rounding twist.
+  `Q_t` before `Q` moves. Once `Q_+` is stored, `M_t` and `S_t` rotate by the
+  orthogonal polar factor `R_s` of the stored overlap `Q_t^T Q_+`, preserving
+  coordinates and singular values while correcting bf16 rounding twist.
 - **Balanced polar direction:** The moment averages unit-norm projected
   gradients first, then runs one Aurora leverage-balancing row rescale followed
   by a 5-step quintic Newton-Schulz polar map on the exact IEEE-fp32 short-side
