@@ -39,8 +39,8 @@ DEFAULT_SOURCE_HF_DATASET = "HuggingFaceFW/finepdfs_50BT-dclm_30BT-fineweb_edu_2
 DEFAULT_FALLBACK_LR = 1e-4
 DEFAULT_FALLBACK_BETAS = (0.95, 0.95)
 DEFAULT_FALLBACK_GRAD_CLIP_NORM = 10.0
-DEFAULT_LORA_RANK = 44
-DEFAULT_LORA_ALPHA = 44
+DEFAULT_LORA_RANK = 16
+DEFAULT_LORA_ALPHA = 32
 
 ParamScope = Literal["full", "broad-no-embeddings", "matrices-no-embeddings"]
 BatchingMode = Literal["eos_packed_no_mask", "synth_right_padded_no_mask", "synth_packed"]
@@ -513,8 +513,30 @@ def install_state_matched_lora(
         raise RuntimeError(f"LoRA injected {len(adapter_named)} adapter tensors for {len(matrix_named)} target matrices")
     if sum(param.numel() for _name, param in adapter_named) != expected_adapter_params:
         raise RuntimeError("LoRA adapter parameter count does not match the selected matrix shapes")
-    if any(param.dtype != matrix_dtype for _name, param in adapter_named):
-        raise RuntimeError(f"LoRA adapters must remain in the model dtype {matrix_dtype}")
+    # Standard PEFT/HF practitioner precision on bf16 base models: fp32 adapters
+    # with fp32 AdamW moments (avoiding bf16 RTN stalling) while casting the tiny
+    # [r, d] adapter weight to the activation dtype per matmul (matching AMP
+    # bf16 autocast without upcasting full [T, d] activations to fp32).
+    from peft.tuners.lora.layer import LoraLayer
+
+    class _AmpLoraLinear(torch.nn.Linear):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            w = self.weight.to(x.dtype) if self.weight.dtype != x.dtype else self.weight
+            b = self.bias.to(x.dtype) if self.bias is not None and self.bias.dtype != x.dtype else self.bias
+            return torch.nn.functional.linear(x, w, b)
+
+    for module in model.modules():
+        if isinstance(module, LoraLayer):
+            module.cast_input_dtype_enabled = False
+            for adapter_dict in (module.lora_A, module.lora_B):
+                for sub in adapter_dict.values():
+                    if isinstance(sub, torch.nn.Linear):
+                        sub.weight.data = sub.weight.data.float()
+                        if sub.bias is not None:
+                            sub.bias.data = sub.bias.data.float()
+                        sub.__class__ = _AmpLoraLinear
+    if any(param.dtype != torch.float32 for _name, param in adapter_named):
+        raise RuntimeError("LoRA adapters must be float32")
 
     for _name, param in fallback_named:
         param.requires_grad_(True)

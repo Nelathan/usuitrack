@@ -75,7 +75,7 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         self.assertTrue(all(param.ndim != 2 for _name, param in fallback))
         self.assertEqual({id(param) for _name, param in named}, {id(param) for _name, param in matrix + fallback})
 
-    def test_state_matched_lora_targets_selected_matrices_and_keeps_bf16_adam_state(self):
+    def test_state_matched_lora_targets_selected_matrices_and_keeps_fp32_adam_state(self):
         model = TinyTopology().to(dtype=torch.bfloat16)
         adapter_named, fallback_named, stats = install_state_matched_lora(
             model, "broad-no-embeddings", DEFAULT_LORA_RANK, DEFAULT_LORA_ALPHA
@@ -83,7 +83,7 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
 
         self.assertEqual(len(adapter_named), 2)
         self.assertEqual(sum(param.numel() for _name, param in adapter_named), DEFAULT_LORA_RANK * 8)
-        self.assertTrue(all(param.dtype == torch.bfloat16 and param.requires_grad for _name, param in adapter_named))
+        self.assertTrue(all(param.dtype == torch.float32 and param.requires_grad for _name, param in adapter_named))
         self.assertFalse(model.linear.base_layer.weight.requires_grad)
         self.assertTrue(fallback_named)
         self.assertTrue(all(param.requires_grad for _name, param in fallback_named))
@@ -100,9 +100,9 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         for _name, param in adapter_named:
             param.grad = torch.randn_like(param)
         optimizer.step()
-        validate_lora_optimizer_state_dtype(optimizer, torch.bfloat16)
-        self.assertTrue(all(state["exp_avg"].dtype == torch.bfloat16 for state in optimizer.state.values()))
-        self.assertTrue(all(state["exp_avg_sq"].dtype == torch.bfloat16 for state in optimizer.state.values()))
+        validate_lora_optimizer_state_dtype(optimizer, torch.float32)
+        self.assertTrue(all(state["exp_avg"].dtype == torch.float32 for state in optimizer.state.values()))
+        self.assertTrue(all(state["exp_avg_sq"].dtype == torch.float32 for state in optimizer.state.values()))
 
     def test_backward_memory_trace_brackets_registered_preparation_hook(self):
         param = torch.nn.Parameter(torch.randn(3, 2))
@@ -180,8 +180,8 @@ class LlmHarnessParamScopeTest(unittest.TestCase):
         self.assertEqual(args.fallback_grad_clip_norm, 10.0)
         self.assertEqual(DEFAULT_FALLBACK_BETAS, (0.95, 0.95))
         self.assertEqual(DEFAULT_FALLBACK_GRAD_CLIP_NORM, 10.0)
-        self.assertEqual(args.lora_rank, 44)
-        self.assertEqual(args.lora_alpha, 44)
+        self.assertEqual(args.lora_rank, 16)
+        self.assertEqual(args.lora_alpha, 32)
         self.assertEqual(args.lora_lr, 2e-4)
         self.assertEqual(args.lora_grad_clip_norm, 1.0)
         self.assertEqual(args.lr_warmup_steps, 50)
