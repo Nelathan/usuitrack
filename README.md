@@ -18,21 +18,16 @@ from-scratch pretraining on consumer GPUs.
 
 ## Results
 
-### Full fine-tuning vs. memory-matched LoRA (RTX 4070 SUPER, bf16)
+### Full fine-tuning vs. standard LoRA (Olmicro-1.4B, RTX 4070 SUPER, bf16)
 
-Best LoRA arm from each LR sweep (`{1e-4, 2e-4, 4e-4}` on Olmicro-1.4B; `{1e-4, 2e-4}` on LFM3-1.7B, AdamW) against `UsuiTrack(rank_fraction=0.05, beta=0.95)` + `Molegrad` over the exact same matrix parameters (1,000 steps, seed 1, PleIAs SYNTH target vs. held-out pretraining source):
+Best arm from an LR sweep of standard PEFT LoRA (`r=16, α=32`, fp32 adapters + fp32 AdamW, bf16 AMP per matmul, `lr ∈ {1e-4, 2e-4, 4e-4}`) against `UsuiTrack(rank_fraction=0.05, beta=0.95)` + `Molegrad` (`lr ∈ {5e-5, 1e-4}`) over the exact same 192 linear matrices on `allenai/olmicro-1.4b-base` — same PyTorch 2.15 `torch.compile` + Cut Cross-Entropy harness, zero quantization, packed zero-leakage `16,384`-token batches (`99.6%` fill, `15,013` supervised tok/step), 1,000 steps WSD (100 warmup + 100 linear decay to `0`), seed 1. PleIAs SYNTH target starts at `2.176`; held-out pretraining source (FinePDFs/DCLM/FineWeb-Edu) starts at `2.347`.
 
-- **Olmicro-1.4B (`allenai/olmicro-1.4b-base`):** packed zero-leakage `16,384`-token batches (`99.6%` fill), WSD schedule (100 warmup + 100 linear decay to `0`), LoRA `r=52` (`alpha=52`). Target starts at `2.176`; source (FinePDFs/DCLM/FineWeb-Edu) starts at `2.347`.
-- **LFM3-1.7B (`LiquidAI/LFM3-1.7B-Base`):** batch `16 x 1024`, constant LR, LoRA `r=56` (`alpha=56`). Target starts at `1.857`; source (FineWeb-mix) starts at `2.649`.
+| arm | **target @1k** | **source @1k (`Δ`)** | **peak VRAM** | state | **s/step** |
+|---|---:|---|---:|---:|---:|
+| LoRA `r=16, α=32` (fp32 AdamW, best `lr=2e-4`) | 1.7245 | 2.4978 (`+0.151`) | 8.23 GB | 224 MB | 3.25 |
+| **UsuiTrack + `Molegrad` (`rf=0.05`, `lr=5e-5`)** | **1.7083** | **2.4856 (`+0.139`)** | **7.19 GB** | 380 MB | **2.82**\* |
 
-| benchmark | arm | **target @1k** | **source @1k (`Δ`)** | **peak VRAM** | state | **s/step** |
-|---|---|---:|---|---:|---:|---:|
-| Olmicro-1.4B | LoRA `r=52` (best, `lr=2e-4`) | 1.7183 | 2.5057 (`+0.159`) | 7.75 GB | 363 MB | 3.25 |
-| Olmicro-1.4B | **UsuiTrack + `Molegrad`, `lr=5e-5`** | **1.7083** | **2.4856 (`+0.139`)** | **7.19 GB** | 380 MB | **2.88** |
-| LFM3-1.7B | LoRA `r=56` (best, `lr=2e-4`) | 1.3236 | 2.7619 (`+0.113`) | 7.64 GB | 347 MB | 3.33 |
-| LFM3-1.7B | **UsuiTrack + `Molegrad`, `lr=4e-5`** | **1.3230** | **2.7013 (`+0.052`)** | **7.48 GB** | **347 MB** | **3.15** |
-
-On both architectures, UsuiTrack + `Molegrad` beats LoRA's best arm on every axis simultaneously: lower target loss (already `-0.048` ahead by step 200 on Olmicro-1.4B), less source forgetting (`-0.020` on Olmicro-1.4B, `1.7x–2.2x` less on LFM3-1.7B), faster steps (`11.4%` faster on Olmicro-1.4B), and lower peak VRAM (`-561 MB` on Olmicro-1.4B, `-160 MB` on LFM3-1.7B).
+UsuiTrack + `Molegrad` beats the best standard LoRA arm on all four axes simultaneously: lower target loss (`-0.0162`, already `-0.060` ahead by step 200), less source forgetting (`-0.012`), faster steps (`13.2%` faster wall-time / `1.15x` throughput in the same PyTorch `torch.compile` harness at matched 220W TDP; `*`100-step matched-220W timing check, full 1k run used 200W at `2.88 s/step`), and `-1.05 GB` lower peak allocated VRAM (despite `380 MB` vs `224 MB` optimizer/adapter state, because `Molegrad` avoids LoRA's extra adapter activation intermediates under checkpointing and skips full `dW` buffers).
 
 ### 3D-stack `Molegrad` backward speedup (`StackedLinear` & `GroupedLinear`)
 
@@ -90,10 +85,11 @@ other_params = [
 
 matrix_opt = UsuiTrack(matrix_params, lr=1e-4)
 Molegrad(model, matrix_opt)
-other_opt = StochasticAdamW(other_params, lr=1e-4, betas=(0.9, 0.99))
+other_opt = StochasticAdamW(other_params, lr=1e-4, betas=(0.95, 0.95))
 
 loss = model(**batch).loss
 loss.backward()
+torch.nn.utils.clip_grad_norm_(other_params, max_norm=10.0)
 matrix_opt.step()
 other_opt.step()
 matrix_opt.zero_grad()
@@ -104,8 +100,7 @@ Both the frame tangent and each step's projected gradient are normalized before
 entering the tracker or moment, making matrix updates invariant to gradient
 scale (non-finite entries are zeroed).
 
-See [`examples/`](https://github.com/Nelathan/usuitrack/tree/main/examples) for standalone PyTorch, Hugging Face `Trainer`, and
-Unsloth full-finetuning loops.
+See [`examples/`](https://github.com/Nelathan/usuitrack/tree/main/examples) for standalone PyTorch and Hugging Face `Trainer` full-finetuning loops.
 
 ## Usage
 

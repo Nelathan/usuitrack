@@ -63,7 +63,7 @@ def build_optimizer(model: nn.Module, release_matrix_grads: bool) -> SplitOptimi
     matrix_opt = UsuiTrack(matrix_params, lr=1e-4, release_matrix_grads=release_matrix_grads)
     # GPT-2 uses HF's Conv1D rather than nn.Linear; on standard nn.Linear models
     # (Llama, Qwen, Olmicro, etc.), add `Molegrad(model, matrix_opt)` here.
-    other_opt = StochasticAdamW(other_params, lr=1e-4, betas=(0.9, 0.99))
+    other_opt = StochasticAdamW(other_params, lr=1e-4, betas=(0.95, 0.95))
     return SplitOptimizer(matrix_opt, other_opt)
 
 
@@ -107,6 +107,8 @@ def train(release_matrix_grads: bool, steps: int = 20) -> float:
         # release_matrix_grads frees each matrix gradient per backward and
         # accumulates micro-batches linearly into rank-sized pending work.
         gradient_accumulation_steps=1,
+        # Matrix updates are gradient-scale invariant; Trainer clips fallback grads.
+        max_grad_norm=10.0,
     )
     trainer = Trainer(
         model=model,

@@ -72,9 +72,10 @@ onto the new heading. Every rotating plane charges a cosine toll. You bled
 your speed just to point the nose, and now you're asking a small engine to
 rebuild it from scratch.
 
-The Grassmann geodesic turns the frame smoothly by `eta = 0.07` radians along
-the polar tangent, closed in one clean `r x r` retraction. And momentum never
-leaves the chassis:
+The Grassmann geodesic turns the frame smoothly along the damped polar tangent —
+snapping quickly when the road lines up and easing into a quiet cruise once the
+chassis settles — closed by a clean two-step `r x r` retraction. And momentum
+never leaves the chassis:
 
 ```text
 Q_+ = follow(Q, A)          # turn the frame off bouncing walls
@@ -113,7 +114,7 @@ semantics that arrive on time.
 random frame          starts clean; Molegrad never builds G
 unit projection       one pothole never owns the memory
 persistence aim       G_t^T M_{t-1}: cancels chatter; smooth gate holds bouncing walls calm
-Grassmann slide       turns smoothly with one r x r retraction
+Grassmann slide       turns smoothly with a damped, coherence-scaled `r x r` retraction
 rotation transport    keeps speed through the corner
 Aurora + NS           splits the torque and squares the geometry
 angular write         matches the step to ||W|| or max_norm, rounded stochastically

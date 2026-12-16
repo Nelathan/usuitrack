@@ -45,7 +45,7 @@ def build_optimizers(
     model: nn.Module,
     use_molegrad: bool,
     release_matrix_grads: bool,
-) -> tuple[UsuiTrack, StochasticAdamW]:
+) -> tuple[UsuiTrack, StochasticAdamW, list[nn.Parameter]]:
     matrix_params = [p for p in model.parameters() if p.ndim in (2, 3)]
     other_params = [p for p in model.parameters() if p.ndim not in (2, 3)]
     # lr is the relative step, ||dW|| / ||W||, so it does not scale with a matrix's shape.
@@ -57,14 +57,14 @@ def build_optimizers(
     )
     if use_molegrad:
         Molegrad(model, matrix_opt)
-    other_opt = StochasticAdamW(other_params, lr=1e-3, betas=(0.9, 0.99))
-    return matrix_opt, other_opt
+    other_opt = StochasticAdamW(other_params, lr=1e-3, betas=(0.95, 0.95))
+    return matrix_opt, other_opt, other_params
 
 
 def train(use_molegrad: bool, release_matrix_grads: bool, steps: int = 50) -> float:
     torch.manual_seed(0)
     model = ToyModel()
-    matrix_opt, other_opt = build_optimizers(model, use_molegrad, release_matrix_grads)
+    matrix_opt, other_opt, other_params = build_optimizers(model, use_molegrad, release_matrix_grads)
     # Any torch scheduler drives both optimizers; UsuiTrack has no built-in schedule.
     decay = lambda step: 1.0 - 0.8 * step / steps
     schedulers = [torch.optim.lr_scheduler.LambdaLR(opt, decay) for opt in (matrix_opt, other_opt)]
@@ -76,6 +76,8 @@ def train(use_molegrad: bool, release_matrix_grads: bool, steps: int = 50) -> fl
         loss = nn.functional.mse_loss(model(x), target)
         loss.backward()
 
+        # Matrix updates are gradient-scale invariant; clip only fallback grads.
+        torch.nn.utils.clip_grad_norm_(other_params, max_norm=10.0)
         matrix_opt.step()
         other_opt.step()
         matrix_opt.zero_grad()
