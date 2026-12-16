@@ -68,11 +68,13 @@ def test_only_the_frame_and_the_moment_are_kept():
 
     for param in params:
         state = optimizer.state[param]
-        assert set(state) == {"frame", "moment", "ema_weight"}
+        assert set(state) == {"frame", "moment", "ema_weight", "alignment"}
         assert tuple(state["frame"].shape) == (COLS, RANK)
         assert tuple(state["moment"].shape) == (ROWS, RANK)
         assert state["ema_weight"].shape == ()
         assert state["ema_weight"].dtype is torch.float32
+        assert tuple(state["alignment"].shape) == (RANK, RANK)
+        assert state["alignment"].dtype is torch.float32
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton write runs on CUDA"))])
@@ -282,8 +284,9 @@ def test_state_dict_resume_matches_uninterrupted_run():
 
 
 def test_the_frame_follows_the_persistence_aim():
-    """Each step after the fit aims along `G^T M_{t-1}` and turns by the
-    coherence-scaled geodesic angle `follow_eta(M_t, ema_weight, beta)`."""
+    """Each step after the fit aims along `G^T M_{t-1}`, gates post-polar motion
+    by `soft_gate(alignment_{t-1})`, turns by `follow_eta(M_t, ema_weight, beta)`,
+    and rotates `alignment` into the new frame."""
     from usuitrack.optimizer import TRACKER_ETA, TRACKER_ETA_MAX
 
     torch.manual_seed(1)
@@ -291,25 +294,34 @@ def test_the_frame_follows_the_persistence_aim():
     weight = torch.nn.Parameter(torch.randn(ROWS, COLS))
     optimizer = UsuiTrack([weight], lr=0.01, beta=beta, rank_fraction=RANK_FRACTION)
     _run([weight], optimizer, 1)
-    for _ in range(3):
+    for _ in range(4):
         held = optimizer.state[weight]["frame"].clone()
         prev_moment = optimizer.state[weight]["moment"].clone()
         prev_w = optimizer.state[weight]["ema_weight"].clone()
+        prev_s = optimizer.state[weight]["alignment"].clone()
         weight.grad = torch.randn_like(weight)
         projected, aim = frame.project_and_aim(weight.grad.clone(), held, prev_moment)
+        speed = frame.soft_gate(prev_s)
+        k = (prev_moment / prev_moment.norm().clamp_min(1e-12)).mT @ (projected / projected.norm().clamp_min(1e-12))
+        s_new = beta * prev_s + (1.0 - beta) * 0.5 * (k + k.mT)
         blended = beta * prev_moment + (1.0 - beta) * (projected / projected.norm().clamp_min(1e-12))
         ema_w = beta * prev_w + (1.0 - beta)
         eta = frame.follow_eta(blended, ema_w, beta, TRACKER_ETA, TRACKER_ETA_MAX)
+        expected = frame.follow(held, aim, eta, speed=speed)
+        expected_s = expected.rotation.mT @ s_new @ expected.rotation
+        expected_s = 0.5 * (expected_s + expected_s.mT)
         optimizer.step()
-        torch.testing.assert_close(optimizer.state[weight]["frame"], frame.follow(held, aim, eta).frame)
+        torch.testing.assert_close(optimizer.state[weight]["frame"], expected.frame)
+        torch.testing.assert_close(optimizer.state[weight]["alignment"], expected_s, atol=1e-5, rtol=1e-4)
 
 
 def test_coherence_scaled_eta_snaps_on_signal_and_cruises_on_white_noise():
-    """Coherent gradients snap at `TRACKER_ETA_MAX`; warmed-up white noise
-    cruises near `TRACKER_ETA` across different `beta` values."""
+    """Coherent gradients ramp up to `TRACKER_ETA_MAX` once `alignment > 0`,
+    sign-flipping bouncing gradients brake `transport_speed` via negative `alignment`,
+    and warmed-up white noise cruises calmly below `TRACKER_ETA` across `beta`."""
     from usuitrack.optimizer import TRACKER_ETA, TRACKER_ETA_MAX
 
-    # Coherent constant gradient -> hits TRACKER_ETA_MAX on step 2+.
+    # Coherent constant gradient: step 2 uses S_1=0 -> D=0.5*I, then step 3+ sees S>0 and snaps toward sin(TRACKER_ETA_MAX).
     torch.manual_seed(0)
     w = torch.nn.Parameter(torch.randn(ROWS, COLS))
     opt = UsuiTrack([w], lr=1e-4, beta=0.95, rank_fraction=RANK_FRACTION, diagnostics=True)
@@ -319,10 +331,34 @@ def test_coherence_scaled_eta_snaps_on_signal_and_cruises_on_white_noise():
     opt.pop_diagnostics()
     w.grad = fixed_grad.clone()
     opt.step()
-    d = opt.pop_diagnostics()
-    assert d["transport_speed"] == pytest.approx(math.sin(TRACKER_ETA_MAX), rel=5e-2)
+    d2 = opt.pop_diagnostics()
+    half_snap = math.sin(math.atan(0.5 * math.tan(TRACKER_ETA_MAX)))
+    assert d2["transport_speed"] == pytest.approx(half_snap, rel=5e-2)
+    w.grad = fixed_grad.clone()
+    opt.step()
+    d3 = opt.pop_diagnostics()
+    assert d3["transport_speed"] > 0.85 * math.sin(TRACKER_ETA_MAX)
 
-    # Warmed-up i.i.d. white noise -> cruises near TRACKER_ETA for both beta=0.90 and beta=0.95.
+    # Anti-correlated bouncing gradient (+G, -G, ...) drives alignment negative and brakes frame motion.
+    torch.manual_seed(0)
+    w_bounce = torch.nn.Parameter(torch.randn(ROWS, COLS))
+    opt_b = UsuiTrack([w_bounce], lr=1e-4, beta=0.90, rank_fraction=RANK_FRACTION, diagnostics=True)
+    g_base = torch.randn(ROWS, COLS)
+    w_bounce.grad = g_base.clone()
+    opt_b.step()
+    for step in range(8):
+        w_bounce.grad = (-g_base if step % 2 == 0 else g_base) + 0.1 * torch.randn(ROWS, COLS)
+        opt_b.step()
+    opt_b.pop_diagnostics()
+    for step in range(4):
+        w_bounce.grad = (-g_base if step % 2 == 0 else g_base) + 0.1 * torch.randn(ROWS, COLS)
+        opt_b.step()
+    d_bounce = opt_b.pop_diagnostics()
+    assert d_bounce["transport_speed"] < 0.35 * d3["transport_speed"]
+
+    # Warmed-up i.i.d. white noise -> symmetric S spectrum wider than tau makes D close to
+    # a half-rank projector (~0.6-0.7 RMS), cruising consistently across beta=0.90 and 0.95.
+    cruise = []
     for beta in (0.90, 0.95):
         torch.manual_seed(0)
         w = torch.nn.Parameter(torch.randn(ROWS, COLS))
@@ -335,12 +371,14 @@ def test_coherence_scaled_eta_snaps_on_signal_and_cruises_on_white_noise():
             w.grad = torch.randn(ROWS, COLS)
             opt.step()
         d = opt.pop_diagnostics()
-        assert d["transport_speed"] == pytest.approx(math.sin(TRACKER_ETA), rel=0.15)
+        cruise.append(d["transport_speed"])
+        assert 0.4 * math.sin(TRACKER_ETA) < d["transport_speed"] < 0.8 * math.sin(TRACKER_ETA)
+    assert cruise[0] == pytest.approx(cruise[1], rel=0.15)
 
 
-def test_legacy_checkpoint_without_ema_weight_loads_cleanly():
-    """A v0.2.0 checkpoint carrying only `frame` and `moment` loads with
-    `ema_weight = 1` on non-zero moments and continues stepping cleanly."""
+def test_legacy_checkpoint_without_ema_weight_or_alignment_loads_cleanly():
+    """Checkpoints missing `ema_weight` (v0.2) or `alignment` (v0.3.0) load cleanly
+    with `ema_weight = 1` on non-zero moments and zeroed `alignment`, and continue stepping."""
     torch.manual_seed(0)
     w = torch.nn.Parameter(torch.randn(ROWS, COLS))
     opt = UsuiTrack([w], lr=1e-3, rank_fraction=RANK_FRACTION)
@@ -348,14 +386,73 @@ def test_legacy_checkpoint_without_ema_weight_loads_cleanly():
     legacy = copy.deepcopy(opt.state_dict())
     for s in legacy["state"].values():
         s.pop("ema_weight", None)
+        s.pop("alignment", None)
 
     w2 = torch.nn.Parameter(w.detach().clone())
     opt2 = UsuiTrack([w2], lr=1e-3, rank_fraction=RANK_FRACTION)
     opt2.load_state_dict(legacy)
     assert float(opt2.state[w2]["ema_weight"]) == pytest.approx(1.0)
+    torch.testing.assert_close(opt2.state[w2]["alignment"], torch.zeros(RANK, RANK), atol=0, rtol=0)
     w2.grad = torch.randn_like(w2)
     opt2.step()
     assert torch.isfinite(w2).all()
+
+
+def test_bf16_load_state_dict_preserves_fp32_alignment_and_ema_weight():
+    """`load_state_dict` on a bf16 model keeps `ema_weight` and `alignment` at full
+    fp32 precision rather than letting PyTorch downcast them to bf16."""
+    torch.manual_seed(0)
+    w = torch.nn.Parameter(torch.randn(ROWS, COLS, dtype=torch.bfloat16))
+    opt = UsuiTrack([w], lr=1e-3, rank_fraction=RANK_FRACTION)
+    _run([w], opt, 5)
+    saved_ema = opt.state[w]["ema_weight"].clone()
+    saved_align = opt.state[w]["alignment"].clone()
+    assert not torch.equal(saved_align, saved_align.bfloat16().float())
+    assert not torch.equal(saved_ema, saved_ema.bfloat16().float())
+
+    w2 = torch.nn.Parameter(w.detach().clone())
+    opt2 = UsuiTrack([w2], lr=1e-3, rank_fraction=RANK_FRACTION)
+    opt2.load_state_dict(copy.deepcopy(opt.state_dict()))
+    assert opt2.state[w2]["ema_weight"].dtype is torch.float32
+    assert opt2.state[w2]["alignment"].dtype is torch.float32
+    torch.testing.assert_close(opt2.state[w2]["ema_weight"], saved_ema, atol=0, rtol=0)
+    torch.testing.assert_close(opt2.state[w2]["alignment"], saved_align, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="tests CUDA bmm(out_dtype=fp32) alignment and cosine path")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_cuda_alignment_and_trace_cosine_match_cpu(dtype):
+    """CUDA `M^T Z` (`bmm(..., out_dtype=fp32)` for bf16/fp16, IEEE matmul for fp32)
+    matches CPU `alignment` and `grad_moment_cosine` across dtypes."""
+    torch.manual_seed(0)
+    w_cpu = torch.nn.Parameter(torch.randn(ROWS, COLS, dtype=dtype))
+    w_cuda = torch.nn.Parameter(w_cpu.detach().cuda())
+    opt_cpu = UsuiTrack([w_cpu], lr=1e-3, beta=0.9, rank_fraction=RANK_FRACTION, diagnostics=True)
+    opt_cuda = UsuiTrack([w_cuda], lr=1e-3, beta=0.9, rank_fraction=RANK_FRACTION, diagnostics=True)
+    # Match initial frames across devices (private generators are per-device).
+    opt_cuda.state[w_cuda]["frame"].copy_(opt_cpu.state[w_cpu]["frame"].cuda())
+
+    g1 = torch.randn(ROWS, COLS, dtype=dtype)
+    g2 = torch.randn(ROWS, COLS, dtype=dtype)
+    # Step 1 populates M_1 (held_moment == 0); sync M_1 so bf16 stochastic rounding RNG does not split step 2.
+    w_cpu.grad = g1.clone()
+    w_cuda.grad = g1.cuda()
+    opt_cpu.step()
+    opt_cuda.step()
+    opt_cpu.pop_diagnostics()
+    opt_cuda.pop_diagnostics()
+    opt_cuda.state[w_cuda]["moment"].copy_(opt_cpu.state[w_cpu]["moment"].cuda())
+
+    w_cpu.grad = g2.clone()
+    w_cuda.grad = g2.cuda()
+    opt_cpu.step()
+    opt_cuda.step()
+
+    d_cpu = opt_cpu.pop_diagnostics()
+    d_cuda = opt_cuda.pop_diagnostics()
+    tol = 1e-4 if dtype is torch.float32 else 2e-3
+    assert d_cuda["grad_moment_cosine"] == pytest.approx(d_cpu["grad_moment_cosine"], abs=tol, rel=tol)
+    torch.testing.assert_close(opt_cuda.state[w_cuda]["alignment"].cpu(), opt_cpu.state[w_cpu]["alignment"], atol=tol, rtol=tol)
 
 
 def test_a_loaded_group_is_the_one_the_step_reads():
@@ -612,7 +709,7 @@ def test_oversized_3d_stack_chunks_identically_under_small_block_bytes(monkeypat
         opt_full.step()
         opt_chunk.step()
     torch.testing.assert_close(w_chunk, w_full, rtol=1e-4, atol=1e-5)
-    for key in ("frame", "moment", "ema_weight"):
+    for key in ("frame", "moment", "ema_weight", "alignment"):
         torch.testing.assert_close(opt_chunk.state[w_chunk][key], opt_full.state[w_full][key], rtol=1e-4, atol=1e-5)
     d_full, d_chunk = opt_full.pop_diagnostics(), opt_chunk.pop_diagnostics()
     for key in d_full:

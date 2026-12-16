@@ -52,10 +52,10 @@ line I was already carrying?*
 A_t = G_t^T M_{t-1}
 ```
 
-Random gravel has no memory from the corner before, so it cancels out. Even
-better: if a tire starts bouncing hard off a sharp wall, the sign flips and
-`A_t` *pushes* the line off the guardrail and back into the smooth, persistent
-center of the lane.
+Random gravel has no memory from the corner before, so it cancels out. And
+when a tire starts chattering against a sharp guardrail, the sign flips — a
+smooth post-polar damper holds that wheel calm instead of bouncing it across
+into the ditch, while every clean persistent line still turns at full speed.
 
 No clippers, no bump stops, no second moment bolted to the roof. Every batch
 gets normalized to one unit of voice before it touches the wheel, so one pothole
@@ -72,9 +72,10 @@ onto the new heading. Every rotating plane charges a cosine toll. You bled
 your speed just to point the nose, and now you're asking a small engine to
 rebuild it from scratch.
 
-The Grassmann geodesic turns the frame smoothly by `eta = 0.07` radians along
-the polar tangent, closed in one clean `r x r` retraction. And momentum never
-leaves the chassis:
+The Grassmann geodesic turns the frame smoothly along the damped polar tangent —
+snapping quickly when the road lines up and easing into a quiet cruise once the
+chassis settles — closed by a clean two-step `r x r` retraction. And momentum
+never leaves the chassis:
 
 ```text
 Q_+ = follow(Q, A)          # turn the frame off bouncing walls
@@ -112,8 +113,8 @@ semantics that arrive on time.
 ```text
 random frame          starts clean; Molegrad never builds G
 unit projection       one pothole never owns the memory
-persistence aim       G_t^T M_{t-1}: cancels chatter, repels off sharp walls
-Grassmann slide       turns smoothly with one r x r retraction
+persistence aim       G_t^T M_{t-1}: cancels chatter; smooth gate holds bouncing walls calm
+Grassmann slide       turns smoothly with a damped, coherence-scaled `r x r` retraction
 rotation transport    keeps speed through the corner
 Aurora + NS           splits the torque and squares the geometry
 angular write         matches the step to ||W|| or max_norm, rounded stochastically

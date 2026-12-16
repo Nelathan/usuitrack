@@ -189,3 +189,97 @@ def test_follow_eta_scales_by_coherence_relative_to_beta_noise_floor():
         # Zero moment gives zero angle.
         assert float(frame.follow_eta(torch.zeros_like(unit), w, beta)) == 0.0
 
+
+def test_soft_gate_matches_exact_spectral_formula_and_is_basis_equivariant():
+    """`soft_gate` matches exact `0.5 * (I + S (S^2 + tau^2 I)^{-1/2})` without `eigh`,
+    returns `0.5 * I` on zero input, and transforms equivariantly under `O(r)`."""
+    torch.manual_seed(0)
+    eye = torch.eye(RANK)
+    torch.testing.assert_close(frame.soft_gate(torch.zeros(RANK, RANK)), 0.5 * eye, atol=1e-6, rtol=0)
+
+    a = torch.randn(3, RANK, RANK)
+    s = 0.5 * (a + a.mT)
+    s[2].zero_()
+    d = frame.soft_gate(s)
+    assert d.shape == (3, RANK, RANK)
+    torch.testing.assert_close(d, d.mT, atol=1e-5, rtol=0)
+    torch.testing.assert_close(d[2], 0.5 * eye, atol=1e-6, rtol=0)
+    for i in range(2):
+        rms = s[i].square().mean().sqrt()
+        tau = max(0.5 * float(rms), 1e-6)
+        evals, evecs = torch.linalg.eigh(s[i])
+        expected = evecs @ torch.diag(0.5 * (1.0 + evals / torch.sqrt(evals.square() + tau * tau))) @ evecs.T
+        torch.testing.assert_close(d[i], expected, atol=1e-4, rtol=1e-4)
+
+    # Scale invariance down to tiny ||S||_F (even at high rank r=256 where an absolute tau floor would bias D).
+    torch.testing.assert_close(frame.soft_gate(1e-12 * s[0]), d[0], atol=1e-5, rtol=1e-4)
+
+    # Exact O(r) gauge equivariance: D(H^T S H) == H^T D(S) H.
+    h = torch.linalg.qr(torch.randn(RANK, RANK))[0]
+    torch.testing.assert_close(frame.soft_gate(h.T @ s[0] @ h), h.T @ d[0] @ h, atol=1e-5, rtol=1e-4)
+
+    # High-rank (r=256) heavy-tailed spectrum stays within 5e-3 of exact eigh and bounded in [0, 1].
+    q256 = torch.linalg.qr(torch.randn(256, 256))[0]
+    eigs256 = torch.linspace(1.0, -0.5, 256) * (torch.arange(1, 257).float() ** -0.7)
+    s256 = q256 @ torch.diag(eigs256) @ q256.T
+    tau256 = 0.5 * float(s256.square().mean().sqrt())
+    expected256 = q256 @ torch.diag(0.5 * (1.0 + eigs256 / torch.sqrt(eigs256.square() + tau256 * tau256))) @ q256.T
+    d256 = frame.soft_gate(1e-6 * s256)
+    torch.testing.assert_close(d256, expected256, atol=5e-3, rtol=0)
+    d256_eigs = torch.linalg.eigvalsh(d256)
+    assert float(d256_eigs.min()) > -1e-3 and float(d256_eigs.max()) < 1.0 + 1e-3
+
+
+def test_follow_with_speed_matrix_modulates_modes_and_stays_orthonormal():
+    """Post-polar speed matrix `D` brakes `D = 0` modes to zero motion while moving
+    `D = 1` modes at `sin(eta)`, preserves Stiefel orthonormality and orthogonal `R_s`,
+    and transforms equivariantly under `Q -> Q H`."""
+    torch.manual_seed(0)
+    eye = torch.eye(RANK)
+    q = torch.linalg.qr(torch.randn(COLS, RANK))[0]
+    aim = _horizontal_tangent(q)
+    # Half persistent (D=1), half held/bouncing (D=0) in a rotated mode basis.
+    basis = torch.linalg.qr(torch.randn(RANK, RANK))[0]
+    eigs = torch.cat([torch.ones(RANK // 2), torch.zeros(RANK // 2)])
+    speed = basis @ torch.diag(eigs) @ basis.T
+    eta = 0.25
+
+    moved = frame.follow(q, aim, eta, speed=speed)
+    torch.testing.assert_close(moved.frame.mT @ moved.frame, eye, atol=1e-5, rtol=0)
+    torch.testing.assert_close(moved.rotation.mT @ moved.rotation, eye, atol=1e-5, rtol=0)
+    # Only the half of planes with D=1 move: RMS per-plane turn is sin(eta) / sqrt(2).
+    away = moved.frame - q @ (q.mT @ moved.frame)
+    turn = float(away.norm()) / math.sqrt(RANK)
+    assert turn == pytest.approx(math.sin(eta) / math.sqrt(2.0), rel=2e-2)
+    # Held modes (last RANK//2 columns in `basis`) stay inside Q's span.
+    held_away = away @ basis[:, RANK // 2 :]
+    assert float(held_away.norm()) < 1e-4
+
+    # Gauge equivariance under Q -> Q H, A -> A H, D -> H^T D H.
+    h = torch.linalg.qr(torch.randn(RANK, RANK))[0]
+    rotated = frame.follow(q @ h, aim @ h, eta, speed=h.T @ speed @ h)
+    torch.testing.assert_close(rotated.frame, moved.frame @ h, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton Gram kernel runs on CUDA")
+@pytest.mark.parametrize("rank", [32, 128])
+def test_cuda_soft_gate_and_follow_match_cpu(rank):
+    """CUDA Triton `gram_polynomial` (both in-register `r<=64` and multi-CTA `r>64`)
+    inside `soft_gate` and `follow(..., speed=D)` matches CPU fp32."""
+    torch.manual_seed(0)
+    cols = rank * 4
+    q_cpu = torch.stack([torch.linalg.qr(torch.randn(cols, rank))[0] for _ in range(2)])
+    aim_cpu = torch.randn(2, cols, rank)
+    raw_s = torch.randn(2, rank, rank)
+    s_cpu = 0.5 * (raw_s + raw_s.mT)
+    s_cpu[1].zero_()
+    etas_cpu = torch.tensor([0.12, 0.28])
+
+    d_cpu = frame.soft_gate(s_cpu)
+    d_cuda = frame.soft_gate(s_cpu.cuda()).cpu()
+    torch.testing.assert_close(d_cuda, d_cpu, atol=1e-4, rtol=1e-4)
+
+    m_cpu = frame.follow(q_cpu, aim_cpu, etas_cpu, speed=d_cpu)
+    m_cuda = frame.follow(q_cpu.cuda(), aim_cpu.cuda(), etas_cpu.cuda(), speed=d_cuda.cuda())
+    torch.testing.assert_close(m_cuda.frame.cpu(), m_cpu.frame, atol=5e-4, rtol=5e-4)
+    torch.testing.assert_close(m_cuda.rotation.cpu(), m_cpu.rotation, atol=5e-4, rtol=5e-4)

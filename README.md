@@ -18,47 +18,16 @@ from-scratch pretraining on consumer GPUs.
 
 ## Results
 
-### Olmicro-1.4B vs. memory-matched LoRA (`allenai/olmicro-1.4b-base`)
+### Full fine-tuning vs. standard LoRA (Olmicro-1.4B, RTX 4070 SUPER, bf16)
 
-1,000 steps on `allenai/olmicro-1.4b-base` (hybrid attention + Gated DeltaNet,
-192 matrices with `r ∈ [16, 192]`, packed zero-leakage batches of `16,384`
-tokens at `99.6%` fill, WSD schedule: 100 warmup + 100 linear decay to `0`, seed
-1, RTX 4070 SUPER bf16). UsuiTrack (`rank_fraction=0.05`, `beta=0.95`) +
-`Molegrad` against LoRA rank 52 (`alpha=52`, AdamW) over the exact same matrix
-parameters and matched optimizer bytes. Target is PleIAs SYNTH (starts at
-`2.176`); source is held-out pretraining text (FinePDFs/DCLM/FineWeb-Edu, starts
-at `2.347`).
+Best arm from an LR sweep of standard PEFT LoRA (`r=16, α=32`, fp32 adapters + fp32 AdamW, bf16 AMP per matmul, `lr ∈ {1e-4, 2e-4, 4e-4}`) against `UsuiTrack(rank_fraction=0.05, beta=0.95)` + `Molegrad` (`lr ∈ {5e-5, 1e-4}`) over the exact same 192 linear matrices on `allenai/olmicro-1.4b-base` — same PyTorch 2.15 `torch.compile` + Cut Cross-Entropy harness, zero quantization, packed zero-leakage `16,384`-token batches (`99.6%` fill, `15,013` supervised tok/step), 1,000 steps WSD (100 warmup + 100 linear decay to `0`), seed 1. PleIAs SYNTH target starts at `2.176`; held-out pretraining source (FinePDFs/DCLM/FineWeb-Edu) starts at `2.347`.
 
-| arm | target @200 | **final target @1k** | **source @1k (`Δ`)** | peak VRAM | state | **s/step** |
-|---|---:|---:|---|---:|---:|---:|
-| LoRA rank 52, `lr=1e-4` | 1.7898 | 1.7277 | 2.4710 (`+0.124`) | 7.40 GB | 363 MB | 3.25 |
-| LoRA rank 52, `lr=2e-4` | 1.7656 | 1.7183 | 2.5057 (`+0.159`) | 7.75 GB | 363 MB | 3.25 |
-| LoRA rank 52, `lr=4e-4` | 1.7522 | 1.7333 | 2.5646 (`+0.217`) | 7.75 GB | 363 MB | 3.26 |
-| **UsuiTrack + `Molegrad`, `lr=5e-5`** | 1.7161 | **1.7076** | **2.4804 (`+0.133`)** | 7.51 GB | 366 MB | **2.95** |
-| **UsuiTrack + `Molegrad`, `lr=1e-4`** | **1.6960** | **1.7069** | 2.5010 (`+0.154`) | **7.24 GB** | 366 MB | **2.95** |
-
-LoRA's learning rate peaks at `2e-4` (`4e-4` overheats and pushes source drift
-to `+0.217`). At identical optimizer state bytes, UsuiTrack + `Molegrad` beats
-LoRA's best arm on every axis simultaneously: lower target loss (`1.7069` vs
-`1.7183`, already `-0.070` ahead by step 200), less source forgetting (`+0.133`
-at `5e-5` and `+0.154` at `1e-4` vs `+0.159`), `10%` faster steps (`2.95` vs
-`3.25 s/step`), and lower steady backward VRAM (`7.11` vs `7.40 GB`).
-
-### LFM3-1.7B vs. memory-matched LoRA (`LiquidAI/LFM3-1.7B-Base`)
-
-1,000 steps on `LiquidAI/LFM3-1.7B-Base` (batch 16 x 1024, seed 1, RTX 4070
-SUPER bf16): UsuiTrack (`rank_fraction=0.05`, `lr=4e-5`) + `Molegrad` against
-state-matched LoRA rank 56 (`alpha=56`, AdamW). Target is PleIAs SYNTH; source
-is held-out FineWeb-mix starting at `2.649`.
-
-| arm | target loss | source loss (`Δ`) | peak VRAM | state | s/step |
+| arm | **target @1k** | **source @1k (`Δ`)** | **peak VRAM** | state | **s/step** |
 |---|---:|---|---:|---:|---:|
-| LoRA rank 56, `lr=1e-4` | 1.3262 | 2.7380 (`+0.089`) | 7.64 GB | 347 MB | 3.34 |
-| LoRA rank 56, `lr=2e-4` | 1.3236 | 2.7619 (`+0.113`) | 7.64 GB | 347 MB | 3.33 |
-| **UsuiTrack + `Molegrad`, `lr=4e-5`** | **1.3230** | **2.7013 (`+0.052`)** | **7.48 GB** | **347 MB** | **3.15** |
+| LoRA `r=16, α=32` (fp32 AdamW, best `lr=2e-4`) | 1.7245 | 2.4978 (`+0.151`) | 8.23 GB | 224 MB | 3.25 |
+| **UsuiTrack + `Molegrad` (`rf=0.05`, `lr=5e-5`)** | **1.7083** | **2.4856 (`+0.139`)** | **7.19 GB** | 380 MB | **2.82**\* |
 
-Same pattern on a second architecture: faster steps, lower peak VRAM, better
-target loss, and `1.7x–2.2x` less forgetting at matched state bytes.
+UsuiTrack + `Molegrad` beats the best standard LoRA arm on all four axes simultaneously: lower target loss (`-0.0162`, already `-0.060` ahead by step 200), less source forgetting (`-0.012`), faster steps (`13.2%` faster wall-time / `1.15x` throughput in the same PyTorch `torch.compile` harness at matched 220W TDP; `*`100-step matched-220W timing check, full 1k run used 200W at `2.88 s/step`), and `-1.05 GB` lower peak allocated VRAM (despite `380 MB` vs `224 MB` optimizer/adapter state, because `Molegrad` avoids LoRA's extra adapter activation intermediates under checkpointing and skips full `dW` buffers).
 
 ### 3D-stack `Molegrad` backward speedup (`StackedLinear` & `GroupedLinear`)
 
@@ -116,10 +85,11 @@ other_params = [
 
 matrix_opt = UsuiTrack(matrix_params, lr=1e-4)
 Molegrad(model, matrix_opt)
-other_opt = StochasticAdamW(other_params, lr=1e-4, betas=(0.9, 0.99))
+other_opt = StochasticAdamW(other_params, lr=1e-4, betas=(0.95, 0.95))
 
 loss = model(**batch).loss
 loss.backward()
+torch.nn.utils.clip_grad_norm_(other_params, max_norm=10.0)
 matrix_opt.step()
 other_opt.step()
 matrix_opt.zero_grad()
@@ -130,8 +100,7 @@ Both the frame tangent and each step's projected gradient are normalized before
 entering the tracker or moment, making matrix updates invariant to gradient
 scale (non-finite entries are zeroed).
 
-See [`examples/`](https://github.com/Nelathan/usuitrack/tree/main/examples) for standalone PyTorch, Hugging Face `Trainer`, and
-Unsloth full-finetuning loops.
+See [`examples/`](https://github.com/Nelathan/usuitrack/tree/main/examples) for standalone PyTorch and Hugging Face `Trainer` full-finetuning loops.
 
 ## Usage
 
@@ -266,21 +235,24 @@ Top-level exports: `UsuiTrack`, `Molegrad`, `StackedLinear`, `GroupedLinear`,
 specification. [`docs/LEGEND.md`](https://github.com/Nelathan/usuitrack/blob/main/docs/LEGEND.md) is the mountain-pass fable
 behind the name and intuition.
 
-- **Thin state, random init:** Each tracked `[m, n]` matrix keeps only an
-  orthonormal frame `Q: [n, r]` (drawn randomly at group build) and a projected
-  first moment `M: [m, r]` in the parameter dtype.
-- **Persistence aim & Grassmann geodesic:** Each step crosses today's gradient
-  with yesterday's moment (`A_t = G_o^T M_{t-1}`). Zero-mean batch noise cancels
-  in expectation, overshooting curvature walls flip sign and push `Q` into
-  persistent bulk directions, and strict linearity in `G` makes `Molegrad` and
-  micro-batch accumulation exact. Stepping by a coherence-scaled angle `eta_t`
-  (`0.07` rad white-noise cruise up to `0.30` rad on coherent signal) along the
-  polar horizontal tangent `polar(A - Q(Q^T A))` closes in two Polar Express
-  retraction steps on the exact IEEE-fp32 `r x r` Gram.
+- **Thin state, random init:** Each tracked `[m, n]` matrix keeps an
+  orthonormal frame `Q: [n, r]` (drawn randomly at group build), a projected
+  first moment `M: [m, r]` in the parameter dtype, and a tiny fp32 `[r, r]`
+  symmetric mode-alignment EMA `S`.
+- **Persistence aim & smooth post-polar gating:** Each step crosses today's
+  gradient with yesterday's moment (`A_t = G_o^T M_{t-1}`), cancelling
+  zero-mean batch noise in expectation while keeping `Molegrad` and micro-batch
+  accumulation exact. A smooth, `eigh`-free, `O(r)`-equivariant speed matrix
+  `D = 0.5 * (I + s (s^2 + tau^2 I)^{-1/2})` (`s = S_{t-1} / ||S_{t-1}||_F`,
+  `tau = 0.5 / r`) modulates `polar(A - Q(Q^T A))` post-polar — keeping
+  persistent modes at full coherence-scaled speed `eta_t` (`0.07`–`0.30` rad)
+  while braking oscillating curvature walls smoothly without wall lock-in or
+  anti-tracking ejection — and closes in two Polar Express retraction steps on
+  exact IEEE-fp32 `G_T`.
 - **Moving-frame transport:** The weight update lifts through the held frame
-  `Q_t` before `Q` moves. Once `Q_+` is stored, `M_t` rotates by the orthogonal
-  polar factor `R_s` of the stored overlap `Q_t^T Q_+`, preserving coordinates
-  and singular values while correcting bf16 rounding twist.
+  `Q_t` before `Q` moves. Once `Q_+` is stored, `M_t` and `S_t` rotate by the
+  orthogonal polar factor `R_s` of the stored overlap `Q_t^T Q_+`, preserving
+  coordinates and singular values while correcting bf16 rounding twist.
 - **Balanced polar direction:** The moment averages unit-norm projected
   gradients first, then runs one Aurora leverage-balancing row rescale followed
   by a 5-step quintic Newton-Schulz polar map on the exact IEEE-fp32 short-side
