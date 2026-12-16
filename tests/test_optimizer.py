@@ -419,6 +419,42 @@ def test_bf16_load_state_dict_preserves_fp32_alignment_and_ema_weight():
     torch.testing.assert_close(opt2.state[w2]["alignment"], saved_align, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="tests CUDA bmm(out_dtype=fp32) alignment and cosine path")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_cuda_alignment_and_trace_cosine_match_cpu(dtype):
+    """CUDA `M^T Z` (`bmm(..., out_dtype=fp32)` for bf16/fp16, IEEE matmul for fp32)
+    matches CPU `alignment` and `grad_moment_cosine` across dtypes."""
+    torch.manual_seed(0)
+    w_cpu = torch.nn.Parameter(torch.randn(ROWS, COLS, dtype=dtype))
+    w_cuda = torch.nn.Parameter(w_cpu.detach().cuda())
+    opt_cpu = UsuiTrack([w_cpu], lr=1e-3, beta=0.9, rank_fraction=RANK_FRACTION, diagnostics=True)
+    opt_cuda = UsuiTrack([w_cuda], lr=1e-3, beta=0.9, rank_fraction=RANK_FRACTION, diagnostics=True)
+    # Match initial frames across devices (private generators are per-device).
+    opt_cuda.state[w_cuda]["frame"].copy_(opt_cpu.state[w_cpu]["frame"].cuda())
+
+    g1 = torch.randn(ROWS, COLS, dtype=dtype)
+    g2 = torch.randn(ROWS, COLS, dtype=dtype)
+    # Step 1 populates M_1 (held_moment == 0); sync M_1 so bf16 stochastic rounding RNG does not split step 2.
+    w_cpu.grad = g1.clone()
+    w_cuda.grad = g1.cuda()
+    opt_cpu.step()
+    opt_cuda.step()
+    opt_cpu.pop_diagnostics()
+    opt_cuda.pop_diagnostics()
+    opt_cuda.state[w_cuda]["moment"].copy_(opt_cpu.state[w_cpu]["moment"].cuda())
+
+    w_cpu.grad = g2.clone()
+    w_cuda.grad = g2.cuda()
+    opt_cpu.step()
+    opt_cuda.step()
+
+    d_cpu = opt_cpu.pop_diagnostics()
+    d_cuda = opt_cuda.pop_diagnostics()
+    tol = 1e-4 if dtype is torch.float32 else 2e-3
+    assert d_cuda["grad_moment_cosine"] == pytest.approx(d_cpu["grad_moment_cosine"], abs=tol, rel=tol)
+    torch.testing.assert_close(opt_cuda.state[w_cuda]["alignment"].cpu(), opt_cpu.state[w_cpu]["alignment"], atol=tol, rtol=tol)
+
+
 def test_a_loaded_group_is_the_one_the_step_reads():
     """torch rebuilds the group dicts on load; `_group_of` must re-point at the
     live group dict so hyperparameter changes reach release hooks and steps."""

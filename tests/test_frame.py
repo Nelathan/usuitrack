@@ -283,6 +283,3 @@ def test_cuda_soft_gate_and_follow_match_cpu(rank):
     m_cuda = frame.follow(q_cpu.cuda(), aim_cpu.cuda(), etas_cpu.cuda(), speed=d_cuda.cuda())
     torch.testing.assert_close(m_cuda.frame.cpu(), m_cpu.frame, atol=5e-4, rtol=5e-4)
     torch.testing.assert_close(m_cuda.rotation.cpu(), m_cpu.rotation, atol=5e-4, rtol=5e-4)
-
-
-

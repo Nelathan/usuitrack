@@ -51,9 +51,10 @@ class Block:
     """Same-shaped matrices of one group, in param order, stepped together (SPEC "Blocks").
 
     Each entry of a matrix's state (the moment and, unless in the full space, the
-    frame) is one `[b, ...]` buffer, allocated with the
-    first state, and a matrix's state holds views into it, so the step reads
-    and writes the block's state in place, with no stacking copy."""
+    frame, fp32 `ema_weight`, and fp32 `[r, r]` `alignment`) is one `[b, ...]`
+    buffer, allocated with the first state, and a matrix's state holds views into
+    it, so the step reads and writes the block's state in place, with no stacking
+    copy."""
 
     params: list[tuple[Tensor, int | None]]
     """`(param, None)` for a 2D matrix, `(param, i)` for slice `i` of a 3D stack: indexing at step time
@@ -121,9 +122,10 @@ class UsuiTrack(Optimizer):
     as `k` independent `[m, n]` matrices) that are shared linear maps.
 
     Biases, norms, embeddings and other lookup tables go to a separate
-    optimizer (README, "Use"). Per matrix it keeps a frame `[d, r]` and a
-    moment `[other, r]` in the parameter's dtype; a matrix in its full space
-    keeps its moment alone.
+    optimizer (README, "Usage"). Per tracked matrix it keeps a frame `[d, r]`
+    and a moment `[other, r]` in the parameter's dtype, plus a scalar fp32
+    `ema_weight` and an `[r, r]` fp32 symmetric `alignment` matrix; a matrix in
+    its full space keeps its moment alone.
 
     `release_matrix_grads` consumes each matrix gradient in a backward hook
     as soon as it is complete and frees it, rather than holding every gradient
@@ -487,7 +489,11 @@ class UsuiTrack(Optimizer):
             safe_mn = mn.clamp_min(1e-12)
             safe_zn = projected_norm.clamp_min(1e-12)
             with ieee_fp32():
-                if held_moment.is_cuda and held_moment.dtype is projected.dtype:
+                if (
+                    held_moment.is_cuda
+                    and held_moment.dtype in (torch.bfloat16, torch.float16)
+                    and held_moment.dtype is projected.dtype
+                ):
                     k = torch.bmm(held_moment.mT, projected, out_dtype=torch.float32)
                 else:
                     k = held_moment.float().mT @ projected.float()
